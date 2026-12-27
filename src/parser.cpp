@@ -1656,9 +1656,11 @@ struct Parser {
         if (peek().is_kw("unsafe") || peek().is_kw("consume") || peek().is_kw("copy") ||
             peek().is_kw("each") || peek().is_kw("repeat") ||
             peek().is_kw("any") || peek().is_kw("some")) {
-            // Only treat as prefix keyword if followed by an expr on the same line (not `.`, `(`, `,`, `:`, etc.)
+            // Only treat as prefix keyword if followed by a space-separated expr on the same line
+            // (not `copy(_:)`, `any as? T`, `any is T`, etc.).
             const Token& nxt = peek(1);
-            if (!nxt.newline_before &&
+            if (!nxt.newline_before && nxt.space_before &&
+                !nxt.is_kw("as") && !nxt.is_kw("is") && !nxt.is_kw("in") && !nxt.is_kw("where") &&
                 (nxt.kind == TokenKind::Ident || nxt.kind == TokenKind::LParen ||
                  nxt.kind == TokenKind::LBracket || nxt.kind == TokenKind::DollarIdent)) {
                 advance();
@@ -1804,8 +1806,17 @@ struct Parser {
                 call->line = peek().line;
                 call->lhs = std::move(expr);
                 call->args = parse_call_args();
-                // Trailing closure(s) right after `(...)`
-                if (allow_trailing_closure && peek().kind == TokenKind::LBrace) {
+                // Trailing closure(s) right after `(...)` — never steal `{ willSet / didSet / get / set }` property observers
+                auto is_prop_observer = [&]() -> bool {
+                    if (peek().kind != TokenKind::LBrace) return false;
+                    const Token& t1 = peek(1);
+                    if (t1.is_kw("willSet") || t1.is_kw("didSet")) {
+                        const Token& t2 = peek(2);
+                        return t2.kind == TokenKind::LBrace || t2.kind == TokenKind::LParen;
+                    }
+                    return false;
+                };
+                if (allow_trailing_closure && peek().kind == TokenKind::LBrace && !is_prop_observer()) {
                     parse_trailing_closures(call->args);
                 }
                 expr = std::move(call);
@@ -1839,8 +1850,10 @@ struct Parser {
                 continue;
             }
 
-            // Bare trailing closure `foo { ... }` (without parens)
-            if (allow_trailing_closure && peek().kind == TokenKind::LBrace && !peek().newline_before) {
+            // Bare trailing closure `foo { ... }` (without parens) — never steal `{ willSet / didSet }` property observers
+            if (allow_trailing_closure && peek().kind == TokenKind::LBrace && !peek().newline_before &&
+                !((peek(1).is_kw("willSet") || peek(1).is_kw("didSet")) &&
+                  (peek(2).kind == TokenKind::LBrace || peek(2).kind == TokenKind::LParen))) {
                 auto call = std::make_unique<Expr>();
                 call->kind = Expr::Kind::Call;
                 call->line = peek().line;
@@ -2221,6 +2234,21 @@ struct Parser {
             const std::uint32_t ln = t.line;
             advance();
             if (match(TokenKind::RParen)) {
+                if (peek().kind == TokenKind::Arrow ||
+                    ((peek().is_kw("async") || peek().is_kw("throws")) &&
+                     (peek(1).kind == TokenKind::Arrow || peek(1).is_kw("throws")))) {
+                    if (peek().is_kw("async")) advance();
+                    if (peek().is_kw("throws")) advance();
+                    if (match(TokenKind::Arrow)) {
+                        auto ret_ty = parse_type();
+                        auto e = std::make_unique<Expr>();
+                        e->kind = Expr::Kind::Ident;
+                        e->text = "Function";
+                        e->line = ln;
+                        e->type_ref = std::move(ret_ty);
+                        return e;
+                    }
+                }
                 auto tup = std::make_unique<Expr>();
                 tup->kind = Expr::Kind::Tuple;
                 tup->line = ln;

@@ -7,13 +7,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -118,7 +121,10 @@ int main(int argc, char** argv) {
     const char* batch_dir = nullptr;
     const char* out_dir = nullptr;
     const char* emit_objc_header = nullptr;
+    const char* objc_inc_dirs_file = nullptr;
+    std::vector<std::string> objc_reexport_headers;
     std::vector<const char*> bridging_headers;
+    std::vector<std::string> manifest_owned;
     std::vector<const char*> inputs;
 
     for (int i = 1; i < argc; ++i) {
@@ -136,10 +142,28 @@ int main(int argc, char** argv) {
             bridging_headers.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--emit-objc-header") == 0 && i + 1 < argc) {
             emit_objc_header = argv[++i];
+        } else if (std::strcmp(argv[i], "--objc-inc-dirs") == 0 && i + 1 < argc) {
+            objc_inc_dirs_file = argv[++i];
+        } else if (std::strcmp(argv[i], "--objc-reexport-header") == 0 && i + 1 < argc) {
+            objc_reexport_headers.emplace_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--manifest") == 0 && i + 1 < argc) {
+            std::string mf;
+            if (read_file(argv[++i], mf)) {
+                std::size_t p = 0;
+                while (p < mf.size()) {
+                    std::size_t nl = mf.find('\n', p);
+                    std::string line = (nl == std::string::npos) ? mf.substr(p) : mf.substr(p, nl - p);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (!line.empty()) manifest_owned.push_back(std::move(line));
+                    if (nl == std::string::npos) break;
+                    p = nl + 1;
+                }
+            }
         } else {
             inputs.push_back(argv[i]);
         }
     }
+    for (const auto& s : manifest_owned) inputs.push_back(s.c_str());
 
     if (batch_dir && out_dir) {
         struct ModJob {
@@ -380,7 +404,198 @@ int main(int argc, char** argv) {
         }
         opts.objc_bridging_proxies = swift2ftlc::emit_objc_bridging_proxies(ifaces);
     }
-    const auto objc_exports = swift2ftlc::emit_swift_objc_exports(parsed_files);
+    std::unordered_map<std::string, std::string> objc_value_types;
+    std::unordered_map<std::string, std::string> inc_header_paths;
+    if (objc_inc_dirs_file) {
+        std::string df;
+        if (read_file(objc_inc_dirs_file, df)) {
+            auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+            std::size_t p = 0;
+            while (p < df.size()) {
+                std::size_t nl = df.find('\n', p);
+                std::string dir = (nl == std::string::npos) ? df.substr(p) : df.substr(p, nl - p);
+                if (!dir.empty() && dir.back() == '\r') dir.pop_back();
+                p = (nl == std::string::npos) ? df.size() : (nl + 1);
+                if (dir.empty()) continue;
+                std::error_code ec;
+                for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+                    if (!ent.is_regular_file() || ent.path().extension() != ".h") continue;
+                    std::string bn = ent.path().filename().string();
+                    inc_header_paths.try_emplace(bn, ent.path().string());
+                    if (bn.ends_with("-Swift.h") || bn.ends_with(".pbobjc.h")) continue;
+                    std::string hsrc;
+                    if (!read_file(ent.path().string().c_str(), hsrc)) continue;
+                    // Discover `NS_ENUM(..., Name)` / `NS_OPTIONS(..., Name)` / `typedef struct ... { ... } Name;`
+                    for (const char* kw : {"NS_ENUM(", "NS_OPTIONS(", "NS_CLOSED_ENUM("}) {
+                        std::size_t klen = std::strlen(kw);
+                        std::size_t q = 0;
+                        while ((q = hsrc.find(kw, q)) != std::string::npos) {
+                            q += klen;
+                            std::size_t comma = hsrc.find(',', q);
+                            std::size_t rp = hsrc.find(')', q);
+                            if (comma != std::string::npos && rp != std::string::npos && comma < rp) {
+                                std::size_t ns = comma + 1;
+                                while (ns < rp && std::isspace(static_cast<unsigned char>(hsrc[ns]))) ++ns;
+                                std::size_t ne = ns;
+                                while (ne < rp && is_idc(static_cast<unsigned char>(hsrc[ne]))) ++ne;
+                                if (ne > ns) objc_value_types.try_emplace(hsrc.substr(ns, ne - ns), bn);
+                            }
+                        }
+                    }
+                    std::size_t q = 0;
+                    while ((q = hsrc.find("typedef struct", q)) != std::string::npos) {
+                        q += 14;
+                        std::size_t lb = hsrc.find('{', q);
+                        std::size_t semi0 = hsrc.find(';', q);
+                        if (lb == std::string::npos || (semi0 != std::string::npos && semi0 < lb)) continue;
+                        int d = 1;
+                        std::size_t c = lb + 1;
+                        while (c < hsrc.size() && d > 0) {
+                            if (hsrc[c] == '{') ++d;
+                            else if (hsrc[c] == '}') --d;
+                            ++c;
+                        }
+                        if (d != 0) break;
+                        while (c < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[c]))) ++c;
+                        std::size_t ns = c;
+                        while (c < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[c]))) ++c;
+                        if (c > ns) objc_value_types.try_emplace(hsrc.substr(ns, c - ns), bn);
+                    }
+                }
+            }
+        }
+    }
+    std::string extra_reexport_decls;
+    std::unordered_set<std::string> all_objc_classes;
+    {
+        auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+        for (const auto& [bn, hpath] : inc_header_paths) {
+            std::string hsrc;
+            if (!read_file(hpath.c_str(), hsrc)) continue;
+            std::size_t q = 0;
+            while ((q = hsrc.find("@interface", q)) != std::string::npos) {
+                q += 10;
+                while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
+                std::size_t ns = q;
+                while (q < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[q]))) ++q;
+                if (q > ns) all_objc_classes.insert(hsrc.substr(ns, q - ns));
+            }
+        }
+    }
+    if (!objc_reexport_headers.empty()) {
+        std::unordered_set<std::string> rx_classes;
+        std::unordered_set<std::string> rx_extern_lines;
+        std::unordered_map<std::string, std::string> rx_enum_blocks;
+        std::unordered_set<std::string> visited_reexport;
+        auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+        auto scan_reexport_hdr = [&](auto&& self, const std::string& hpath) -> void {
+            if (!visited_reexport.insert(hpath).second) return;
+            std::string hsrc;
+            if (!read_file(hpath.c_str(), hsrc)) return;
+            // Collect `@interface Cls` class names
+            std::size_t q = 0;
+            while ((q = hsrc.find("@interface", q)) != std::string::npos) {
+                q += 10;
+                while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
+                std::size_t ns = q;
+                while (q < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[q]))) ++q;
+                if (q > ns) rx_classes.insert(hsrc.substr(ns, q - ns));
+            }
+            // Collect guarded `typedef NS_ENUM(...) { ... };` / `typedef NS_OPTIONS(...) { ... };`
+            for (const char* kw : {"typedef NS_ENUM", "typedef NS_OPTIONS", "typedef NS_CLOSED_ENUM"}) {
+                std::size_t ek = 0;
+                const std::size_t kwlen = std::strlen(kw);
+                while ((ek = hsrc.find(kw, ek)) != std::string::npos) {
+                    std::size_t lp = hsrc.find('(', ek + kwlen);
+                    std::size_t rp = (lp != std::string::npos) ? hsrc.find(')', lp + 1) : std::string::npos;
+                    std::size_t lb = (rp != std::string::npos) ? hsrc.find('{', rp + 1) : std::string::npos;
+                    if (lp == std::string::npos || rp == std::string::npos || lb == std::string::npos) break;
+                    std::size_t comma = hsrc.find(',', lp + 1);
+                    if (comma == std::string::npos || comma > rp) { ek = rp + 1; continue; }
+                    std::size_t ns = comma + 1;
+                    while (ns < rp && std::isspace(static_cast<unsigned char>(hsrc[ns]))) ++ns;
+                    std::size_t ne = ns;
+                    while (ne < rp && is_idc(static_cast<unsigned char>(hsrc[ne]))) ++ne;
+                    std::string ename = (ne > ns) ? hsrc.substr(ns, ne - ns) : "";
+                    int d = 1;
+                    std::size_t c = lb + 1;
+                    while (c < hsrc.size() && d > 0) {
+                        if (hsrc[c] == '{') ++d;
+                        else if (hsrc[c] == '}') --d;
+                        ++c;
+                    }
+                    std::size_t semi = (d == 0) ? hsrc.find(';', c) : std::string::npos;
+                    if (semi != std::string::npos && !ename.empty()) {
+                        std::string blk = hsrc.substr(ek, semi - ek + 1);
+                        if (!blk.contains('#') && !blk.contains("API_") && !blk.contains("NS_AVAILABLE")) {
+                            rx_enum_blocks.try_emplace(ename, std::move(blk));
+                        }
+                        ek = semi + 1;
+                    } else {
+                        ek = rp + 1;
+                    }
+                }
+            }
+            // Collect `extern` lines and recurse transitively into local `#import "..."` / `#include "..."`
+            std::size_t lp = 0;
+            while (lp < hsrc.size()) {
+                std::size_t nl = hsrc.find('\n', lp);
+                std::string ln = (nl == std::string::npos) ? hsrc.substr(lp) : hsrc.substr(lp, nl - lp);
+                lp = (nl == std::string::npos) ? hsrc.size() : (nl + 1);
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                std::size_t s0 = 0;
+                while (s0 < ln.size() && std::isspace(static_cast<unsigned char>(ln[s0]))) ++s0;
+                std::string_view lv(ln.data() + s0, ln.size() - s0);
+                if ((lv.starts_with("#import") || lv.starts_with("#include")) && lv.contains('"')) {
+                    auto q1 = lv.find('"');
+                    auto q2 = lv.find('"', q1 + 1);
+                    if (q1 != std::string_view::npos && q2 != std::string_view::npos) {
+                        std::string hn(lv.substr(q1 + 1, q2 - q1 - 1));
+                        if (auto sl = hn.rfind('/'); sl != std::string::npos) hn = hn.substr(sl + 1);
+                        if (auto it = inc_header_paths.find(hn); it != inc_header_paths.end()) {
+                            self(self, it->second);
+                        }
+                    }
+                } else if ((lv.starts_with("extern ") || lv.starts_with("FOUNDATION_EXTERN ") || lv.starts_with("FOUNDATION_EXPORT ")) &&
+                    lv.ends_with(";") && !lv.contains('(') && !lv.contains('"') &&
+                    (lv.contains("NSString") || lv.contains("NSNotificationName") || lv.contains("unichar ") ||
+                     lv.contains("NSInteger ") || lv.contains("NSUInteger ") || lv.contains("CGFloat ") || lv.contains("BOOL "))) {
+                    rx_extern_lines.emplace(lv);
+                }
+            }
+        };
+        for (const auto& rh : objc_reexport_headers) {
+            std::string rpath = rh;
+            if (!std::filesystem::exists(rpath)) {
+                if (auto it = inc_header_paths.find(rh); it != inc_header_paths.end()) {
+                    rpath = it->second;
+                }
+            }
+            scan_reexport_hdr(scan_reexport_hdr, rpath);
+        }
+        std::vector<std::string> sorted_cls(rx_classes.begin(), rx_classes.end());
+        std::sort(sorted_cls.begin(), sorted_cls.end());
+        for (const auto& cn : sorted_cls) {
+            extra_reexport_decls += "@class " + cn + ";\n";
+        }
+        std::vector<std::string> sorted_en;
+        sorted_en.reserve(rx_enum_blocks.size());
+        for (const auto& [en, _] : rx_enum_blocks) sorted_en.push_back(en);
+        std::sort(sorted_en.begin(), sorted_en.end());
+        for (const auto& en : sorted_en) {
+            extra_reexport_decls += rx_enum_blocks[en] + "\n";
+        }
+        std::vector<std::string> sorted_ex(rx_extern_lines.begin(), rx_extern_lines.end());
+        std::sort(sorted_ex.begin(), sorted_ex.end());
+        for (const auto& ex : sorted_ex) {
+            extra_reexport_decls += ex + "\n";
+        }
+    }
+    const auto objc_exports = swift2ftlc::emit_swift_objc_exports(
+        parsed_files,
+        objc_value_types.empty() ? nullptr : &objc_value_types,
+        extra_reexport_decls.empty() ? nullptr : &extra_reexport_decls,
+        all_objc_classes.empty() ? nullptr : &all_objc_classes);
     if (objc_exports.has_exports) {
         opts.objc_swift_exports = objc_exports.cpp_registration;
     }

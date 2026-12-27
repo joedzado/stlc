@@ -1,15 +1,18 @@
 // objc2ftlc — General-purpose Objective-C / Objective-C++ -> C++23 transpiler for FTLC.
 // Supports --parse-only (fast corpus validation) and -o <out.cpp> (transpilation).
 
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -328,22 +331,32 @@ struct Lexer {
                 continue;
             }
 
-            // Objective-C @ constructs
+            // Objective-C @ constructs (allow whitespace between `@` and `(`, `[`, `{`)
             if (c == '@') {
                 advance();
+                std::size_t saved_pos = pos;
+                std::uint32_t saved_col = col;
+                while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t')) advance();
                 char n = peek();
+                if (n == '(') {
+                    advance();
+                    out.push_back({TokKind::AtLParen, trivia_start, tok_off, static_cast<std::uint32_t>(pos - tok_off), tok_line, tok_col});
+                    continue;
+                } else if (n == '[') {
+                    advance();
+                    out.push_back({TokKind::AtLBracket, trivia_start, tok_off, static_cast<std::uint32_t>(pos - tok_off), tok_line, tok_col});
+                    continue;
+                } else if (n == '{') {
+                    advance();
+                    out.push_back({TokKind::AtLBrace, trivia_start, tok_off, static_cast<std::uint32_t>(pos - tok_off), tok_line, tok_col});
+                    continue;
+                }
+                pos = saved_pos;
+                col = saved_col;
+                n = peek();
                 if (n == '"') {
                     skip_quoted('"', tok_line, tok_col);
                     out.push_back({TokKind::AtString, trivia_start, tok_off, static_cast<std::uint32_t>(pos - tok_off), tok_line, tok_col});
-                } else if (n == '(') {
-                    advance();
-                    out.push_back({TokKind::AtLParen, trivia_start, tok_off, 2, tok_line, tok_col});
-                } else if (n == '[') {
-                    advance();
-                    out.push_back({TokKind::AtLBracket, trivia_start, tok_off, 2, tok_line, tok_col});
-                } else if (n == '{') {
-                    advance();
-                    out.push_back({TokKind::AtLBrace, trivia_start, tok_off, 2, tok_line, tok_col});
                 } else if (n == '\'') {
                     skip_quoted('\'', tok_line, tok_col);
                     out.push_back({TokKind::AtNumber, trivia_start, tok_off, static_cast<std::uint32_t>(pos - tok_off), tok_line, tok_col});
@@ -520,11 +533,43 @@ struct FrameworkInfo {
 };
 
 constexpr FrameworkInfo kKnownFrameworks[] = {
-    {"CoreFoundation", "fw/CoreFoundation.hpp", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"},
-    {"Foundation", "fw/Foundation.hpp", "/System/Library/Frameworks/Foundation.framework/Foundation"},
-    {"CoreGraphics", "fw/CoreGraphics.hpp", "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"},
-    {"CoreText", "fw/CoreText.hpp", "/System/Library/Frameworks/CoreText.framework/CoreText"},
-    {"ImageIO", "fw/ImageIO.hpp", "/System/Library/Frameworks/ImageIO.framework/ImageIO"},
+    {"CoreFoundation", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"},
+    {"Foundation", "fw/Cocoa.hpp", "/System/Library/Frameworks/Foundation.framework/Foundation"},
+    {"Cocoa", "fw/Cocoa.hpp", "/System/Library/Frameworks/Cocoa.framework/Cocoa"},
+    {"AppKit", "fw/Cocoa.hpp", "/System/Library/Frameworks/AppKit.framework/AppKit"},
+    {"CoreGraphics", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"},
+    {"CoreText", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreText.framework/CoreText"},
+    {"ImageIO", "fw/Cocoa.hpp", "/System/Library/Frameworks/ImageIO.framework/ImageIO"},
+    {"QuartzCore", "fw/Cocoa.hpp", "/System/Library/Frameworks/QuartzCore.framework/QuartzCore"},
+    {"Quartz", "fw/Cocoa.hpp", "/System/Library/Frameworks/Quartz.framework/Quartz"},
+    {"Metal", "fw/Cocoa.hpp", "/System/Library/Frameworks/Metal.framework/Metal"},
+    {"MetalKit", "fw/Cocoa.hpp", "/System/Library/Frameworks/MetalKit.framework/MetalKit"},
+    {"WebKit", "fw/Cocoa.hpp", "/System/Library/Frameworks/WebKit.framework/WebKit"},
+    {"CoreData", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreData.framework/CoreData"},
+    {"Security", "fw/Cocoa.hpp", "/System/Library/Frameworks/Security.framework/Security"},
+    {"Carbon", "fw/Cocoa.hpp", "/System/Library/Frameworks/Carbon.framework/Carbon"},
+    {"UniformTypeIdentifiers", "fw/Cocoa.hpp", "/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers"},
+    {"UserNotifications", "fw/Cocoa.hpp", "/System/Library/Frameworks/UserNotifications.framework/UserNotifications"},
+    {"OpenDirectory", "fw/Cocoa.hpp", "/System/Library/Frameworks/OpenDirectory.framework/OpenDirectory"},
+    {"SystemConfiguration", "fw/Cocoa.hpp", "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration"},
+    {"IOKit", "fw/Cocoa.hpp", "/System/Library/Frameworks/IOKit.framework/IOKit"},
+    {"CoreVideo", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreVideo.framework/CoreVideo"},
+    {"CoreImage", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreImage.framework/CoreImage"},
+    {"CoreServices", "fw/Cocoa.hpp", "/System/Library/Frameworks/CoreServices.framework/CoreServices"},
+    {"ApplicationServices", "fw/Cocoa.hpp", "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"},
+    {"NaturalLanguage", "fw/Cocoa.hpp", "/System/Library/Frameworks/NaturalLanguage.framework/NaturalLanguage"},
+    {"ScriptingBridge", "fw/Cocoa.hpp", "/System/Library/Frameworks/ScriptingBridge.framework/ScriptingBridge"},
+    {"AVFoundation", "fw/Cocoa.hpp", "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"},
+    {"AudioToolbox", "fw/Cocoa.hpp", "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox"},
+    {"Sparkle", "fw/Cocoa.hpp", "@rpath/Sparkle.framework/Sparkle"},
+    {"BetterFontPicker", "fw/Cocoa.hpp", "@rpath/BetterFontPicker.framework/BetterFontPicker"},
+    {"ColorPicker", "fw/Cocoa.hpp", "@rpath/ColorPicker.framework/ColorPicker"},
+    {"SearchableComboListView", "fw/Cocoa.hpp", "@rpath/SearchableComboListView.framework/SearchableComboListView"},
+    {"CoreParse", "fw/Cocoa.hpp", "@rpath/CoreParse.framework/CoreParse"},
+    {"Highlightr", "fw/Cocoa.hpp", "@rpath/Highlightr.framework/Highlightr"},
+    {"NMSSH", "fw/Cocoa.hpp", "@rpath/NMSSH.framework/NMSSH"},
+    {"SwiftyMarkdown", "fw/Cocoa.hpp", "@rpath/SwiftyMarkdown.framework/SwiftyMarkdown"},
+    {"CommonCrypto", "fw/Cocoa.hpp", "/usr/lib/libSystem.B.dylib"},
 };
 
 const FrameworkInfo* lookup_framework(std::string_view fw) {
@@ -564,7 +609,7 @@ bool is_non_receiver_keyword(std::string_view s) {
            s == "alignof" || s == "typeof" || s == "__typeof__" ||
            s == "const" || s == "volatile" || s == "restrict" || s == "static" ||
            s == "unsigned" || s == "signed" || s == "long" || s == "short" ||
-           s == "struct" || s == "class" || s == "enum" || s == "union" ||
+           s == "struct" || s == "enum" || s == "union" ||
            s == "typename" || s == "and" || s == "or" || s == "not" ||
            s == "xor" || s == "bitand" || s == "bitor" || s == "compl" ||
            s == "not_eq" || s == "co_await" || s == "co_return" || s == "co_yield";
@@ -576,51 +621,676 @@ struct Transpiler {
     std::string_view src;
     const std::vector<Token>& toks;
     Error err;
+    const std::unordered_set<std::string>* sdk_classes_ptr = nullptr;
+    const std::unordered_set<std::string>* project_classes_ptr = nullptr;
+    const std::unordered_set<std::string>* project_enum_types_ptr = nullptr;
+    const std::unordered_set<std::string>* sdk_extern_ids_ptr = nullptr;
+    const std::unordered_map<std::string, std::string>* sdk_selectors_ptr = nullptr;
+    const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>* sdk_class_selectors_ptr = nullptr;
+    const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>* sdk_class_ret_class_ptr = nullptr;
+    const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>* project_class_ret_elem_ptr = nullptr;
+    const std::unordered_map<std::string, std::string>* sdk_ret_class_ptr = nullptr;
+    const std::unordered_map<std::string, std::vector<std::string>>* project_class_protocols_ptr = nullptr;
+    const std::unordered_map<std::string, std::string>* sdk_super_ptr = nullptr;
+    const std::unordered_map<std::string, std::string>* header_index_ptr = nullptr;
+    const std::unordered_map<std::string, std::string>* header_cache_ptr = nullptr;
     std::unordered_set<std::string> emitted_fw_headers;
     std::vector<std::string> required_frameworks;
     std::unordered_set<std::string> required_fw_set;
     std::unordered_set<std::string> declared_classes;
+    std::unordered_set<std::string> nsstring_macros;
+    std::unordered_set<std::string> active_macro_params;
     bool parse_only = false;
+    bool is_objcxx = false;
+    bool no_arc = false;
     bool has_err = false;
     bool needs_runtime = false;
+    std::size_t impl_serial = 0;
     std::unordered_map<std::string, std::string> selector_ret_types = {
         {"UTF8String", "const char*"},
+        {"fileSystemRepresentation", "const char*"},
+        {"characterAtIndex:", "unsigned short"},
         {"count", "unsigned long"},
         {"length", "unsigned long"},
+        {"hash", "unsigned long"},
+        {"location", "unsigned long"},
+        {"indexOfObject:", "unsigned long"},
+        {"modifierFlags", "unsigned long"},
+        {"compare:", "long"},
+        {"type", "long"},
+        {"tag", "long"},
+        {"state", "long"},
         {"intValue", "int"},
         {"integerValue", "long"},
+        {"integerForKey:", "long"},
+        {"unsignedIntegerValue", "unsigned long"},
+        {"longLongValue", "long long"},
+        {"unsignedLongLongValue", "unsigned long long"},
         {"doubleValue", "double"},
+        {"doubleForKey:", "double"},
+        {"floatValue", "float"},
+        {"floatForKey:", "float"},
+        {"timestamp", "double"},
+        {"timeIntervalSinceNow", "double"},
+        {"timeIntervalSinceReferenceDate", "double"},
         {"boolValue", "signed char"},
+        {"boolForKey:", "signed char"},
+        {"isEqual:", "signed char"},
+        {"isEqualToString:", "signed char"},
+        {"isKindOfClass:", "signed char"},
+        {"isMemberOfClass:", "signed char"},
+        {"respondsToSelector:", "signed char"},
+        {"conformsToProtocol:", "signed char"},
+        {"containsObject:", "signed char"},
+        {"frame", "NSRect"},
+        {"bounds", "NSRect"},
+        {"visibleRect", "NSRect"},
+        {"size", "NSSize"},
+        {"origin", "NSPoint"},
+        {"range", "NSRange"},
+        {"rangeOfString:", "NSRange"},
+        {"objectAtIndex:", "::ftlc_objc::id"},
+        {"objectForKey:", "::ftlc_objc::id"},
+        {"objectAtIndexedSubscript:", "::ftlc_objc::id"},
+        {"objectForKeyedSubscript:", "::ftlc_objc::id"},
+        {"firstObject", "::ftlc_objc::id"},
+        {"lastObject", "::ftlc_objc::id"},
+        {"nextObject", "::ftlc_objc::id"},
+        {"allObjects", "::ftlc_objc::id"},
+        {"allKeys", "::ftlc_objc::id"},
+        {"allValues", "::ftlc_objc::id"},
+        {"copy", "::ftlc_objc::id"},
+        {"mutableCopy", "::ftlc_objc::id"},
+        {"stringValue", "::ftlc_objc::id"},
+        {"description", "::ftlc_objc::id"},
+        {"class", "::ftlc_objc::id"},
+        {"superclass", "::ftlc_objc::id"},
+        {"self", "::ftlc_objc::id"},
+        {"delegate", "::ftlc_objc::id"},
+        {"window", "::ftlc_objc::id"},
+        {"view", "::ftlc_objc::id"},
+        {"superview", "::ftlc_objc::id"},
+        {"contentView", "::ftlc_objc::id"},
+        {"screen", "::ftlc_objc::id"},
+        {"sharedInstance", "::ftlc_objc::id"},
+        {"defaultCenter", "::ftlc_objc::id"},
+        {"standardUserDefaults", "::ftlc_objc::id"},
+        {"mainBundle", "::ftlc_objc::id"},
+        {"sharedApplication", "::ftlc_objc::id"},
+        {"value", "::ftlc_objc::id"},
+        {"identifier", "::ftlc_objc::id"},
+        {"target", "::ftlc_objc::id"},
+        {"name", "::ftlc_objc::id"},
+        {"title", "::ftlc_objc::id"},
+        {"label", "::ftlc_objc::id"},
+        {"representedObject", "::ftlc_objc::id"},
+        {"anyObject", "::ftlc_objc::id"},
+        {"key", "::ftlc_objc::id"},
+        {"bytes", "::ftlc_objc::AnyVoidPtr"},
+        {"mutableBytes", "::ftlc_objc::AnyVoidPtr"},
+    };
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret_class;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret_elem;
+    std::unordered_set<std::string> void_ret_funcs = {"malloc", "calloc", "realloc", "reallocf", "alloca"};
+    std::unordered_set<std::string> objc_ret_funcs;
+    std::unordered_map<std::string, std::string> struct_objc_fields;
+    std::unordered_map<std::string, std::string> objc_method_macros;
+    struct FuncMacroDef {
+        std::vector<std::string> params;
+        std::string body;
+    };
+    std::unordered_map<std::string, FuncMacroDef> objc_func_method_macros;
+    std::unordered_set<std::string> macro_used_idents;
+    std::unordered_map<std::string, std::string> objc_ptr_ptr_vars;
+    std::unordered_set<std::string> c_void_ptr_vars;
+    std::size_t arr_init_serial = 0;
+    bool in_goto_func = false;
+    struct PreprocSnapshot {
+        std::unordered_set<std::string> imported;
+        std::unordered_set<std::string> ivar_tags;
+        std::unordered_set<std::string> class_aliases;
     };
     std::vector<std::string> include_dirs;
     std::unordered_set<std::string>* imported_headers = nullptr;
-    std::unordered_set<std::string> objc_id_vars;
+    std::vector<PreprocSnapshot> preproc_import_stack;
+    std::unordered_map<std::string, std::string> objc_var_class = {{"NSApp", "NSApplication"}};
+    std::unordered_map<std::string, std::string> objc_ptr_array_vars;
+    std::unordered_map<std::string, std::string> objc_ret_blocks;
+    std::unordered_map<std::string, std::string> pending_param_var_class;
+    std::unordered_set<std::string> emitted_class_aliases;
+    std::unordered_set<std::string> emitted_ivar_tags;
+    std::unordered_set<std::string> typedef_names;
+    std::string current_impl_class;
+    std::unordered_set<std::string> current_generic_params;
+    std::unordered_map<std::string, std::string> class_super;
+    std::unordered_map<std::string, std::vector<std::string>> class_protocols;
+    std::unordered_map<std::string, std::unordered_set<std::string>> class_generic_params;
+    std::unordered_map<std::string, std::string> selector_ret_class;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivars;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivar_accessor;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivar_objc_class;
+    struct PropInfo {
+        std::string name;
+        std::string type;
+        std::string getter;
+        std::string setter;
+        bool is_readonly = false;
+        bool is_class_prop = false;
+        bool is_strong_obj = false;
+        bool is_copy = false;
+    };
+    std::unordered_map<std::string, std::vector<PropInfo>> class_props;
+    std::unordered_set<std::string> impl_defined_instance_sels;
+    std::string external_mlist_name;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_prop_ivars;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_prop_ivar_objc_class;
+    bool in_method_body = false;
+    bool in_instance_method = false;
+    bool in_block_params = false;
+    std::unordered_set<std::string> local_shadow_vars;
+    std::unordered_map<std::string, std::string> objc_elem_class;
+    int brace_depth = 0;
+
+    struct IvarLookup {
+        bool found = false;
+        std::string type;
+        std::string accessor;
+        std::string objc_class;
+    };
+
+    IvarLookup lookup_ivar_info(const std::string& cls, const std::string& ivar) const {
+        std::string cur = cls;
+        int depth = 0;
+        while (!cur.empty() && depth++ < 10) {
+            if (auto cit = class_ivars.find(cur); cit != class_ivars.end()) {
+                if (auto ivit = cit->second.find(ivar); ivit != cit->second.end()) {
+                    IvarLookup res;
+                    res.found = true;
+                    res.type = ivit->second;
+                    if (auto ait = class_ivar_accessor.find(cur); ait != class_ivar_accessor.end()) {
+                        if (auto a2 = ait->second.find(ivar); a2 != ait->second.end()) res.accessor = a2->second;
+                    }
+                    if (res.accessor.empty()) res.accessor = "__ftlc_get_iv_" + cur + "_impl";
+                    if (auto oit = class_ivar_objc_class.find(cur); oit != class_ivar_objc_class.end()) {
+                        if (auto o2 = oit->second.find(ivar); o2 != oit->second.end()) res.objc_class = o2->second;
+                    }
+                    return res;
+                }
+            }
+            auto sit = class_super.find(cur);
+            cur = (sit != class_super.end()) ? sit->second : "";
+        }
+        return {};
+    }
+
+    std::string extract_objc_class_from_type(const std::string& raw) const {
+        // Also handle protocol-qualified `id<Proto>` -> `"Proto"`
+        if (raw.contains("id")) {
+            std::size_t lt = raw.find('<');
+            std::size_t gt = (lt != std::string::npos) ? raw.find('>', lt + 1) : std::string::npos;
+            if (lt != std::string::npos && gt != std::string::npos) {
+                std::size_t s = lt + 1;
+                while (s < gt && std::isspace(static_cast<unsigned char>(raw[s]))) ++s;
+                std::size_t e = s;
+                while (e < gt && is_ident_cont(static_cast<unsigned char>(raw[e]))) ++e;
+                if (e > s) return raw.substr(s, e - s);
+            }
+        }
+        std::string last_id;
+        bool has_star = false;
+        std::size_t i = 0;
+        while (i < raw.size()) {
+            if (raw[i] == '<') {
+                int d = 1; ++i;
+                while (i < raw.size() && d > 0) {
+                    if (raw[i] == '<') ++d;
+                    else if (raw[i] == '>') --d;
+                    ++i;
+                }
+                continue;
+            }
+            if (raw[i] == '*') { has_star = true; ++i; continue; }
+            if (is_ident_start(static_cast<unsigned char>(raw[i]))) {
+                std::size_t st = i;
+                while (i < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[i]))) ++i;
+                std::string_view tok(raw.data() + st, i - st);
+                if (!is_objc_qualifier(tok) && tok != "const" && tok != "volatile" &&
+                    tok != "nullable" && tok != "nonnull" && tok != "_Nullable" && tok != "_Nonnull") {
+                    if (!has_star) last_id = std::string(tok);
+                }
+            } else {
+                ++i;
+            }
+        }
+        if (has_star && is_known_objc_class(last_id)) return last_id;
+        return {};
+    }
+
+    void record_sel_ret(const std::string& sel, const std::string& ret_ty) {
+        if (sel.empty() || ret_ty.empty()) return;
+        // Protect core Foundation/AppKit selectors from conflicting overrides
+        static const std::unordered_set<std::string> kPinnedSels = {
+            "compare:", "length", "count", "hash", "frame", "bounds", "origin", "size",
+            "range", "type", "tag", "state", "boolValue", "intValue", "integerValue",
+            "doubleValue", "floatValue", "UTF8String", "fileSystemRepresentation", "characterAtIndex:", "isEqual:", "isEqualToString:",
+            "isKindOfClass:", "respondsToSelector:", "containsObject:",
+            "objectAtIndex:", "objectForKey:", "objectAtIndexedSubscript:", "objectForKeyedSubscript:",
+            "firstObject", "lastObject", "nextObject", "allObjects", "allKeys", "allValues",
+            "copy", "mutableCopy", "stringValue", "description", "class", "superclass", "self",
+            "delegate", "window", "view", "superview", "contentView", "screen",
+            "sharedInstance", "defaultCenter", "standardUserDefaults", "mainBundle", "sharedApplication",
+            "value", "identifier", "target", "name", "title", "label", "representedObject", "anyObject", "key", "bytes", "mutableBytes"
+        };
+        if (kPinnedSels.contains(sel)) return;
+        // Never overwrite an already-known concrete non-id/non-void return type declared in THIS TU
+        if (ret_ty == "::ftlc_objc::id" || ret_ty == "void") {
+            if (auto it = selector_ret_types.find(sel);
+                it != selector_ret_types.end() && it->second != "::ftlc_objc::id" && it->second != "void") {
+                return;
+            }
+        }
+        selector_ret_types[sel] = ret_ty;
+    }
+
+    std::string extract_objc_elem_class_from_type(const std::string& raw) const {
+        // Extract element Obj-C class from generic container types: `NSArray<Foo *> *`, `NSDictionary<K, Bar *> *`, `NSSet<Baz *> *`
+        std::size_t lt = raw.find('<');
+        std::size_t gt = (lt != std::string::npos) ? raw.rfind('>') : std::string::npos;
+        if (lt == std::string::npos || gt == std::string::npos || gt <= lt + 1) return {};
+        std::string_view before(raw.data(), lt);
+        while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) before.remove_suffix(1);
+        std::size_t bs = before.size();
+        while (bs > 0 && is_ident_cont(static_cast<unsigned char>(before[bs - 1]))) --bs;
+        std::string_view container = before.substr(bs);
+        if (container != "NSArray" && container != "NSMutableArray" &&
+            container != "NSSet" && container != "NSMutableSet" &&
+            container != "NSOrderedSet" && container != "NSMutableOrderedSet" &&
+            container != "NSDictionary" && container != "NSMutableDictionary" &&
+            container != "NSEnumerator") {
+            return {};
+        }
+        std::string inner = raw.substr(lt + 1, gt - lt - 1);
+        // For NSDictionary<K, V>, take the value type after the last top-level comma
+        int d = 0;
+        std::size_t last_comma = std::string::npos;
+        for (std::size_t i = 0; i < inner.size(); ++i) {
+            if (inner[i] == '<') ++d;
+            else if (inner[i] == '>') --d;
+            else if (d == 0 && inner[i] == ',') last_comma = i;
+        }
+        if (last_comma != std::string::npos) inner = inner.substr(last_comma + 1);
+        return extract_objc_class_from_type(inner);
+    }
+
+    void record_class_sel(const std::string& cls, const std::string& sel, const std::string& ret_ty,
+                          const std::string& ret_cls = {}, const std::string& ret_elem = {}, bool is_class_method = false) {
+        if (!cls.empty() && !sel.empty() && !ret_ty.empty()) {
+            if (is_class_method) {
+                class_selector_ret["+" + cls][sel] = ret_ty;
+                if (!ret_cls.empty()) class_selector_ret_class["+" + cls][sel] = ret_cls;
+                if (!ret_elem.empty()) class_selector_ret_elem["+" + cls][sel] = ret_elem;
+                // Only fill unsuffixed entry if not already defined by an instance method
+                class_selector_ret[cls].try_emplace(sel, ret_ty);
+                if (!ret_cls.empty()) class_selector_ret_class[cls].try_emplace(sel, ret_cls);
+                if (!ret_elem.empty()) class_selector_ret_elem[cls].try_emplace(sel, ret_elem);
+            } else {
+                class_selector_ret[cls][sel] = ret_ty;
+                if (!ret_cls.empty()) class_selector_ret_class[cls][sel] = ret_cls;
+                if (!ret_elem.empty()) class_selector_ret_elem[cls][sel] = ret_elem;
+            }
+        }
+    }
+
+    std::string lookup_sel_ret_for(const std::string& cls, const std::string& sel, bool is_class_recv = false) const {
+        static const std::unordered_set<std::string> kCorePinned = {
+            "compare:", "length", "count", "hash", "frame", "bounds", "origin", "size",
+            "range", "type", "tag", "state", "boolValue", "intValue", "integerValue",
+            "doubleValue", "floatValue", "UTF8String", "fileSystemRepresentation", "characterAtIndex:", "isEqual:", "isEqualToString:",
+            "isKindOfClass:", "respondsToSelector:", "containsObject:",
+            "objectAtIndex:", "objectForKey:", "objectAtIndexedSubscript:", "objectForKeyedSubscript:",
+            "firstObject", "lastObject", "nextObject", "allObjects", "allKeys", "allValues",
+            "copy", "mutableCopy", "stringValue", "description", "class", "superclass", "self",
+            "delegate", "window", "view", "superview", "contentView", "screen",
+            "sharedInstance", "defaultCenter", "standardUserDefaults", "mainBundle", "sharedApplication",
+            "value", "identifier", "target", "name", "title", "label", "representedObject", "anyObject", "key",
+            "bytes", "mutableBytes"
+        };
+        // Project-declared class-scoped selectors (including transitive protocols & inheritance) take highest priority
+        auto lookup_in_map = [&](const auto& cmap, const std::string& start_cls) -> std::string {
+            std::vector<std::string> queue = {start_cls};
+            std::unordered_set<std::string> seen = {start_cls};
+            for (std::size_t qi = 0; qi < queue.size() && qi < 32; ++qi) {
+                const std::string cur = queue[qi];
+                if (is_class_recv) {
+                    if (auto cit = cmap.find("+" + cur); cit != cmap.end()) {
+                        if (auto sit = cit->second.find(sel); sit != cit->second.end()) return sit->second;
+                    }
+                }
+                if (auto cit = cmap.find(cur); cit != cmap.end()) {
+                    if (auto sit = cit->second.find(sel); sit != cit->second.end()) return sit->second;
+                }
+                if (auto pit = class_protocols.find(cur); pit != class_protocols.end()) {
+                    for (const auto& pr : pit->second) {
+                        if (seen.insert(pr).second) queue.push_back(pr);
+                    }
+                }
+                if (project_class_protocols_ptr) {
+                    if (auto pit = project_class_protocols_ptr->find(cur); pit != project_class_protocols_ptr->end()) {
+                        for (const auto& pr : pit->second) {
+                            if (seen.insert(pr).second) queue.push_back(pr);
+                        }
+                    }
+                }
+                auto sup = class_super.find(cur);
+                if (sup != class_super.end() && !sup->second.empty()) {
+                    if (seen.insert(sup->second).second) queue.push_back(sup->second);
+                } else if (sdk_super_ptr) {
+                    if (auto s2 = sdk_super_ptr->find(cur); s2 != sdk_super_ptr->end() && !s2->second.empty()) {
+                        if (seen.insert(s2->second).second) queue.push_back(s2->second);
+                    }
+                }
+            }
+            return {};
+        };
+        if (!cls.empty()) {
+            if (std::string r = lookup_in_map(class_selector_ret, cls); !r.empty()) return r;
+            if (sdk_class_selectors_ptr) {
+                if (std::string r = lookup_in_map(*sdk_class_selectors_ptr, cls); !r.empty()) return r;
+            }
+        }
+        if (kCorePinned.contains(sel)) return lookup_sel_ret(sel);
+        return lookup_sel_ret(sel);
+    }
+
+    std::string lookup_sel_ret_class_for(const std::string& cls, const std::string& sel, bool is_class_recv = false) const {
+        auto search_map = [&](const auto& cmap, const std::string& start_cls) -> std::string {
+            std::vector<std::string> queue = {start_cls};
+            std::unordered_set<std::string> seen = {start_cls};
+            for (std::size_t qi = 0; qi < queue.size() && qi < 32; ++qi) {
+                const std::string cur = queue[qi];
+                if (is_class_recv) {
+                    if (auto cit = cmap.find("+" + cur); cit != cmap.end()) {
+                        if (auto sit = cit->second.find(sel); sit != cit->second.end()) return sit->second;
+                    }
+                }
+                if (auto cit = cmap.find(cur); cit != cmap.end()) {
+                    if (auto sit = cit->second.find(sel); sit != cit->second.end()) return sit->second;
+                }
+                if (auto pit = class_protocols.find(cur); pit != class_protocols.end()) {
+                    for (const auto& pr : pit->second) {
+                        if (seen.insert(pr).second) queue.push_back(pr);
+                    }
+                }
+                if (project_class_protocols_ptr) {
+                    if (auto pit = project_class_protocols_ptr->find(cur); pit != project_class_protocols_ptr->end()) {
+                        for (const auto& pr : pit->second) {
+                            if (seen.insert(pr).second) queue.push_back(pr);
+                        }
+                    }
+                }
+                auto sup = class_super.find(cur);
+                if (sup != class_super.end() && !sup->second.empty()) {
+                    if (seen.insert(sup->second).second) queue.push_back(sup->second);
+                } else if (sdk_super_ptr) {
+                    if (auto s2 = sdk_super_ptr->find(cur); s2 != sdk_super_ptr->end() && !s2->second.empty()) {
+                        if (seen.insert(s2->second).second) queue.push_back(s2->second);
+                    }
+                }
+            }
+            return {};
+        };
+        auto resolve_inst = [&](std::string r) -> std::string {
+            return (r == "__INSTANCETYPE__") ? cls : r;
+        };
+        if (!cls.empty()) {
+            if (std::string r = search_map(class_selector_ret_class, cls); !r.empty()) return resolve_inst(std::move(r));
+            if (sdk_class_ret_class_ptr) {
+                if (std::string r = search_map(*sdk_class_ret_class_ptr, cls); !r.empty()) return resolve_inst(std::move(r));
+            }
+        }
+        if (auto rit = selector_ret_class.find(sel); rit != selector_ret_class.end()) return resolve_inst(rit->second);
+        if (sdk_ret_class_ptr) {
+            if (auto rit = sdk_ret_class_ptr->find(sel); rit != sdk_ret_class_ptr->end()) return resolve_inst(rit->second);
+        }
+        return {};
+    }
+
+    std::string lookup_sel_ret_elem_for(const std::string& cls, const std::string& sel, bool is_class_recv = false) const {
+        auto search_map = [&](const auto& cmap, const std::string& start_cls) -> std::string {
+            std::string cur = start_cls;
+            int depth = 0;
+            while (!cur.empty() && depth++ < 10) {
+                if (is_class_recv) {
+                    if (auto cit = cmap.find("+" + cur); cit != cmap.end()) {
+                        if (auto sit = cit->second.find(sel); sit != cit->second.end()) return sit->second;
+                    }
+                }
+                if (auto cit = cmap.find(cur); cit != cmap.end()) {
+                    if (auto sit = cit->second.find(sel); sit != cit->second.end()) return sit->second;
+                }
+                if (auto pit = class_protocols.find(cur); pit != class_protocols.end()) {
+                    for (const auto& pr : pit->second) {
+                        if (auto pcit = cmap.find(pr); pcit != cmap.end()) {
+                            if (auto psit = pcit->second.find(sel); psit != pcit->second.end()) return psit->second;
+                        }
+                    }
+                }
+                if (project_class_protocols_ptr) {
+                    if (auto pit = project_class_protocols_ptr->find(cur); pit != project_class_protocols_ptr->end()) {
+                        for (const auto& pr : pit->second) {
+                            if (auto pcit = cmap.find(pr); pcit != cmap.end()) {
+                                if (auto psit = pcit->second.find(sel); psit != pcit->second.end()) return psit->second;
+                            }
+                        }
+                    }
+                }
+                auto sup = class_super.find(cur);
+                if (sup != class_super.end()) cur = sup->second;
+                else if (sdk_super_ptr) {
+                    auto s2 = sdk_super_ptr->find(cur);
+                    cur = (s2 != sdk_super_ptr->end()) ? s2->second : "";
+                } else cur.clear();
+            }
+            return {};
+        };
+        if (!cls.empty()) {
+            if (std::string r = search_map(class_selector_ret_elem, cls); !r.empty()) return r;
+            if (project_class_ret_elem_ptr) {
+                if (std::string r = search_map(*project_class_ret_elem_ptr, cls); !r.empty()) return r;
+            }
+        }
+        return {};
+    }
+
+    std::string mangle_c_ident(std::string_view s) const {
+        if (!is_objcxx) {
+            if (s == "template" || s == "namespace" || s == "typename" ||
+                s == "explicit" || s == "mutable" || s == "virtual" ||
+                s == "friend" || s == "export" || s == "requires" ||
+                s == "concept" || s == "operator" ||
+                s == "or" || s == "and" || s == "not" || s == "xor" ||
+                s == "bitand" || s == "bitor" || s == "compl" ||
+                s == "and_eq" || s == "or_eq" || s == "xor_eq" || s == "not_eq") {
+                return "_objc_" + std::string(s);
+            }
+            if (in_method_body && brace_depth > 0) {
+                if (s == "class" || s == "this" || s == "new" || s == "delete" ||
+                    s == "private" || s == "protected" || s == "public") {
+                    return "_objc_" + std::string(s);
+                }
+            }
+        }
+        return std::string(s);
+    }
+
+    bool is_known_objc_class(std::string_view name) const {
+        if (name.empty()) return false;
+        std::string s(name);
+        if (declared_classes.contains(s)) return true;
+        if (sdk_classes_ptr && sdk_classes_ptr->contains(s)) return true;
+        if (project_classes_ptr && project_classes_ptr->contains(s)) return true;
+        return false;
+    }
 
     std::string normalize_objc_type(const std::string& raw) const {
+        // Strip Obj-C <Proto>/<Generic> angle brackets (never C++ std:: templates)
+        // and leading/trailing Obj-C qualifiers.
+        static const std::unordered_set<std::string> kCppTemplateNames = {
+            "vector", "map", "unordered_map", "set", "unordered_set", "function",
+            "shared_ptr", "unique_ptr", "weak_ptr", "optional", "pair", "tuple",
+            "array", "span", "deque", "list", "queue", "stack", "atomic", "variant",
+            "basic_string", "basic_string_view", "initializer_list", "reference_wrapper"
+        };
+        std::string cleaned;
+        std::string last_ident;
+        bool stripped_objc_generic = false;
+        std::size_t i = 0;
+        while (i < raw.size()) {
+            if (raw[i] == '<' && !cleaned.contains("::") && !kCppTemplateNames.contains(last_ident) &&
+                (last_ident == "id" || is_known_objc_class(last_ident) || raw.find('*', i) != std::string::npos)) {
+                int d = 1;
+                ++i;
+                while (i < raw.size() && d > 0) {
+                    if (raw[i] == '<') ++d;
+                    else if (raw[i] == '>') --d;
+                    ++i;
+                }
+                stripped_objc_generic = true;
+                continue;
+            }
+            if (is_ident_start(static_cast<unsigned char>(raw[i]))) {
+                std::size_t st = i;
+                while (i < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[i]))) ++i;
+                std::string_view tok(raw.data() + st, i - st);
+                if (is_objc_qualifier(tok) || tok == "oneway" || tok == "IBAction" || tok == "IBOutlet" ||
+                    tok == "nullable" || tok == "nonnull" || tok == "_Nullable" || tok == "_Nonnull" ||
+                    tok == "__nullable" || tok == "__nonnull" || tok == "__kindof" ||
+                    tok == "NS_NOESCAPE" || tok == "CF_NOESCAPE" || tok == "_Null_unspecified" || tok == "_Atomic" ||
+                    tok == "in" || tok == "out" || tok == "inout" || tok == "bycopy" || tok == "byref" ||
+                    tok == "__autoreleasing" || tok == "__strong" || tok == "__weak" || tok == "__unsafe_unretained") {
+                    continue;
+                }
+                last_ident = std::string(tok);
+                if (!cleaned.empty() && cleaned.back() != ' ') cleaned += ' ';
+                cleaned += tok;
+            } else {
+                cleaned += raw[i++];
+            }
+        }
+        while (!cleaned.empty() && std::isspace(static_cast<unsigned char>(cleaned.front()))) cleaned.erase(cleaned.begin());
+        while (!cleaned.empty() && std::isspace(static_cast<unsigned char>(cleaned.back()))) cleaned.pop_back();
         std::string s;
-        for (char c : raw) {
+        for (char c : cleaned) {
             if (c != ' ' && c != '\t') s += c;
         }
         if (s.empty() || s == "void") return "void";
-        if (s == "id" || s == "instancetype" || s == "::ftlc_objc::id") return "::ftlc_objc::id";
-        if (s == "NSInteger") return "long";
-        if (s == "NSUInteger") return "unsigned long";
-        if (s == "BOOL") return "signed char";
-        if (s == "CGFloat") return "double";
-        if (s == "constchar*" || s == "char*") return raw;
-        if (!s.empty() && s.back() == '*') {
-            std::string base = s.substr(0, s.size() - 1);
-            if (base.starts_with("NS") || base.starts_with("UI") || base.starts_with("VZ") ||
-                declared_classes.contains(base)) {
-                return "::ftlc_objc::id";
+        // Block parameter type: `Ret ( ^ )(Args...)` (any spacing) -> `std::function<Ret(Args...)>`
+        if (const std::size_t caret = cleaned.find('^'); caret != std::string::npos) {
+            std::size_t lp_c = cleaned.rfind('(', caret);
+            std::size_t rp_c = cleaned.find(')', caret);
+            if (lp_c != std::string::npos && rp_c != std::string::npos) {
+                std::string rpart = cleaned.substr(0, lp_c);
+                std::size_t lp = cleaned.find('(', rp_c + 1);
+                std::size_t rp = (lp != std::string::npos) ? cleaned.rfind(')') : std::string::npos;
+                std::string apart = (lp != std::string::npos && rp != std::string::npos && rp > lp)
+                                        ? cleaned.substr(lp + 1, rp - lp - 1) : "";
+                std::string ac = apart;
+                while (!ac.empty() && ac.front() == ' ') ac.erase(ac.begin());
+                while (!ac.empty() && ac.back() == ' ') ac.pop_back();
+                if (ac == "void") ac.clear();
+                // Recursively normalize nested Obj-C block types & decay C99 array/VLA params inside block parameter list
+                if (ac.contains('^') || ac.contains('[')) {
+                    std::vector<std::string> params_out;
+                    std::size_t ps = 0;
+                    int pd = 0;
+                    for (std::size_t j = 0; j <= ac.size(); ++j) {
+                        if (j < ac.size()) {
+                            if (ac[j] == '(') ++pd;
+                            else if (ac[j] == ')') --pd;
+                        }
+                        if (j == ac.size() || (pd == 0 && ac[j] == ',')) {
+                            std::string part = ac.substr(ps, j - ps);
+                            while (!part.empty() && part.front() == ' ') part.erase(part.begin());
+                            while (!part.empty() && part.back() == ' ') part.pop_back();
+                            if (part.contains('^')) {
+                                part = normalize_objc_type(part);
+                            } else if (const std::size_t lb = part.find('['); lb != std::string::npos && part.back() == ']') {
+                                // Decay `T name [ N ]` -> `T * name` (matches C/Obj-C function parameter array decay)
+                                std::string head = part.substr(0, lb);
+                                while (!head.empty() && head.back() == ' ') head.pop_back();
+                                std::size_t id_end = head.size();
+                                std::size_t id_start = id_end;
+                                while (id_start > 0 && is_ident_cont(static_cast<unsigned char>(head[id_start - 1]))) --id_start;
+                                if (id_start > 0 && id_start < id_end) {
+                                    part = head.substr(0, id_start) + "* " + head.substr(id_start);
+                                } else {
+                                    part = head + " *";
+                                }
+                            }
+                            params_out.push_back(std::move(part));
+                            ps = j + 1;
+                        }
+                    }
+                    ac.clear();
+                    for (std::size_t pi = 0; pi < params_out.size(); ++pi) {
+                        if (pi > 0) ac += ", ";
+                        ac += params_out[pi];
+                    }
+                }
+                const bool is_block_ptr = cleaned.substr(caret + 1, rp_c - caret - 1).contains('*');
+                return "::ftlc_objc::Block<" + normalize_objc_type(rpart) + "(" + ac + ")>" + (is_block_ptr ? "*" : "");
             }
         }
-        return raw;
+        if (s == "id" || s == "instancetype" || s == "::ftlc_objc::id") return "::ftlc_objc::id";
+        if (current_generic_params.contains(s) || s == "ObjectType" || s == "KeyType") return "::ftlc_objc::id";
+        if (s == "void*" || s == "constvoid*") return "::ftlc_objc::AnyVoidPtr";
+        if (s == "NSInteger" || s == "NSComparisonResult") return "long";
+        if (s == "NSUInteger") return "unsigned long";
+        if (s == "BOOL") return "signed char";
+        if (s == "CGFloat" || s == "NSTimeInterval" || s == "CFTimeInterval") return "double";
+        if (s == "constchar*" || s == "char*") return cleaned;
+        if (s.ends_with("[]")) {
+            std::string base = s.substr(0, s.size() - 2);
+            if (base == "id" || is_known_objc_class(base)) {
+                return "::ftlc_objc::id*";
+            }
+            std::size_t lb = cleaned.rfind('[');
+            std::string cbase = (lb != std::string::npos) ? cleaned.substr(0, lb) : cleaned;
+            while (!cbase.empty() && std::isspace(static_cast<unsigned char>(cbase.back()))) cbase.pop_back();
+            return cbase + " *";
+        }
+        if (s.ends_with("**")) {
+            std::string base = s.substr(0, s.size() - 2);
+            if (stripped_objc_generic || base == "id" || is_known_objc_class(base)) {
+                return "::ftlc_objc::id*";
+            }
+        }
+        if (stripped_objc_generic && !s.empty() && s.back() == '*') return "::ftlc_objc::id";
+        if (!s.empty() && s.back() == '*') {
+            std::string base = s.substr(0, s.size() - 1);
+            if (base == "id") return "::ftlc_objc::id*";
+            if (is_known_objc_class(base)) {
+                return "::ftlc_objc::id";
+            }
+            // Macro-wrapped generic Obj-C class pointer: e.g. `ErasedGeneric(KnownCls, ...) *`
+            if (auto lp = base.find('('); lp != std::string::npos && base.back() == ')') {
+                std::size_t a0 = lp + 1;
+                std::size_t a1 = a0;
+                while (a1 < base.size() && is_ident_cont(static_cast<unsigned char>(base[a1]))) ++a1;
+                if (a1 > a0 && is_known_objc_class(std::string_view(base).substr(a0, a1 - a0))) {
+                    return "::ftlc_objc::id";
+                }
+            }
+        }
+        return cleaned;
     }
 
     std::string lookup_sel_ret(const std::string& sel) const {
-        auto it = selector_ret_types.find(sel);
-        if (it != selector_ret_types.end()) return it->second;
+        if (auto it = selector_ret_types.find(sel); it != selector_ret_types.end()) return it->second;
+        if (sdk_selectors_ptr) {
+            if (auto it = sdk_selectors_ptr->find(sel); it != sdk_selectors_ptr->end()) return it->second;
+        }
         return "::ftlc_objc::id";
     }
 
@@ -642,7 +1312,10 @@ struct Transpiler {
 
     bool is_class_receiver(std::string_view name) const {
         if (name.empty()) return false;
-        if (declared_classes.contains(std::string(name))) return true;
+        std::string s(name);
+        if (declared_classes.contains(s)) return true;
+        if (sdk_classes_ptr && sdk_classes_ptr->contains(s)) return true;
+        if (project_classes_ptr && project_classes_ptr->contains(s)) return true;
         if (name.contains('_')) return false;
         if (is_known_apple_prefix(name)) return true;
         if (std::isupper(static_cast<unsigned char>(name[0]))) {
@@ -777,15 +1450,21 @@ struct Transpiler {
             }
         }
 
-        // Case A: keyword selector `[recv key:arg ...]`
+        // Case A: keyword selector `[recv key:arg ...]` (including macro token-pasted `pref##PARAM##suf:arg`)
         if (first_colon < close_idx) {
             // Check for token before colon
             if (first_colon == open_idx + 1) return res;  // `[:...]` no receiver
             if (toks[first_colon - 1].kind == TokKind::Ident) {
+                std::size_t kw_start = first_colon - 1;
+                while (kw_start >= open_idx + 3 &&
+                       toks[kw_start - 1].kind == TokKind::Op && text(kw_start - 1) == "##" &&
+                       toks[kw_start - 2].kind == TokKind::Ident) {
+                    kw_start -= 2;
+                }
                 // Must have at least 1 token before the keyword ident as receiver
-                if (first_colon - 1 <= open_idx + 1) return res;
+                if (kw_start <= open_idx + 1) return res;
                 res.is_msg = true;
-                res.recv_end = first_colon - 1;
+                res.recv_end = kw_start;
                 res.has_keywords = true;
                 return res;
             }
@@ -802,8 +1481,31 @@ struct Transpiler {
             TokKind prev_k = toks[close_idx - 2].kind;
             bool can_end_recv = false;
             if (prev_k == TokKind::Ident) {
-                can_end_recv = !is_non_receiver_keyword(text(close_idx - 2));
-            } else if (prev_k == TokKind::RBracket || prev_k == TokKind::RParen ||
+                bool prev_is_member = (close_idx >= open_idx + 3 &&
+                                       (toks[close_idx - 3].kind == TokKind::Dot ||
+                                        toks[close_idx - 3].kind == TokKind::Arrow));
+                can_end_recv = prev_is_member || !is_non_receiver_keyword(text(close_idx - 2));
+            } else if (prev_k == TokKind::RParen) {
+                // Never treat a C cast inside an array subscript like `arr[(size_t)idx]` as an Obj-C unary message send
+                bool is_c_type_cast = false;
+                if (toks[open_idx + 1].kind == TokKind::LParen && find_matching(open_idx + 1) == close_idx - 2) {
+                    if (open_idx + 3 == close_idx - 2 && toks[open_idx + 2].kind == TokKind::Ident) {
+                        std::string_view ct = text(open_idx + 2);
+                        if (ct == "size_t" || ct == "ssize_t" || ct == "int" || ct == "long" || ct == "short" ||
+                            ct == "char" || ct == "unsigned" || ct == "signed" || ct == "NSInteger" ||
+                            ct == "NSUInteger" || ct == "int32_t" || ct == "uint32_t" || ct == "int64_t" ||
+                            ct == "uint64_t" || ct == "intptr_t" || ct == "uintptr_t" || ct == "ptrdiff_t" ||
+                            ct == "CFIndex" || ct == "unichar") {
+                            is_c_type_cast = true;
+                        }
+                    } else if (open_idx + 4 == close_idx - 2 && toks[open_idx + 2].kind == TokKind::Ident &&
+                               toks[open_idx + 3].kind == TokKind::Ident &&
+                               (text(open_idx + 2) == "unsigned" || text(open_idx + 2) == "signed" || text(open_idx + 2) == "long")) {
+                        is_c_type_cast = true;
+                    }
+                }
+                can_end_recv = !is_c_type_cast;
+            } else if (prev_k == TokKind::RBracket ||
                        prev_k == TokKind::RBrace || prev_k == TokKind::AtString ||
                        prev_k == TokKind::AtNumber || prev_k == TokKind::String) {
                 can_end_recv = true;
@@ -844,12 +1546,229 @@ struct Transpiler {
     // Lower a preprocessor directive line
     void emit_preproc(std::size_t i, std::string& out) {
         std::string_view raw = text(i);
-        // Check for #import
+        // Rewrite Clang Obj-C feature checks and inline-asm __aarch64__ guards when lowering for FTLC
+        if (!parse_only && (raw.contains("__has_feature(objc_fixed_enum)") || raw.contains("__has_feature(objc_arc)"))) {
+            std::string patched(raw);
+            std::size_t fp = 0;
+            while ((fp = patched.find("__has_feature(objc_fixed_enum)", fp)) != std::string::npos) {
+                patched.replace(fp, 30, "1");
+            }
+            fp = 0;
+            const char* arc_val = no_arc ? "0" : "1";
+            while ((fp = patched.find("__has_feature(objc_arc)", fp)) != std::string::npos) {
+                patched.replace(fp, 23, arc_val);
+            }
+            out += patched;
+            return;
+        }
+        if (!parse_only && raw.contains("defined(__aarch64__)")) {
+            std::string patched(raw);
+            std::size_t fp = 0;
+            while ((fp = patched.find("defined(__aarch64__)", fp)) != std::string::npos) {
+                patched.replace(fp, 20, "0");
+            }
+            out += patched;
+            return;
+        }
+        // Expose C-only `#ifndef __cplusplus` (without `#else`) declarations (e.g. C99 `restrict` prototypes) in `.m` files
+        if (!parse_only && !is_objcxx && raw == "#ifndef __cplusplus") {
+            int depth = 1;
+            bool has_else = false;
+            for (std::size_t q = i + 1; q < toks.size() && depth > 0; ++q) {
+                if (toks[q].kind != TokKind::Preproc) continue;
+                std::string_view pr = text(q);
+                if (pr.starts_with("#if")) ++depth;
+                else if (pr.starts_with("#endif")) --depth;
+                else if (depth == 1 && (pr.starts_with("#else") || pr.starts_with("#elif"))) has_else = true;
+            }
+            if (!has_else) {
+                out += "#if 1";
+                return;
+            }
+        }
+        if (!parse_only && raw.starts_with("#define ")) {
+            // Rewrite forward-enum macros `#define MACRO(X) enum X : <T>` to `typedef <T> X` so they match integer-typed `NS_ENUM` in C++23
+            if (raw.contains("enum ") && raw.contains(':')) {
+                std::size_t lp = raw.find('(');
+                std::size_t rp = (lp != std::string_view::npos) ? raw.find(')', lp + 1) : std::string_view::npos;
+                if (lp != std::string_view::npos && rp != std::string_view::npos) {
+                    std::string_view mparam = raw.substr(lp + 1, rp - lp - 1);
+                    while (!mparam.empty() && mparam.front() == ' ') mparam.remove_prefix(1);
+                    while (!mparam.empty() && mparam.back() == ' ') mparam.remove_suffix(1);
+                    std::string_view body = raw.substr(rp + 1);
+                    while (!body.empty() && (body.front() == ' ' || body.front() == '\t')) body.remove_prefix(1);
+                    if (body.starts_with("enum ") && !body.contains('{') && !mparam.empty() && !mparam.contains(',')) {
+                        std::string_view after_enum = body.substr(5);
+                        while (!after_enum.empty() && after_enum.front() == ' ') after_enum.remove_prefix(1);
+                        if (after_enum.starts_with(mparam)) {
+                            std::string_view rest = after_enum.substr(mparam.size());
+                            while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+                            if (rest.starts_with(":")) {
+                                std::string_view underlying = rest.substr(1);
+                                while (!underlying.empty() && underlying.front() == ' ') underlying.remove_prefix(1);
+                                while (!underlying.empty() && (underlying.back() == ' ' || underlying.back() == '\r' || underlying.back() == '\t')) underlying.remove_suffix(1);
+                                if (!underlying.empty()) {
+                                    out += raw.substr(0, rp + 1);
+                                    out += " typedef ";
+                                    out += underlying;
+                                    out += ' ';
+                                    out += mparam;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Track `#define Alias KnownObjCClass` (e.g. `#define Profile NSDictionary`) and NSString macros (single or multiline)
+            std::size_t ns = 8;
+            while (ns < raw.size() && (raw[ns] == ' ' || raw[ns] == '\t')) ++ns;
+            std::size_t ne = ns;
+            while (ne < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[ne]))) ++ne;
+            std::string_view mname = raw.substr(ns, ne - ns);
+            // Record identifiers referenced inside `#define` bodies (e.g. ivars used in local helper macros)
+            {
+                std::size_t scan_k = ne;
+                if (scan_k < raw.size() && raw[scan_k] == '(') {
+                    std::size_t rp = raw.find(')', scan_k + 1);
+                    if (rp != std::string_view::npos) scan_k = rp + 1;
+                }
+                while (scan_k < raw.size()) {
+                    if (is_ident_start(static_cast<unsigned char>(raw[scan_k]))) {
+                        std::size_t is = scan_k;
+                        while (scan_k < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[scan_k]))) ++scan_k;
+                        std::string_view idw = raw.substr(is, scan_k - is);
+                        if (idw.size() >= 2 && idw[0] == '_' && idw[1] != '_') {
+                            macro_used_idents.insert(std::string(idw));
+                        }
+                    } else {
+                        ++scan_k;
+                    }
+                }
+            }
+            // Flatten line continuations `\\\n` for macro body classification
+            auto flatten_macro_body = [](std::string_view body) -> std::string {
+                std::string flat;
+                flat.reserve(body.size());
+                for (std::size_t k = 0; k < body.size(); ++k) {
+                    if (body[k] == '\\' && k + 1 < body.size() && (body[k + 1] == '\n' || body[k + 1] == '\r')) {
+                        if (body[k + 1] == '\r' && k + 2 < body.size() && body[k + 2] == '\n') k += 2;
+                        else ++k;
+                        flat += ' ';
+                    } else if (body[k] == '\n' || body[k] == '\r') {
+                        flat += ' ';
+                    } else {
+                        flat += body[k];
+                    }
+                }
+                return flat;
+            };
+            if (!mname.empty() && ne < raw.size() && (raw[ne] == ' ' || raw[ne] == '\t' || raw[ne] == '\\')) {
+                std::string flat = flatten_macro_body(raw.substr(ne));
+                std::size_t fs = 0;
+                while (fs < flat.size() && std::isspace(static_cast<unsigned char>(flat[fs]))) ++fs;
+                if (fs + 1 < flat.size() && flat[fs] == '@' && flat[fs + 1] == '"') {
+                    nsstring_macros.insert(std::string(mname));
+                }
+                std::size_t ve = fs;
+                while (ve < flat.size() && is_ident_cont(static_cast<unsigned char>(flat[ve]))) ++ve;
+                std::size_t tail = ve;
+                while (tail < flat.size() && std::isspace(static_cast<unsigned char>(flat[tail]))) ++tail;
+                if (ve > fs && tail == flat.size()) {
+                    std::string_view target_cls = std::string_view(flat).substr(fs, ve - fs);
+                    if (is_known_objc_class(target_cls)) {
+                        declared_classes.insert(std::string(mname));
+                    }
+                }
+                // Detect object-like `#define MACRO` whose body is an Obj-C method (`- (...)sel { ... }` or `+ (...)sel { ... }`)
+                if (fs + 2 < flat.size() && (flat[fs] == '-' || flat[fs] == '+') &&
+                    flat.find('(', fs) != std::string::npos && flat.find('{', fs) != std::string::npos) {
+                    objc_method_macros[std::string(mname)] = flat.substr(fs);
+                    out += "#define " + std::string(mname);
+                    return;
+                }
+            } else if (!mname.empty() && ne < raw.size() && raw[ne] == '(') {
+                // Detect function-like `#define NAME(p1, p2, ...)` whose body defines Obj-C methods (`+ (...)` / `- (...)`)
+                // or forwards to another recorded function-like Obj-C method macro!
+                std::size_t rp = raw.find(')', ne + 1);
+                if (rp != std::string_view::npos) {
+                    std::string flat = flatten_macro_body(raw.substr(rp + 1));
+                    std::size_t fs = 0;
+                    while (fs < flat.size() && std::isspace(static_cast<unsigned char>(flat[fs]))) ++fs;
+                    std::string_view fv = (fs < flat.size()) ? std::string_view(flat).substr(fs) : std::string_view{};
+                    auto has_objc_method_def = [](std::string_view s) {
+                        for (std::size_t p = 0; p + 3 < s.size(); ++p) {
+                            if ((s[p] == '+' || s[p] == '-') && (p == 0 || s[p - 1] == ' ' || s[p - 1] == ';' || s[p - 1] == '}')) {
+                                std::size_t q = p + 1;
+                                while (q < s.size() && s[q] == ' ') ++q;
+                                if (q < s.size() && s[q] == '(') {
+                                    std::size_t cl = s.find(')', q + 1);
+                                    if (cl != std::string_view::npos && cl + 1 < s.size() && s.find('{', cl + 1) != std::string_view::npos) {
+                                        std::size_t ns2 = cl + 1;
+                                        while (ns2 < s.size() && s[ns2] == ' ') ++ns2;
+                                        if (ns2 < s.size() && is_ident_start(static_cast<unsigned char>(s[ns2]))) return true;
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    };
+                    std::size_t fi = 0;
+                    while (fi < fv.size() && is_ident_cont(static_cast<unsigned char>(fv[fi]))) ++fi;
+                    std::string first_id(fv.substr(0, fi));
+                    bool calls_known_method_macro = (!first_id.empty() && fi < fv.size() && fv[fi] == '(' &&
+                                                     objc_func_method_macros.contains(first_id));
+                    if (has_objc_method_def(fv) || calls_known_method_macro) {
+                        FuncMacroDef def;
+                        std::size_t q = ne + 1;
+                        while (q < rp) {
+                            while (q < rp && !is_ident_start(static_cast<unsigned char>(raw[q]))) ++q;
+                            std::size_t qs = q;
+                            while (q < rp && is_ident_cont(static_cast<unsigned char>(raw[q]))) ++q;
+                            if (q > qs) def.params.emplace_back(raw.substr(qs, q - qs));
+                        }
+                        def.body = std::string(fv);
+                        objc_func_method_macros[std::string(mname)] = std::move(def);
+                        out += "#define " + std::string(mname) + "(...)";
+                        return;
+                    }
+                }
+            }
+        }
+        // Track #if/#ifdef/#ifndef/#else/#elif/#endif so headers imported inside a false #if branch
+        // never block the #else branch (or later unconditional imports) from inlining the same header!
+        if (!parse_only && imported_headers) {
+            std::size_t dp = 1;
+            while (dp < raw.size() && (raw[dp] == ' ' || raw[dp] == '\t')) ++dp;
+            std::size_t de = dp;
+            while (de < raw.size() && std::isalpha(static_cast<unsigned char>(raw[de]))) ++de;
+            std::string_view dkw = raw.substr(dp, de - dp);
+            if (dkw == "if" || dkw == "ifdef" || dkw == "ifndef") {
+                preproc_import_stack.push_back(PreprocSnapshot{*imported_headers, emitted_ivar_tags, emitted_class_aliases});
+            } else if (dkw == "else" || dkw == "elif") {
+                if (!preproc_import_stack.empty()) {
+                    *imported_headers = preproc_import_stack.back().imported;
+                    emitted_ivar_tags = preproc_import_stack.back().ivar_tags;
+                    emitted_class_aliases = preproc_import_stack.back().class_aliases;
+                }
+            } else if (dkw == "endif") {
+                if (!preproc_import_stack.empty()) {
+                    *imported_headers = std::move(preproc_import_stack.back().imported);
+                    emitted_ivar_tags = std::move(preproc_import_stack.back().ivar_tags);
+                    emitted_class_aliases = std::move(preproc_import_stack.back().class_aliases);
+                    preproc_import_stack.pop_back();
+                }
+            }
+        }
+        // Check for #import or #include "..." of Obj-C headers
         std::size_t p = 1;  // skip '#'
         while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t')) ++p;
-        if (raw.substr(p, 6) == "import" && p + 6 < raw.size() &&
-            (raw[p + 6] == ' ' || raw[p + 6] == '\t' || raw[p + 6] == '<' || raw[p + 6] == '"')) {
-            p += 6;
+        const bool is_import = (raw.substr(p, 6) == "import" && p + 6 < raw.size() &&
+                                (raw[p + 6] == ' ' || raw[p + 6] == '\t' || raw[p + 6] == '<' || raw[p + 6] == '"'));
+        const bool is_include = (!is_import && raw.substr(p, 7) == "include" && p + 7 < raw.size() &&
+                                 (raw[p + 7] == ' ' || raw[p + 7] == '\t' || raw[p + 7] == '"'));
+        if (is_import || is_include) {
+            p += is_import ? 6 : 7;
             while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t')) ++p;
             if (p < raw.size() && raw[p] == '<') {
                 std::size_t end = raw.find('>', p + 1);
@@ -870,6 +1789,23 @@ struct Transpiler {
                             if (fw == "Foundation") needs_runtime = true;
                             return;
                         }
+                        // Check if <Dir/Header.h> resolves to a local project/ThirdParty Obj-C header (e.g. <SSKeychain/SSKeychain.h>)
+                        std::string rel_path(path);
+                        std::string base_name = (slash != std::string_view::npos) ? std::string(path.substr(slash + 1)) : rel_path;
+                        std::string resolved;
+                        if (header_index_ptr) {
+                            if (auto it = header_index_ptr->find(rel_path); it != header_index_ptr->end()) resolved = it->second;
+                            else if (auto it2 = header_index_ptr->find(base_name); it2 != header_index_ptr->end()) resolved = it2->second;
+                        }
+                        if (resolved.empty()) {
+                            for (const auto& dir : include_dirs) {
+                                std::string cand = dir.empty() ? rel_path : (dir + "/" + rel_path);
+                                if (std::filesystem::exists(cand)) { resolved = cand; break; }
+                            }
+                        }
+                        if (!resolved.empty()) {
+                            if (inline_objc_header(resolved, out)) return;
+                        }
                         if (required_fw_set.insert(std::string(fw)).second) {
                             required_frameworks.push_back(std::string(fw));
                         }
@@ -884,43 +1820,30 @@ struct Transpiler {
                     std::size_t qend = raw.find('"', p + 1);
                     if (qend != std::string_view::npos) {
                         std::string rel(raw.substr(p + 1, qend - (p + 1)));
-                        std::string hdr_src;
                         std::string resolved;
-                        for (const auto& dir : include_dirs) {
-                            std::string cand = dir.empty() ? rel : (dir + "/" + rel);
-                            if (read_file_all(cand, hdr_src)) {
-                                resolved = cand;
-                                break;
+                        if (rel.starts_with("/") && std::filesystem::exists(rel)) {
+                            resolved = rel;
+                        } else if (header_index_ptr) {
+                            if (auto it = header_index_ptr->find(rel); it != header_index_ptr->end()) {
+                                resolved = it->second;
+                            } else if (auto sl = rel.find_last_of('/'); sl != std::string::npos) {
+                                std::string bn = rel.substr(sl + 1);
+                                if (auto it2 = header_index_ptr->find(bn); it2 != header_index_ptr->end()) {
+                                    resolved = it2->second;
+                                }
                             }
                         }
-                        if (!resolved.empty() &&
-                            (hdr_src.contains("@interface") ||
-                             hdr_src.contains("@protocol") ||
-                             hdr_src.contains("@property") ||
-                             hdr_src.contains("@class"))) {
-                            if (!imported_headers || imported_headers->insert(resolved).second) {
-                                Lexer hlex{hdr_src};
-                                std::vector<Token> htoks;
-                                if (hlex.tokenize(htoks)) {
-                                    Transpiler htp{hdr_src, htoks, {}, emitted_fw_headers, required_frameworks,
-                                                   required_fw_set, declared_classes, false, false, needs_runtime,
-                                                   selector_ret_types, include_dirs, imported_headers};
-                                    std::string hbody;
-                                    htp.lower_range(0, htoks.size(), hbody, false);
-                                    if (!htp.has_err) {
-                                        emitted_fw_headers = std::move(htp.emitted_fw_headers);
-                                        required_frameworks = std::move(htp.required_frameworks);
-                                        required_fw_set = std::move(htp.required_fw_set);
-                                        declared_classes = std::move(htp.declared_classes);
-                                        selector_ret_types = std::move(htp.selector_ret_types);
-                                        needs_runtime = needs_runtime || htp.needs_runtime;
-                                        out += hbody;
-                                        return;
-                                    }
+                        if (resolved.empty()) {
+                            for (const auto& dir : include_dirs) {
+                                std::string cand = dir.empty() ? rel : (dir + "/" + rel);
+                                if (std::filesystem::exists(cand)) {
+                                    resolved = cand;
+                                    break;
                                 }
-                            } else {
-                                return;
                             }
+                        }
+                        if (!resolved.empty()) {
+                            if (inline_objc_header(resolved, out)) return;
                         }
                     }
                     out += "#include ";
@@ -929,7 +1852,549 @@ struct Transpiler {
                 return;
             }
         }
+        // Lower Obj-C constructs inside #define macros (`@"..."`, `@#X`, `@selector(...)`, `^(...)`, `[...]`, `self.prop`, `for (... in ...)`, `obj->ivar_`)
+        if (!parse_only && raw.starts_with("#define ") &&
+            (raw.contains("@\"") || raw.contains("@#") || raw.contains("self.") ||
+             raw.contains("@selector(") || raw.contains("^(") || raw.contains("^{") ||
+             raw.contains("->") || (raw.contains("for (") && raw.contains(" in ")) ||
+             (raw.contains('[') && raw.contains(']')))) {
+            // Split `#define NAME[(params)] ` header from macro body
+            std::size_t ns = 8;
+            while (ns < raw.size() && (raw[ns] == ' ' || raw[ns] == '\t')) ++ns;
+            std::size_t ne = ns;
+            while (ne < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[ne]))) ++ne;
+            std::size_t hdr_end = ne;
+            std::unordered_set<std::string> mparams;
+            if (hdr_end < raw.size() && raw[hdr_end] == '(') {
+                std::size_t rp = raw.find(')', hdr_end + 1);
+                if (rp != std::string_view::npos) {
+                    std::size_t q = hdr_end + 1;
+                    while (q < rp) {
+                        while (q < rp && !is_ident_start(static_cast<unsigned char>(raw[q]))) ++q;
+                        std::size_t qs = q;
+                        while (q < rp && is_ident_cont(static_cast<unsigned char>(raw[q]))) ++q;
+                        if (q > qs) mparams.insert(std::string(raw.substr(qs, q - qs)));
+                    }
+                    hdr_end = rp + 1;
+                }
+            }
+            // Invoke mini-transpiler on macro bodies containing Obj-C selectors, blocks, or message sends
+            auto has_objc_bracket_in_macro = [](std::string_view s) {
+                std::size_t lb = s.find('[');
+                while (lb != std::string_view::npos) {
+                    std::size_t rb = s.find(']', lb + 1);
+                    if (rb == std::string_view::npos) break;
+                    std::string_view inside = s.substr(lb + 1, rb - lb - 1);
+                    // Obj-C message send has receiver + space + selector, or keyword selector `:`
+                    if (inside.contains(' ') || inside.contains(':')) {
+                        return true;
+                    }
+                    lb = s.find('[', lb + 1);
+                }
+                return false;
+            };
+            if (raw.contains("@selector(") || raw.contains("^(") || raw.contains("^{") ||
+                (raw.contains("for (") && raw.contains(" in ")) ||
+                has_objc_bracket_in_macro(raw.substr(hdr_end))) {
+                std::string mhead(raw.substr(0, hdr_end));
+                std::string raw_body(raw.substr(hdr_end));
+                // Strip line continuations `\\\n`
+                std::string flat;
+                flat.reserve(raw_body.size());
+                for (std::size_t k = 0; k < raw_body.size(); ++k) {
+                    if (raw_body[k] == '\\' && k + 1 < raw_body.size() && (raw_body[k + 1] == '\n' || raw_body[k + 1] == '\r')) {
+                        if (raw_body[k + 1] == '\r' && k + 2 < raw_body.size() && raw_body[k + 2] == '\n') k += 2;
+                        else ++k;
+                        flat += ' ';
+                    } else if (raw_body[k] == '\n' || raw_body[k] == '\r') {
+                        flat += ' ';
+                    } else {
+                        flat += raw_body[k];
+                    }
+                }
+                // Rewrite `@#ident` (including `@#ident "lit" varargs` prefix-concat) and `@selector(A##B)` before lexing
+                std::string pre;
+                pre.reserve(flat.size() + 32);
+                for (std::size_t k = 0; k < flat.size(); ) {
+                    if (flat[k] == '@' && k + 1 < flat.size() && flat[k + 1] == '#') {
+                        needs_runtime = true;
+                        std::size_t q = k + 2;
+                        std::string pref_expr = "#";
+                        while (q < flat.size() && is_ident_cont(static_cast<unsigned char>(flat[q]))) pref_expr += flat[q++];
+                        // Check for adjacent C string literals and/or trailing variadic macro param (e.g. `@#cond ": " args`)
+                        std::size_t scan = q;
+                        while (scan < flat.size()) {
+                            std::size_t ws = scan;
+                            while (ws < flat.size() && std::isspace(static_cast<unsigned char>(flat[ws]))) ++ws;
+                            if (ws < flat.size() && flat[ws] == '"') {
+                                std::size_t se = ws + 1;
+                                while (se < flat.size() && flat[se] != '"') {
+                                    if (flat[se] == '\\' && se + 1 < flat.size()) ++se;
+                                    ++se;
+                                }
+                                if (se < flat.size()) {
+                                    pref_expr += ' ';
+                                    pref_expr.append(flat, ws, se - ws + 1);
+                                    scan = se + 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        std::size_t ws2 = scan;
+                        while (ws2 < flat.size() && std::isspace(static_cast<unsigned char>(flat[ws2]))) ++ws2;
+                        std::size_t id2 = ws2;
+                        while (id2 < flat.size() && is_ident_cont(static_cast<unsigned char>(flat[id2]))) ++id2;
+                        std::string tail_id = (id2 > ws2) ? flat.substr(ws2, id2 - ws2) : std::string{};
+                        if (!tail_id.empty() && mparams.contains(tail_id)) {
+                            pre += " ftlc_objc::fmt_prefix(";
+                            pre += pref_expr;
+                            pre += "), ";
+                            pre += tail_id;
+                            k = id2;
+                        } else {
+                            pre += " ftlc_objc::ns_string(";
+                            pre += pref_expr;
+                            pre += ')';
+                            k = scan;
+                        }
+                        continue;
+                    }
+                    if (flat.compare(k, 10, "@selector(") == 0) {
+                        std::size_t rp = flat.find(')', k + 10);
+                        if (rp != std::string::npos) {
+                            std::string inner = flat.substr(k + 10, rp - (k + 10));
+                            if (inner.contains("##")) {
+                                needs_runtime = true;
+                                pre += "::ftlc_objc::register_sel(";
+                                std::size_t p2 = 0;
+                                bool first_p = true;
+                                while (p2 < inner.size()) {
+                                    std::size_t pp = inner.find("##", p2);
+                                    std::string piece = (pp == std::string::npos) ? inner.substr(p2) : inner.substr(p2, pp - p2);
+                                    while (!piece.empty() && piece.front() == ' ') piece.erase(piece.begin());
+                                    while (!piece.empty() && piece.back() == ' ') piece.pop_back();
+                                    if (!piece.empty()) {
+                                        if (!first_p) pre += ' ';
+                                        first_p = false;
+                                        if (mparams.contains(piece)) { pre += '#'; pre += piece; }
+                                        else { pre += '"'; pre += piece; pre += '"'; }
+                                    }
+                                    if (pp == std::string::npos) break;
+                                    p2 = pp + 2;
+                                }
+                                pre += ')';
+                                k = rp + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    pre += flat[k++];
+                }
+                Lexer mlex{pre};
+                std::vector<Token> mtoks;
+                if (mlex.tokenize(mtoks)) {
+                    Transpiler mtp{pre, mtoks};
+                    mtp.sdk_classes_ptr = sdk_classes_ptr;
+                    mtp.project_classes_ptr = project_classes_ptr;
+                    mtp.project_enum_types_ptr = project_enum_types_ptr;
+                    mtp.sdk_extern_ids_ptr = sdk_extern_ids_ptr;
+                    mtp.sdk_selectors_ptr = sdk_selectors_ptr;
+                    mtp.sdk_class_selectors_ptr = sdk_class_selectors_ptr;
+                    mtp.declared_classes = declared_classes;
+                    mtp.selector_ret_types = selector_ret_types;
+                    mtp.class_selector_ret = class_selector_ret;
+                    mtp.active_macro_params = mparams;
+                    mtp.is_objcxx = is_objcxx;
+                    std::string mlower;
+                    mtp.lower_range(0, mtoks.empty() ? 0 : mtoks.size() - 1, mlower, false);
+                    if (!mtp.has_err) {
+                        needs_runtime = needs_runtime || mtp.needs_runtime;
+                        for (char& ch : mlower) { if (ch == '\n' || ch == '\r') ch = ' '; }
+                        out += mhead;
+                        if (!mlower.empty() && mlower.front() != ' ') out += ' ';
+                        out += mlower;
+                        return;
+                    }
+                }
+            }
+            std::string patched;
+            patched.reserve(raw.size() + 64);
+            for (std::size_t k = 0; k < raw.size(); ) {
+                if (raw[k] == '@' && k + 1 < raw.size() && raw[k + 1] == '#') {
+                    needs_runtime = true;
+                    patched += "::ftlc_objc::ns_string(#";
+                    k += 2;
+                    while (k < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[k]))) patched += raw[k++];
+                    patched += ')';
+                } else if (raw[k] == '@' && k + 1 < raw.size() && raw[k + 1] == '"') {
+                    needs_runtime = true;
+                    patched += "::ftlc_objc::ns_string(\"";
+                    k += 2;
+                    while (k < raw.size() && raw[k] != '"') {
+                        if (raw[k] == '\\' && k + 1 < raw.size()) {
+                            patched += raw[k++];
+                        }
+                        patched += raw[k++];
+                    }
+                    if (k < raw.size()) { patched += '"'; ++k; }
+                    patched += ')';
+                } else if (raw.compare(k, 5, "self.") == 0 &&
+                           (k == 0 || !is_ident_cont(static_cast<unsigned char>(raw[k - 1]))) &&
+                           k + 5 < raw.size() && is_ident_start(static_cast<unsigned char>(raw[k + 5]))) {
+                    std::size_t ps = k + 5;
+                    std::size_t pe = ps;
+                    while (pe < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[pe]))) ++pe;
+                    std::string prop(raw.substr(ps, pe - ps));
+                    needs_runtime = true;
+                    patched += "::ftlc_objc::msg_send<" + lookup_sel_ret(prop) + ">(self, FTLC_SEL(\"" + prop + "\"))";
+                    k = pe;
+                } else if (is_ident_start(static_cast<unsigned char>(raw[k]))) {
+                    std::size_t is = k;
+                    while (k < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[k]))) ++k;
+                    std::string idw(raw.substr(is, k - is));
+                    // Inside a `#define`, rewrite `objcVar->ivar_` if `ivar_` uniquely matches a known Obj-C ivar
+                    if (k + 2 < raw.size() && raw[k] == '-' && raw[k + 1] == '>' &&
+                        is_ident_start(static_cast<unsigned char>(raw[k + 2]))) {
+                        std::size_t fs = k + 2;
+                        std::size_t fe = fs;
+                        while (fe < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[fe]))) ++fe;
+                        std::string iv(raw.substr(fs, fe - fs));
+                        if (iv.starts_with("_") || iv.ends_with("_")) {
+                            std::string found_acc;
+                            if (auto vit = objc_var_class.find(idw); vit != objc_var_class.end() && !vit->second.empty()) {
+                                IvarLookup info = lookup_ivar_info(vit->second, iv);
+                                if (info.found) found_acc = info.accessor;
+                            }
+                            if (found_acc.empty()) {
+                                int hits = 0;
+                                for (const auto& [cn, amap] : class_ivar_accessor) {
+                                    if (auto ait = amap.find(iv); ait != amap.end()) {
+                                        found_acc = ait->second;
+                                        ++hits;
+                                    }
+                                }
+                                if (hits != 1) found_acc.clear();
+                            }
+                            if (!found_acc.empty()) {
+                                needs_runtime = true;
+                                patched += found_acc + "(" + idw + ")." + iv;
+                                k = fe;
+                                continue;
+                            }
+                        }
+                    }
+                    patched += idw;
+                } else {
+                    patched += raw[k++];
+                }
+            }
+            out += patched;
+            return;
+        }
         if (!parse_only) out += raw;
+    }
+
+    bool inline_objc_header(const std::string& resolved, std::string& out) {
+        if (imported_headers && !imported_headers->insert(resolved).second) {
+            return true;
+        }
+        std::string hdr_src;
+        bool got = false;
+        if (header_cache_ptr) {
+            if (auto cit = header_cache_ptr->find(resolved); cit != header_cache_ptr->end()) {
+                hdr_src = cit->second;
+                got = true;
+            }
+        }
+        if (!got) got = read_file_all(resolved, hdr_src);
+        const bool is_objc_file = resolved.ends_with(".m") || resolved.ends_with(".mm") || resolved.ends_with(".pch");
+        if (got &&
+            (is_objc_file ||
+             hdr_src.contains("@interface") ||
+             hdr_src.contains("@protocol") ||
+             hdr_src.contains("@property") ||
+             hdr_src.contains("@class") ||
+             hdr_src.contains("#import") ||
+             hdr_src.contains("#include \"") ||
+             hdr_src.contains("@\"") ||
+             hdr_src.contains("NS_INLINE") ||
+             hdr_src.contains("NS_ENUM") ||
+             hdr_src.contains("NS_OPTIONS"))) {
+            Lexer hlex{hdr_src};
+            std::vector<Token> htoks;
+            if (hlex.tokenize(htoks)) {
+                Transpiler htp{hdr_src, htoks};
+                htp.sdk_classes_ptr = sdk_classes_ptr;
+                htp.project_classes_ptr = project_classes_ptr;
+                htp.project_enum_types_ptr = project_enum_types_ptr;
+                htp.sdk_extern_ids_ptr = sdk_extern_ids_ptr;
+                htp.sdk_selectors_ptr = sdk_selectors_ptr;
+                htp.sdk_class_selectors_ptr = sdk_class_selectors_ptr;
+                htp.sdk_class_ret_class_ptr = sdk_class_ret_class_ptr;
+                htp.project_class_ret_elem_ptr = project_class_ret_elem_ptr;
+                htp.sdk_ret_class_ptr = sdk_ret_class_ptr;
+                htp.project_class_protocols_ptr = project_class_protocols_ptr;
+                htp.sdk_super_ptr = sdk_super_ptr;
+                htp.header_index_ptr = header_index_ptr;
+                htp.header_cache_ptr = header_cache_ptr;
+                htp.is_objcxx = is_objcxx;
+                htp.emitted_fw_headers = std::move(emitted_fw_headers);
+                htp.required_frameworks = std::move(required_frameworks);
+                htp.required_fw_set = std::move(required_fw_set);
+                htp.declared_classes = std::move(declared_classes);
+                htp.nsstring_macros = std::move(nsstring_macros);
+                htp.no_arc = no_arc;
+                htp.selector_ret_types = std::move(selector_ret_types);
+                htp.selector_ret_class = std::move(selector_ret_class);
+                htp.class_selector_ret = std::move(class_selector_ret);
+                htp.class_selector_ret_class = std::move(class_selector_ret_class);
+                htp.class_selector_ret_elem = std::move(class_selector_ret_elem);
+                htp.void_ret_funcs = std::move(void_ret_funcs);
+                htp.objc_ret_funcs = std::move(objc_ret_funcs);
+                htp.struct_objc_fields = std::move(struct_objc_fields);
+                htp.objc_method_macros = std::move(objc_method_macros);
+                htp.objc_func_method_macros = std::move(objc_func_method_macros);
+                htp.macro_used_idents = std::move(macro_used_idents);
+                htp.emitted_class_aliases = std::move(emitted_class_aliases);
+                htp.emitted_ivar_tags = std::move(emitted_ivar_tags);
+                htp.typedef_names = std::move(typedef_names);
+                htp.class_super = std::move(class_super);
+                htp.class_protocols = std::move(class_protocols);
+                htp.class_generic_params = std::move(class_generic_params);
+                htp.class_ivars = std::move(class_ivars);
+                htp.class_ivar_accessor = std::move(class_ivar_accessor);
+                htp.class_ivar_objc_class = std::move(class_ivar_objc_class);
+                htp.class_props = std::move(class_props);
+                htp.class_prop_ivars = std::move(class_prop_ivars);
+                htp.class_prop_ivar_objc_class = std::move(class_prop_ivar_objc_class);
+                htp.include_dirs = include_dirs;
+                htp.imported_headers = imported_headers;
+                htp.needs_runtime = needs_runtime;
+                htp.current_impl_class = current_impl_class;
+                htp.in_method_body = in_method_body;
+                htp.prescan_local_selectors();
+                std::string hbody;
+                htp.lower_range(0, htoks.empty() ? 0 : htoks.size() - 1, hbody, false);
+                emitted_fw_headers = std::move(htp.emitted_fw_headers);
+                required_frameworks = std::move(htp.required_frameworks);
+                required_fw_set = std::move(htp.required_fw_set);
+                declared_classes = std::move(htp.declared_classes);
+                nsstring_macros = std::move(htp.nsstring_macros);
+                selector_ret_types = std::move(htp.selector_ret_types);
+                selector_ret_class = std::move(htp.selector_ret_class);
+                class_selector_ret = std::move(htp.class_selector_ret);
+                class_selector_ret_class = std::move(htp.class_selector_ret_class);
+                class_selector_ret_elem = std::move(htp.class_selector_ret_elem);
+                void_ret_funcs = std::move(htp.void_ret_funcs);
+                objc_ret_funcs = std::move(htp.objc_ret_funcs);
+                struct_objc_fields = std::move(htp.struct_objc_fields);
+                objc_method_macros = std::move(htp.objc_method_macros);
+                objc_func_method_macros = std::move(htp.objc_func_method_macros);
+                macro_used_idents = std::move(htp.macro_used_idents);
+                emitted_class_aliases = std::move(htp.emitted_class_aliases);
+                emitted_ivar_tags = std::move(htp.emitted_ivar_tags);
+                typedef_names = std::move(htp.typedef_names);
+                class_super = std::move(htp.class_super);
+                class_protocols = std::move(htp.class_protocols);
+                class_generic_params = std::move(htp.class_generic_params);
+                class_ivars = std::move(htp.class_ivars);
+                class_ivar_accessor = std::move(htp.class_ivar_accessor);
+                class_ivar_objc_class = std::move(htp.class_ivar_objc_class);
+                class_props = std::move(htp.class_props);
+                class_prop_ivars = std::move(htp.class_prop_ivars);
+                class_prop_ivar_objc_class = std::move(htp.class_prop_ivar_objc_class);
+                needs_runtime = needs_runtime || htp.needs_runtime;
+                if (!htp.has_err) {
+                    if (is_objc_file) {
+                        out += hbody;
+                    } else {
+                        std::size_t hval = std::hash<std::string>{}(resolved);
+                        std::string guard = "__FTLC_INL_" + std::to_string(hval);
+                        out += "\n#ifndef " + guard + "\n#define " + guard + "\n";
+                        out += hbody;
+                        out += "\n#endif\n";
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Unified postfix lowering for Obj-C expressions (`.prop`, `.prop = rhs`, `[idx]`, `[idx] = rhs`).
+    // Automatically terminates as soon as `cur_ty != "::ftlc_objc::id"` (e.g. `NSRect`, `CGSize`, `NSRange`),
+    // leaving subsequent C struct field accesses (`.origin.y`, `.size.width`, `.location`) intact.
+    std::size_t scan_assign_rhs_end(std::size_t start, std::size_t limit) const {
+        std::size_t rhs_end = start;
+        int ternary_depth = 0;
+        while (rhs_end < limit) {
+            TokKind rk = toks[rhs_end].kind;
+            if (rk == TokKind::Semi || rk == TokKind::Comma || rk == TokKind::RParen ||
+                rk == TokKind::RBracket || rk == TokKind::RBrace) {
+                break;
+            }
+            if (rk == TokKind::Question) {
+                ++ternary_depth;
+                ++rhs_end;
+            } else if (rk == TokKind::Colon) {
+                if (ternary_depth > 0) { --ternary_depth; ++rhs_end; }
+                else break;
+            } else if (rk == TokKind::LParen || rk == TokKind::LBracket || rk == TokKind::LBrace ||
+                       rk == TokKind::AtLParen || rk == TokKind::AtLBracket || rk == TokKind::AtLBrace) {
+                std::size_t mc = find_matching(rhs_end);
+                rhs_end = (mc < limit) ? (mc + 1) : limit;
+            } else {
+                ++rhs_end;
+            }
+        }
+        return rhs_end;
+    }
+
+    std::size_t lower_objc_postfix(std::string expr, std::string cur_ty, std::string cur_cls,
+                                   std::size_t next_i, std::size_t limit, std::string& out,
+                                   std::string cur_elem_cls = {}) {
+        while (!parse_only && next_i < limit) {
+            if (cur_ty != "::ftlc_objc::id") {
+                if (toks[next_i].kind == TokKind::LBracket && cur_ty.ends_with("*")) {
+                    std::size_t rb = find_matching(next_i);
+                    if (rb + 2 < limit && toks[rb + 1].kind == TokKind::Dot && toks[rb + 2].kind == TokKind::Ident &&
+                        struct_objc_fields.contains(std::string(text(rb + 2)))) {
+                        std::string idx_s;
+                        lower_range(next_i + 1, rb, idx_s, false);
+                        expr += "[" + idx_s + "]";
+                        next_i = rb + 1;
+                        continue;
+                    }
+                }
+                if (next_i + 1 < limit && (toks[next_i].kind == TokKind::Dot || toks[next_i].kind == TokKind::Arrow) &&
+                    toks[next_i + 1].kind == TokKind::Ident) {
+                    std::string fn_f(text(next_i + 1));
+                    if (auto fit = struct_objc_fields.find(fn_f); fit != struct_objc_fields.end()) {
+                        expr += std::string(text(next_i)) + fn_f;
+                        cur_ty = "::ftlc_objc::id";
+                        cur_cls = fit->second;
+                        cur_elem_cls.clear();
+                        next_i += 2;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (next_i + 1 < limit && toks[next_i].kind == TokKind::Arrow && toks[next_i + 1].kind == TokKind::Ident) {
+                std::string iv(text(next_i + 1));
+                IvarLookup info;
+                if (!cur_cls.empty()) {
+                    info = lookup_ivar_info(cur_cls, iv);
+                }
+                // Fallback when container element class was erased (e.g. `_rows[y]->_screenCharLine`):
+                // resolve unique Obj-C ivar across `@interface` associated-object structs in this TU.
+                if (!info.found && iv.starts_with("_")) {
+                    std::string found_cls;
+                    int hits = 0;
+                    for (const auto& [cn, amap] : class_ivar_accessor) {
+                        if (amap.contains(iv)) { found_cls = cn; ++hits; }
+                    }
+                    if (hits == 1) info = lookup_ivar_info(found_cls, iv);
+                }
+                if (info.found) {
+                    needs_runtime = true;
+                    expr = info.accessor + "(" + expr + ")." + iv;
+                    cur_ty = info.type;
+                    cur_cls = info.objc_class;
+                    next_i += 2;
+                    continue;
+                }
+            }
+            if (next_i + 1 < limit && toks[next_i].kind == TokKind::Dot && toks[next_i + 1].kind == TokKind::Ident) {
+                std::string prop(text(next_i + 1));
+                needs_runtime = true;
+                auto make_setter = [&]() {
+                    std::string s = "set";
+                    s += static_cast<char>(std::toupper(static_cast<unsigned char>(prop[0])));
+                    s += prop.substr(1);
+                    s += ":";
+                    return s;
+                };
+                if (next_i + 2 < limit && toks[next_i + 2].kind == TokKind::Assign) {
+                    std::size_t rhs_end = scan_assign_rhs_end(next_i + 3, limit);
+                    std::string setter = make_setter();
+                    std::string rhs_str;
+                    lower_range(next_i + 3, rhs_end, rhs_str, false);
+                    out += "::ftlc_objc::prop_set(" + expr + ", FTLC_SEL(\"" + setter + "\"), " + rhs_str + ")";
+                    return rhs_end;
+                }
+                if (next_i + 2 < limit && toks[next_i + 2].kind == TokKind::Op) {
+                    std::string_view op = text(next_i + 2);
+                    if (op == "++" || op == "--") {
+                        std::string pty = lookup_sel_ret_for(cur_cls, prop);
+                        std::string setter = make_setter();
+                        std::string get_e = "::ftlc_objc::msg_send<" + pty + ">(" + expr + ", FTLC_SEL(\"" + prop + "\"))";
+                        out += "::ftlc_objc::prop_set(" + expr + ", FTLC_SEL(\"" + setter + "\"), (" + get_e + (op == "++" ? " + 1))" : " - 1))");
+                        return next_i + 3;
+                    }
+                    if (op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "|=" || op == "&=" || op == "^=") {
+                        std::size_t rhs_end = scan_assign_rhs_end(next_i + 3, limit);
+                        std::string pty = lookup_sel_ret_for(cur_cls, prop);
+                        std::string setter = make_setter();
+                        std::string rhs_str;
+                        lower_range(next_i + 3, rhs_end, rhs_str, false);
+                        std::string get_e = "::ftlc_objc::msg_send<" + pty + ">(" + expr + ", FTLC_SEL(\"" + prop + "\"))";
+                        std::string bin_op(1, op[0]);
+                        out += "::ftlc_objc::prop_set(" + expr + ", FTLC_SEL(\"" + setter + "\"), (" + get_e + " " + bin_op + " (" + rhs_str + ")))";
+                        return rhs_end;
+                    }
+                }
+                const bool is_cls_recv_expr = expr.starts_with("FTLC_CLASS(");
+                cur_ty = lookup_sel_ret_for(cur_cls, prop, is_cls_recv_expr);
+                if ((prop == "firstObject" || prop == "lastObject" || prop == "anyObject") && !cur_elem_cls.empty()) {
+                    cur_cls = cur_elem_cls;
+                    cur_elem_cls.clear();
+                } else {
+                    std::string next_elem = lookup_sel_ret_elem_for(cur_cls, prop, is_cls_recv_expr);
+                    cur_cls = lookup_sel_ret_class_for(cur_cls, prop, is_cls_recv_expr);
+                    cur_elem_cls = std::move(next_elem);
+                }
+                expr = "ftlc_objc::msg_send<" + cur_ty + ">(" + expr + ", FTLC_SEL(\"" + prop + "\"))";
+                next_i += 2;
+                continue;
+            }
+            if (toks[next_i].kind == TokKind::LBracket) {
+                std::size_t rb = find_matching(next_i);
+                if (rb >= limit) break;
+                std::string idx_str;
+                lower_range(next_i + 1, rb, idx_str, false);
+                needs_runtime = true;
+                if (rb + 1 < limit && toks[rb + 1].kind == TokKind::Assign) {
+                    std::size_t rhs_end = scan_assign_rhs_end(rb + 2, limit);
+                    std::string rhs_str;
+                    lower_range(rb + 2, rhs_end, rhs_str, false);
+                    out += "::ftlc_objc::subscript_set(" + expr + ", " + idx_str + ", " + rhs_str + ")";
+                    return rhs_end;
+                }
+                expr = "::ftlc_objc::subscript_get(" + expr + ", " + idx_str + ")";
+                cur_ty = "::ftlc_objc::id";
+                cur_cls = cur_elem_cls;
+                cur_elem_cls.clear();
+                next_i = rb + 1;
+                continue;
+            }
+            if (toks[next_i].kind == TokKind::LParen) {
+                std::size_t rp = find_matching(next_i);
+                if (rp >= limit) break;
+                std::string args_str;
+                lower_range(next_i + 1, rp, args_str, false);
+                needs_runtime = true;
+                expr = "::ftlc_objc::invoke_id_block(" + expr + (args_str.empty() ? "" : (", " + args_str)) + ")";
+                cur_ty = "::ftlc_objc::id";
+                cur_cls.clear();
+                next_i = rp + 1;
+                continue;
+            }
+            break;
+        }
+        if (!parse_only) out += expr;
+        return next_i;
     }
 
     // Parse a cast operand starting at `start` up to `limit` (exclusive), returning next index.
@@ -965,12 +2430,14 @@ struct Transpiler {
                 fail(i, "unmatched '['");
                 return limit;
             }
-            i = lower_bracket(i, close, out);
+            i = lower_bracket(i, close, limit, out);
         } else if (k == TokKind::AtString || k == TokKind::AtNumber || k == TokKind::AtLParen ||
                    k == TokKind::AtLBracket || k == TokKind::AtLBrace || k == TokKind::AtIdent) {
             i = lower_at(i, limit, out);
         } else if (k == TokKind::Ident && text(i) == "CFSTR" && i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
             i = lower_cfstr(i, limit, out);
+        } else if (k == TokKind::Ident) {
+            i = lower_one(i, limit, out, false);
         } else {
             if (!parse_only) emit_simple_token(i, out);
             ++i;
@@ -1044,6 +2511,9 @@ struct Transpiler {
                     if (!cast_type.empty()) cast_type += ' ';
                     cast_type += text(t);
                 }
+                if (cast_type.contains('^')) {
+                    cast_type = normalize_objc_type(cast_type);
+                }
                 std::string operand;
                 std::size_t next = parse_cast_operand(close_idx + 1, toks.size() - 1, operand);
                 if (!parse_only) {
@@ -1059,8 +2529,130 @@ struct Transpiler {
             }
         }
 
+        // Detect parenthesized Obj-C cast followed by subscript or dot-property: `((NSDictionary *)x)[key]` / `((Foo *)x).prop`
+        if (!parse_only && open_idx + 4 < close_idx && toks[open_idx + 1].kind == TokKind::LParen) {
+            std::size_t cast_close = find_matching(open_idx + 1);
+            if (cast_close < close_idx && close_idx + 1 < toks.size()) {
+                TokKind after = toks[close_idx + 1].kind;
+                if (after == TokKind::LBracket || after == TokKind::Dot || after == TokKind::Arrow) {
+                    std::string cast_raw;
+                    for (std::size_t t = open_idx + 2; t < cast_close; ++t) {
+                        if (!cast_raw.empty()) cast_raw += ' ';
+                        cast_raw += text(t);
+                    }
+                    std::string cast_cls = extract_objc_class_from_type(cast_raw);
+                    if (!cast_cls.empty() || cast_raw == "id") {
+                        std::string inner_expr = "(";
+                        lower_range(open_idx + 1, close_idx, inner_expr, true);
+                        inner_expr += trivia(close_idx);
+                        inner_expr += ')';
+                        return lower_objc_postfix(std::move(inner_expr), "::ftlc_objc::id", std::move(cast_cls),
+                                                  close_idx + 1, toks.size() - 1, out);
+                    }
+                }
+            }
+        }
+
+        // Detect parenthesized Obj-C expression followed by `.prop` or `[idx]`, e.g. `(self.a ?: b).CGColor`, `(cond ? x : y).prop`
+        // Never treat a C/C++ function call argument list `fn(...)` as a parenthesized expression,
+        // but DO allow C/C++ keywords like `return (...).prop`!
+        bool is_call_args = false;
+        if (open_idx > 0 && toks[open_idx - 1].kind == TokKind::Ident) {
+            std::string_view prev_w = text(open_idx - 1);
+            is_call_args = (prev_w != "return" && prev_w != "throw" && prev_w != "co_return" &&
+                            prev_w != "co_await" && prev_w != "case" && prev_w != "else" && prev_w != "delete");
+        }
+        if (!parse_only && !is_call_args && brace_depth > 0 && close_idx + 1 < toks.size()) {
+            TokKind after = toks[close_idx + 1].kind;
+            const bool is_dot_or_sub =
+                (after == TokKind::LBracket) ||
+                (after == TokKind::Dot && close_idx + 2 < toks.size() && toks[close_idx + 2].kind == TokKind::Ident);
+            if (is_dot_or_sub) {
+                std::string inner_buf;
+                lower_range(open_idx + 1, close_idx, inner_buf, true);
+                bool looks_objc_id = false;
+                std::string deduced_cls;
+                // Trim leading whitespace of inner_buf for prefix check
+                std::size_t ns = 0;
+                while (ns < inner_buf.size() && std::isspace(static_cast<unsigned char>(inner_buf[ns]))) ++ns;
+                std::string_view iv(inner_buf.data() + ns, inner_buf.size() - ns);
+                if (iv.starts_with("::ftlc_objc::msg_send<::ftlc_objc::id>") ||
+                    iv.starts_with("ftlc_objc::msg_send<::ftlc_objc::id>") ||
+                    iv.starts_with("::ftlc_objc::subscript_get(") ||
+                    iv.starts_with("::ftlc_objc::ns_") ||
+                    iv.starts_with("FTLC_CLASS(")) {
+                    // Make sure it didn't already end in a C struct field access
+                    if (!iv.ends_with(".origin") && !iv.ends_with(".size") && !iv.ends_with(".x") &&
+                        !iv.ends_with(".y") && !iv.ends_with(".width") && !iv.ends_with(".height") &&
+                        !iv.ends_with(".location") && !iv.ends_with(".length")) {
+                        looks_objc_id = true;
+                    }
+                }
+                if (!looks_objc_id) {
+                    // Dereferenced pointer to Obj-C object: `(*eaOut).url`
+                    if (open_idx + 3 == close_idx && toks[open_idx + 1].kind == TokKind::Star &&
+                        toks[open_idx + 2].kind == TokKind::Ident) {
+                        std::string mv = mangle_c_ident(text(open_idx + 2));
+                        if (auto pit = objc_ptr_ptr_vars.find(mv); pit != objc_ptr_ptr_vars.end()) {
+                            looks_objc_id = true;
+                            deduced_cls = pit->second;
+                        }
+                    }
+                }
+                if (!looks_objc_id) {
+                    // Check for ternary / Elvis `?:` containing Obj-C `id` expressions or Obj-C vars
+                    bool has_q = false;
+                    for (std::size_t q = open_idx + 1; q < close_idx; ++q) {
+                        if (toks[q].kind == TokKind::Question) { has_q = true; break; }
+                    }
+                    if (has_q && (inner_buf.contains("ftlc_objc::msg_send<::ftlc_objc::id>") ||
+                                  inner_buf.contains("::ftlc_objc::subscript_get(") ||
+                                  inner_buf.contains("::ftlc_objc::ns_") ||
+                                  inner_buf.contains("nullptr"))) {
+                        looks_objc_id = true;
+                    } else if (has_q) {
+                        for (std::size_t q = open_idx + 1; q < close_idx; ++q) {
+                            if (toks[q].kind == TokKind::Ident) {
+                                std::string mv = mangle_c_ident(text(q));
+                                if (mv == "self" || objc_var_class.contains(mv)) {
+                                    looks_objc_id = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (open_idx + 2 == close_idx && toks[open_idx + 1].kind == TokKind::Ident) {
+                        std::string mv = mangle_c_ident(text(open_idx + 1));
+                        if (mv == "self") { looks_objc_id = true; deduced_cls = current_impl_class; }
+                        else if (auto vit = objc_var_class.find(mv); vit != objc_var_class.end()) {
+                            looks_objc_id = true;
+                            deduced_cls = vit->second;
+                        }
+                    }
+                }
+                if (looks_objc_id) {
+                    std::string wrapped = "(" + inner_buf + std::string(trivia(close_idx)) + ")";
+                    return lower_objc_postfix(std::move(wrapped), "::ftlc_objc::id", std::move(deduced_cls),
+                                              close_idx + 1, toks.size() - 1, out);
+                }
+                out += '(';
+                out += inner_buf;
+                out += trivia(close_idx);
+                out += ')';
+                return close_idx + 1;
+            }
+        }
+
         if (!parse_only) out += '(';
-        lower_range(open_idx + 1, close_idx, out, true);
+        if (!parse_only && brace_depth == 0) {
+            auto saved_vars = objc_var_class;
+            lower_range(open_idx + 1, close_idx, out, true);
+            for (const auto& [v, vc] : objc_var_class) {
+                if (!saved_vars.contains(v)) pending_param_var_class[v] = vc;
+            }
+            objc_var_class = std::move(saved_vars);
+        } else {
+            lower_range(open_idx + 1, close_idx, out, true);
+        }
         if (!parse_only) {
             out += trivia(close_idx);
             out += ')';
@@ -1069,7 +2661,7 @@ struct Transpiler {
     }
 
     // Lower Objective-C message send or C/C++ `[...]`.
-    std::size_t lower_bracket(std::size_t open_idx, std::size_t close_idx, std::string& out) {
+    std::size_t lower_bracket(std::size_t open_idx, std::size_t close_idx, std::size_t limit, std::string& out) {
         MsgAnalysis ma = analyze_bracket(open_idx, close_idx);
         if (!ma.is_msg) {
             if (!parse_only) out += '[';
@@ -1083,51 +2675,190 @@ struct Transpiler {
 
         needs_runtime = true;
 
-        // Lower receiver
+        // Lower receiver and deduce its static Obj-C class for class-scoped selector dispatch
         std::string recv_str;
+        std::string recv_cls;
+        bool is_super_call = false;
+        bool is_class_recv = false;
         if (ma.recv_end == open_idx + 2 && toks[open_idx + 1].kind == TokKind::Ident) {
             std::string_view rname = text(open_idx + 1);
-            if (rname == "super") {
+            if (rname == "super" && !current_impl_class.empty()) {
+                is_super_call = true;
+                is_class_recv = !in_instance_method;
                 recv_str = "self";
-            } else if (is_class_receiver(rname)) {
-                recv_str = "FTLC_CLASS(\"";
-                recv_str += rname;
-                recv_str += "\")";
+                if (auto sit = class_super.find(current_impl_class); sit != class_super.end()) recv_cls = sit->second;
+            } else if (rname == "super") {
+                recv_str = "self";
+            } else if (rname == "self") {
+                is_class_recv = !in_instance_method;
+                recv_str = "self";
+                recv_cls = current_impl_class;
             } else {
-                recv_str = std::string(rname);
+                std::string mangled = mangle_c_ident(rname);
+                if (auto vit = objc_var_class.find(mangled); vit != objc_var_class.end()) {
+                    recv_str = mangled;
+                    recv_cls = vit->second;
+                } else if (is_class_receiver(rname)) {
+                    is_class_recv = true;
+                    recv_str = "FTLC_CLASS(\"";
+                    recv_str += rname;
+                    recv_str += "\")";
+                    recv_cls = std::string(rname);
+                } else if (in_method_body && !current_impl_class.empty()) {
+                    IvarLookup info = lookup_ivar_info(current_impl_class, std::string(rname));
+                    if (info.found) {
+                        recv_str = info.accessor + "(self)." + std::string(rname);
+                        recv_cls = info.objc_class;
+                    } else {
+                        recv_str = mangled;
+                    }
+                } else {
+                    recv_str = mangled;
+                }
             }
+        } else if (open_idx + 2 < ma.recv_end && toks[open_idx + 1].kind == TokKind::Ident &&
+                   toks[open_idx + 2].kind == TokKind::LT &&
+                   find_matching_angle(open_idx + 2) + 1 == ma.recv_end &&
+                   is_class_receiver(text(open_idx + 1))) {
+            is_class_recv = true;
+            std::string_view rname = text(open_idx + 1);
+            recv_str = "FTLC_CLASS(\"";
+            recv_str += rname;
+            recv_str += "\")";
+            recv_cls = std::string(rname);
         } else {
             lower_range(open_idx + 1, ma.recv_end, recv_str, false);
+            // Deduce receiver class when receiver is a simple dot/message chain like `self.dataSource` or `[self foo]`
+            if (ma.recv_end >= open_idx + 4 && toks[ma.recv_end - 2].kind == TokKind::Dot &&
+                toks[ma.recv_end - 1].kind == TokKind::Ident) {
+                std::string last_prop(text(ma.recv_end - 1));
+                std::string base_cls;
+                if (ma.recv_end == open_idx + 4 && toks[open_idx + 1].kind == TokKind::Ident) {
+                    std::string bn = mangle_c_ident(text(open_idx + 1));
+                    if (bn == "self") base_cls = current_impl_class;
+                    else if (auto vit = objc_var_class.find(bn); vit != objc_var_class.end()) base_cls = vit->second;
+                    else if (is_class_receiver(text(open_idx + 1))) base_cls = std::string(text(open_idx + 1));
+                }
+                recv_cls = lookup_sel_ret_class_for(base_cls, last_prop);
+            } else if (ma.recv_end == open_idx + 3 && toks[open_idx + 1].kind == TokKind::LBracket) {
+                // Single nested message send `[inner sel]` — find inner's last selector to propagate return class
+            } else if (toks[open_idx + 1].kind == TokKind::LBracket &&
+                       find_matching(open_idx + 1) + 1 == ma.recv_end) {
+                std::size_t in_open = open_idx + 1;
+                std::size_t in_close = ma.recv_end - 1;
+                MsgAnalysis in_ma = analyze_bracket(in_open, in_close);
+                if (in_ma.is_msg) {
+                    std::string in_recv_cls;
+                    if (in_ma.recv_end == in_open + 2 && toks[in_open + 1].kind == TokKind::Ident) {
+                        std::string bn = mangle_c_ident(text(in_open + 1));
+                        if (bn == "self") in_recv_cls = current_impl_class;
+                        else if (auto vit = objc_var_class.find(bn); vit != objc_var_class.end()) in_recv_cls = vit->second;
+                        else if (is_class_receiver(text(in_open + 1))) in_recv_cls = std::string(text(in_open + 1));
+                    }
+                    std::string in_sel;
+                    if (!in_ma.has_keywords) {
+                        in_sel = std::string(text(in_ma.recv_end));
+                    } else {
+                        int ip = 0, ib = 0, ic = 0, itern = 0;
+                        for (std::size_t j = in_ma.recv_end; j < in_close; ++j) {
+                            TokKind jk = toks[j].kind;
+                            if (jk == TokKind::LParen || jk == TokKind::AtLParen) ++ip;
+                            else if (jk == TokKind::RParen) --ip;
+                            else if (jk == TokKind::LBracket || jk == TokKind::AtLBracket) ++ib;
+                            else if (jk == TokKind::RBracket) --ib;
+                            else if (jk == TokKind::LBrace || jk == TokKind::AtLBrace) ++ic;
+                            else if (jk == TokKind::RBrace) --ic;
+                            else if (ip == 0 && ib == 0 && ic == 0) {
+                                if (jk == TokKind::Question) ++itern;
+                                else if (jk == TokKind::Colon) {
+                                    if (itern > 0) --itern;
+                                    else {
+                                        if (j > in_ma.recv_end && toks[j - 1].kind == TokKind::Ident) in_sel += text(j - 1);
+                                        in_sel += ':';
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!in_sel.empty()) recv_cls = lookup_sel_ret_class_for(in_recv_cls, in_sel);
+                }
+            }
         }
 
         // Unary message send `[recv sel]`
         if (!ma.has_keywords) {
             std::string_view sel_name = text(ma.recv_end);
             if (!parse_only) {
-                std::string ret_ty = lookup_sel_ret(std::string(sel_name));
-                out += "::ftlc_objc::msg_send<";
-                out += ret_ty;
-                out += ">(";
-                out += recv_str;
-                out += ", FTLC_SEL(\"";
-                out += sel_name;
-                out += "\"))";
+                std::string sel_s(sel_name);
+                if (active_macro_params.contains(sel_s)) {
+                    std::string msg_expr = "::ftlc_objc::msg_send_dyn(" + recv_str + ", ::ftlc_objc::register_sel(#" + sel_s + "))";
+                    return lower_objc_postfix(std::move(msg_expr), "::ftlc_objc::id", {}, close_idx + 1, limit, out);
+                }
+                std::string ret_ty = lookup_sel_ret_for(recv_cls, sel_s, is_class_recv);
+                std::string ret_cls = lookup_sel_ret_class_for(recv_cls, sel_s, is_class_recv);
+                std::string ret_elem = lookup_sel_ret_elem_for(recv_cls, sel_s, is_class_recv);
+                std::string msg_expr;
+                if (is_super_call) {
+                    msg_expr = " ftlc_objc::msg_send_super<" + ret_ty + ">(self, FTLC_CLASS(\"" +
+                               current_impl_class + "\"), FTLC_SEL(\"" + sel_s + "\"))";
+                } else {
+                    msg_expr = " ftlc_objc::msg_send<" + ret_ty + ">(" + recv_str +
+                               ", FTLC_SEL(\"" + sel_s + "\"))";
+                }
+                return lower_objc_postfix(std::move(msg_expr), std::move(ret_ty), std::move(ret_cls), close_idx + 1, limit, out, std::move(ret_elem));
             }
             return close_idx + 1;
         }
 
         // Keyword message send `[recv k1:a1 k2:a2 ... (, varargs...)]`
         std::string selector;
+        std::string dyn_sel_expr;
+        bool has_macro_paste_sel = false;
         std::vector<std::string> args;
 
         std::size_t cur = ma.recv_end;
         while (cur < close_idx && !has_err) {
-            if (toks[cur].kind == TokKind::Ident && cur + 1 < close_idx && toks[cur + 1].kind == TokKind::Colon) {
-                selector += text(cur);
-                selector += ':';
-                cur += 2;
+            if (toks[cur].kind == TokKind::Ident) {
+                // Check for macro token-pasted keyword: e.g. `write##TYPE:` or `enumerate##NAME##ValuesWithBlock:`
+                std::size_t kp = cur;
+                std::vector<std::string> pieces;
+                pieces.emplace_back(text(kp));
+                bool pasted = false;
+                while (kp + 2 < close_idx && toks[kp + 1].kind == TokKind::Op && text(kp + 1) == "##" &&
+                       toks[kp + 2].kind == TokKind::Ident) {
+                    pasted = true;
+                    pieces.emplace_back(text(kp + 2));
+                    kp += 2;
+                }
+                if (kp + 1 < close_idx && toks[kp + 1].kind == TokKind::Colon) {
+                    if (pasted) {
+                        has_macro_paste_sel = true;
+                        for (const auto& pc : pieces) {
+                            if (!dyn_sel_expr.empty()) dyn_sel_expr += ' ';
+                            if (active_macro_params.contains(pc)) { dyn_sel_expr += '#'; dyn_sel_expr += pc; }
+                            else { dyn_sel_expr += '"'; dyn_sel_expr += pc; dyn_sel_expr += '"'; }
+                        }
+                        dyn_sel_expr += " \":\"";
+                    } else {
+                        selector += pieces[0];
+                        selector += ':';
+                        if (!dyn_sel_expr.empty()) dyn_sel_expr += ' ';
+                        if (active_macro_params.contains(pieces[0])) {
+                            has_macro_paste_sel = true;
+                            dyn_sel_expr += '#' + pieces[0] + " \":\"";
+                        } else {
+                            dyn_sel_expr += '"' + pieces[0] + ":\"";
+                        }
+                    }
+                    cur = kp + 2;
+                } else {
+                    fail(cur, "expected selector keyword in Objective-C message send");
+                    return close_idx + 1;
+                }
             } else if (toks[cur].kind == TokKind::Colon) {
                 selector += ':';
+                if (!dyn_sel_expr.empty()) dyn_sel_expr += ' ';
+                dyn_sel_expr += "\":\"";
                 ++cur;
             } else {
                 // Unexpected token where keyword was expected; break cleanly
@@ -1151,6 +2882,12 @@ struct Transpiler {
                 if (k == TokKind::LBrace || k == TokKind::AtLBrace) { ++c; continue; }
                 if (k == TokKind::RBrace) { --c; continue; }
                 if (p != 0 || b != 0 || c != 0) continue;
+                // Skip Obj-C generic `<A, B>` inside block return types so `,` isn't mistaken for varargs
+                if (k == TokKind::LT && j > cur && toks[j - 1].kind == TokKind::Ident &&
+                    (text(j - 1) == "id" || is_known_objc_class(text(j - 1)))) {
+                    std::size_t gt = find_matching_angle(j);
+                    if (gt < close_idx) { j = gt; continue; }
+                }
 
                 if (k == TokKind::Question) {
                     ++ternary_depth;
@@ -1158,9 +2895,14 @@ struct Transpiler {
                     if (ternary_depth > 0) {
                         --ternary_depth;
                     } else {
-                        if (j > cur && toks[j - 1].kind == TokKind::Ident) {
-                            arg_end = j - 1;
-                            next_kw = j - 1;
+                        if (j > cur + 1 && toks[j - 1].kind == TokKind::Ident) {
+                            std::size_t kw_s = j - 1;
+                            while (kw_s > cur + 2 && toks[kw_s - 1].kind == TokKind::Op &&
+                                   text(kw_s - 1) == "##" && toks[kw_s - 2].kind == TokKind::Ident) {
+                                kw_s -= 2;
+                            }
+                            arg_end = kw_s;
+                            next_kw = kw_s;
                         } else {
                             arg_end = j;
                             next_kw = j;
@@ -1209,23 +2951,41 @@ struct Transpiler {
         }
 
         if (!parse_only) {
-            std::string ret_ty = lookup_sel_ret(selector);
+            if (has_macro_paste_sel && !dyn_sel_expr.empty()) {
+                std::string msg_expr = "::ftlc_objc::msg_send_dyn(" + recv_str + ", ::ftlc_objc::register_sel(" + dyn_sel_expr + ")";
+                for (const auto& a : args) { msg_expr += ", "; msg_expr += a; }
+                msg_expr += ')';
+                return lower_objc_postfix(std::move(msg_expr), "::ftlc_objc::id", {}, close_idx + 1, limit, out);
+            }
+            // Handle macro-parameterized 1-arg selector like `[resultSet sel:0]` inside a `#define` body
+            if (args.size() == 1 && !selector.empty() && selector.back() == ':') {
+                std::string bare = selector.substr(0, selector.size() - 1);
+                if (active_macro_params.contains(bare)) {
+                    std::string msg_expr = "::ftlc_objc::msg_send_dyn(" + recv_str + ", ::ftlc_objc::register_sel(#" + bare + " \":\"), " + args[0] + ")";
+                    return lower_objc_postfix(std::move(msg_expr), "::ftlc_objc::id", {}, close_idx + 1, limit, out);
+                }
+            }
+            std::string ret_ty = lookup_sel_ret_for(recv_cls, selector, is_class_recv);
+            std::string ret_cls = lookup_sel_ret_class_for(recv_cls, selector, is_class_recv);
+            std::string ret_elem = lookup_sel_ret_elem_for(recv_cls, selector, is_class_recv);
             const bool is_varargs = (selector == "stringWithFormat:" ||
                                      selector == "localizedStringWithFormat:" ||
                                      selector == "initWithFormat:" ||
                                      selector == "appendFormat:");
-            out += is_varargs ? "::ftlc_objc::msg_send_varargs<" : "::ftlc_objc::msg_send<";
-            out += ret_ty;
-            out += ">(";
-            out += recv_str;
-            out += ", FTLC_SEL(\"";
-            out += selector;
-            out += "\")";
-            for (const auto& a : args) {
-                out += ", ";
-                out += a;
+            std::string msg_expr;
+            if (is_super_call) {
+                msg_expr = " ftlc_objc::msg_send_super<" + ret_ty + ">(self, FTLC_CLASS(\"" +
+                           current_impl_class + "\"), FTLC_SEL(\"" + selector + "\")";
+            } else {
+                msg_expr = std::string(is_varargs ? " ftlc_objc::msg_send_varargs<" : " ftlc_objc::msg_send<") +
+                           ret_ty + ">(" + recv_str + ", FTLC_SEL(\"" + selector + "\")";
             }
-            out += ')';
+            for (const auto& a : args) {
+                msg_expr += ", ";
+                msg_expr += a;
+            }
+            msg_expr += ')';
+            return lower_objc_postfix(std::move(msg_expr), std::move(ret_ty), std::move(ret_cls), close_idx + 1, limit, out, std::move(ret_elem));
         }
         return close_idx + 1;
     }
@@ -1282,74 +3042,106 @@ struct Transpiler {
         std::string rhs;
         lower_range(in_idx + 1, rp, rhs, false);
 
-        // Parse LHS: either `var` (existing variable) or `Type var`
-        std::string lhs_decl;
+        // Parse LHS: either `var` (existing variable), `Ret (^var)(Args)`, or `Type var`
         std::string lhs_var;
         bool is_decl = (in_idx - (lp + 1) > 1);
         if (is_decl) {
-            for (std::size_t j = lp + 1; j < in_idx; ++j) {
-                if (toks[j].kind == TokKind::Ident && is_objc_qualifier(text(j))) continue;
-                if (toks[j].kind == TokKind::LT) {
-                    std::size_t gt = find_matching_angle(j);
-                    if (gt < in_idx) { j = gt; continue; }
-                }
-                if (!lhs_decl.empty()) lhs_decl += ' ';
-                lhs_decl += text(j);
-            }
-            // Type is everything before last ident
             std::string lhs_type;
-            std::size_t var_idx = in_idx - 1;
-            for (std::size_t j = lp + 1; j < var_idx; ++j) {
-                if (toks[j].kind == TokKind::Ident && is_objc_qualifier(text(j))) continue;
-                if (toks[j].kind == TokKind::LT) {
-                    std::size_t gt = find_matching_angle(j);
-                    if (gt < var_idx) { j = gt; continue; }
+            std::string lhs_cls;
+            bool is_block_var = false;
+            // Detect `for (Ret (^var)(Args) in expr)`
+            std::size_t lp_c = in_idx;
+            for (std::size_t j = lp + 1; j + 1 < in_idx; ++j) {
+                if (toks[j].kind == TokKind::LParen && toks[j + 1].kind == TokKind::Caret) {
+                    lp_c = j;
+                    break;
                 }
-                if (!lhs_type.empty()) lhs_type += ' ';
-                lhs_type += text(j);
             }
-            lhs_var = std::string(text(var_idx));
+            if (lp_c < in_idx) {
+                std::size_t rp_c = find_matching(lp_c);
+                if (rp_c + 1 < in_idx && toks[rp_c + 1].kind == TokKind::LParen) {
+                    std::size_t ac = find_matching(rp_c + 1);
+                    if (ac < in_idx) {
+                        std::string ret_s;
+                        lower_range(lp + 1, lp_c, ret_s, false);
+                        for (std::size_t t = lp_c + 2; t < rp_c; ++t) {
+                            if (toks[t].kind == TokKind::Ident && !is_objc_qualifier(text(t))) lhs_var = std::string(text(t));
+                        }
+                        std::string args_s;
+                        lower_range(rp_c + 2, ac, args_s, false);
+                        while (!args_s.empty() && args_s.front() == ' ') args_s.erase(args_s.begin());
+                        while (!args_s.empty() && args_s.back() == ' ') args_s.pop_back();
+                        if (args_s == "void") args_s.clear();
+                        lhs_type = "::ftlc_objc::Block<" + normalize_objc_type(ret_s) + "(" + args_s + ")>";
+                        is_block_var = true;
+                    }
+                }
+            }
+            if (!is_block_var) {
+                std::size_t var_idx = in_idx - 1;
+                std::string prev_id;
+                std::string lhs_type_raw;
+                for (std::size_t j = lp + 1; j < var_idx; ++j) {
+                    if (!lhs_type_raw.empty()) lhs_type_raw += ' ';
+                    lhs_type_raw += text(j);
+                    if (toks[j].kind == TokKind::Ident && is_objc_qualifier(text(j))) continue;
+                    if (toks[j].kind == TokKind::LT && (prev_id == "id" || is_known_objc_class(prev_id))) {
+                        std::size_t gt = find_matching_angle(j);
+                        if (gt < var_idx) {
+                            for (std::size_t g = j + 1; g <= gt; ++g) { lhs_type_raw += ' '; lhs_type_raw += text(g); }
+                            j = gt;
+                            continue;
+                        }
+                    }
+                    if (toks[j].kind == TokKind::Ident) prev_id = std::string(text(j));
+                    if (!lhs_type.empty()) lhs_type += ' ';
+                    lhs_type += text(j);
+                }
+                lhs_var = mangle_c_ident(text(var_idx));
+                lhs_cls = extract_objc_class_from_type(lhs_type_raw);
+            }
             if (!parse_only) {
                 out += "for (::ftlc_objc::id _ftlc_enum = ::ftlc_objc::msg_send<::ftlc_objc::id>(";
                 out += rhs;
                 out += ", FTLC_SEL(\"objectEnumerator\")), _ftlc_item = nullptr; "
                        "(_ftlc_item = ::ftlc_objc::msg_send<::ftlc_objc::id>(_ftlc_enum, FTLC_SEL(\"nextObject\"))) != nullptr; ) ";
             }
-            // Emit body with injected variable binding
+            auto saved_for_vars = objc_var_class;
+            if (!is_block_var && (normalize_objc_type(lhs_type) == "::ftlc_objc::id" || !lhs_cls.empty())) {
+                objc_var_class[lhs_var] = lhs_cls;
+            }
+            std::string init_expr = is_block_var
+                ? (lhs_type + " " + lhs_var + " = _ftlc_item;")
+                : (lhs_type + " " + lhs_var + " = static_cast<" + lhs_type + ">(_ftlc_item);");
             std::size_t body_start = rp + 1;
             if (body_start < limit && toks[body_start].kind == TokKind::LBrace) {
                 std::size_t body_end = find_matching(body_start);
                 if (body_end >= limit) {
+                    objc_var_class = std::move(saved_for_vars);
                     fail(body_start, "unmatched '{' in for-in loop");
                     return limit;
                 }
                 if (!parse_only) {
                     out += "{ ";
-                    out += lhs_type;
-                    out += ' ';
-                    out += lhs_var;
-                    out += " = static_cast<";
-                    out += lhs_type;
-                    out += ">(_ftlc_item);";
+                    out += init_expr;
                 }
+                ++brace_depth;
                 lower_range(body_start + 1, body_end, out, true);
+                --brace_depth;
+                objc_var_class = std::move(saved_for_vars);
                 if (!parse_only) {
                     out += trivia(body_end);
                     out += '}';
                 }
                 return body_end + 1;
             }
-            // Single-statement body
             if (!parse_only) {
                 out += "{ ";
-                out += lhs_type;
+                out += init_expr;
                 out += ' ';
-                out += lhs_var;
-                out += " = static_cast<";
-                out += lhs_type;
-                out += ">(_ftlc_item); ";
             }
             std::size_t next = lower_single_stmt(body_start, limit, out);
+            objc_var_class = std::move(saved_for_vars);
             if (!parse_only) out += " }";
             return next;
         } else {
@@ -1418,8 +3210,10 @@ struct Transpiler {
             }
         }
 
-        // Capture class/protocol name and optional superclass
+        // Capture class/protocol name, optional lightweight generics `<T, U>`, category `(CatName)`, and superclass
         std::string cls_name;
+        std::string cat_name;
+        bool is_category = false;
         std::string super_name = "NSObject";
         if (i < limit && toks[i].kind == TokKind::Ident) {
             cls_name = std::string(text(i));
@@ -1427,12 +3221,56 @@ struct Transpiler {
                 declared_classes.insert(cls_name);
             }
             ++i;
+            // Lightweight Obj-C class generic params: `@interface Foo<__covariant T, U : NSObject *> : NSObject`
+            if (i < limit && toks[i].kind == TokKind::LT) {
+                std::size_t gt = find_matching_angle(i);
+                if (gt < limit) {
+                    if (!parse_only && !cls_name.empty()) {
+                        std::size_t gp = i + 1;
+                        while (gp < gt) {
+                            while (gp < gt && toks[gp].kind == TokKind::Ident &&
+                                   (text(gp) == "__covariant" || text(gp) == "__contravariant")) ++gp;
+                            if (gp < gt && toks[gp].kind == TokKind::Ident) {
+                                class_generic_params[cls_name].insert(std::string(text(gp)));
+                            }
+                            while (gp < gt && toks[gp].kind != TokKind::Comma) ++gp;
+                            if (gp < gt && toks[gp].kind == TokKind::Comma) ++gp;
+                        }
+                    }
+                    i = gt + 1;
+                }
+            }
             if (i + 1 < limit && toks[i].kind == TokKind::Colon && toks[i + 1].kind == TokKind::Ident) {
                 super_name = std::string(text(i + 1));
+                if (!cls_name.empty()) class_super[cls_name] = super_name;
+            } else if (i < limit && toks[i].kind == TokKind::LParen) {
+                std::size_t close = find_matching(i);
+                if (close < limit) {
+                    is_category = true;
+                    if (i + 1 < close && toks[i + 1].kind == TokKind::Ident) {
+                        cat_name = std::string(text(i + 1));
+                    } else {
+                        cat_name = "Ext";
+                    }
+                }
             }
         }
 
-        // Skip header up to body (superclass, category, generics, protocol list, optional ivar `{ ... }`)
+        auto saved_generic_params = current_generic_params;
+        if (!cls_name.empty()) {
+            if (auto git = class_generic_params.find(cls_name); git != class_generic_params.end()) {
+                for (const auto& gp : git->second) current_generic_params.insert(gp);
+            }
+        }
+
+        // Collect ivars declared in this block's `{ ... }` so `@interface` ivar blocks get cross-TU shared structs
+        struct IvarField { std::string name; std::string type; std::string dims; std::string pp_guard; int pp_endifs = 0; };
+        std::vector<IvarField> iface_block_ivars;
+        std::vector<std::string> hoisted_ivar_enums;
+        std::unordered_map<std::string, std::string> impl_ivar_dims;
+        std::unordered_map<std::string, std::pair<std::string, int>> impl_ivar_guards;
+
+        // Parse ivar `{ ... }` block and skip header up to body
         while (i < limit) {
             TokKind k = toks[i].kind;
             if (k == TokKind::AtIdent && text(i) == "@end") break;
@@ -1443,11 +3281,186 @@ struct Transpiler {
                 if (i + 1 < limit && toks[i + 1].kind == TokKind::LParen) break;
             }
             if (k == TokKind::LBrace) {
-                // ivar block
                 std::size_t close = find_matching(i);
                 if (close >= limit) {
+                    current_generic_params = std::move(saved_generic_params);
                     fail(i, "unmatched '{' in " + std::string(kind) + " ivar block");
                     return limit;
+                }
+                // Extract ivar declarations `Type _name;`, array ivars `Type _arr[N];`, and block ivars `Ret (^_name)(Args);`
+                if (!parse_only && !cls_name.empty()) {
+                    std::size_t iv = i + 1;
+                    std::vector<std::string> iv_pp_stack;
+                    auto make_iv_guard = [&]() -> std::pair<std::string, int> {
+                        if (iv_pp_stack.empty()) return {{}, 0};
+                        std::string g;
+                        for (const auto& s : iv_pp_stack) { g += s; g += '\n'; }
+                        return {g, static_cast<int>(iv_pp_stack.size())};
+                    };
+                    while (iv < close) {
+                        if (toks[iv].kind == TokKind::AtIdent) { ++iv; continue; }
+                        if (toks[iv].kind == TokKind::Preproc) {
+                            std::string_view pr = text(iv);
+                            if (pr.starts_with("#if")) iv_pp_stack.emplace_back(pr);
+                            else if (pr.starts_with("#else") && !iv_pp_stack.empty()) {
+                                std::string& top = iv_pp_stack.back();
+                                if (top.starts_with("#ifdef ")) top = "#ifndef " + top.substr(7);
+                                else if (top.starts_with("#ifndef ")) top = "#ifdef " + top.substr(8);
+                                else if (top.starts_with("#if ")) top = "#if !(" + top.substr(4) + ")";
+                            } else if (pr.starts_with("#elif ") && !iv_pp_stack.empty()) {
+                                iv_pp_stack.back() = "#if " + std::string(pr.substr(6));
+                            } else if (pr.starts_with("#endif") && !iv_pp_stack.empty()) {
+                                iv_pp_stack.pop_back();
+                            }
+                            ++iv;
+                            continue;
+                        }
+                        std::size_t st = iv;
+                        while (iv < close && toks[iv].kind != TokKind::Semi) {
+                            if (toks[iv].kind == TokKind::LBrace || toks[iv].kind == TokKind::LParen || toks[iv].kind == TokKind::LBracket) {
+                                std::size_t mc = find_matching(iv);
+                                iv = (mc < close) ? (mc + 1) : close;
+                            } else ++iv;
+                        }
+                        if (iv > st + 1) {
+                            // Only match top-level (angle-depth 0) block ivar `Ret (^_name)(Args)`, NOT `<void (^)(void)>` inside generics!
+                            std::size_t lp_c = iv;
+                            int ang_d = 0;
+                            for (std::size_t t = st; t + 1 < iv; ++t) {
+                                if (toks[t].kind == TokKind::LT) ++ang_d;
+                                else if (toks[t].kind == TokKind::GT && ang_d > 0) --ang_d;
+                                else if (toks[t].kind == TokKind::Op && text(t) == ">>" && ang_d > 0) ang_d = std::max(0, ang_d - 2);
+                                else if (ang_d == 0 && toks[t].kind == TokKind::LParen && toks[t + 1].kind == TokKind::Caret) {
+                                    lp_c = t;
+                                    break;
+                                }
+                            }
+                            if (lp_c < iv) {
+                                std::size_t rp_c = find_matching(lp_c);
+                                if (rp_c + 1 < iv && toks[rp_c + 1].kind == TokKind::LParen) {
+                                    std::size_t ac = find_matching(rp_c + 1);
+                                    if (ac < iv) {
+                                        std::string rpart;
+                                        for (std::size_t t = st; t < lp_c; ++t) {
+                                            if (!rpart.empty()) rpart += ' ';
+                                            rpart += text(t);
+                                        }
+                                        std::string bname;
+                                        for (std::size_t t = lp_c + 2; t < rp_c; ++t) {
+                                            if (toks[t].kind == TokKind::Ident && !is_objc_qualifier(text(t)) && text(t) != "NS_NOESCAPE") {
+                                                bname = std::string(text(t));
+                                            }
+                                        }
+                                        std::string apart;
+                                        lower_range(rp_c + 2, ac, apart, false);
+                                        while (!apart.empty() && apart.front() == ' ') apart.erase(apart.begin());
+                                        while (!apart.empty() && apart.back() == ' ') apart.pop_back();
+                                        if (apart == "void") apart.clear();
+                                        if (!bname.empty()) {
+                                            std::string norm_bt = "::ftlc_objc::Block<" + normalize_objc_type(rpart) + "(" + apart + ")>";
+                                            auto [g, ge] = make_iv_guard();
+                                            class_ivars[cls_name].emplace(bname, norm_bt);
+                                            if (ge > 0) impl_ivar_guards[bname] = {g, ge};
+                                            if (kind == "@interface") iface_block_ivars.push_back({bname, norm_bt, "", g, ge});
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Peel trailing `: width` bitfield if present (e.g. `NSUInteger flag:1;`)
+                                std::size_t name_end = iv;
+                                if (name_end >= st + 3 && toks[name_end - 2].kind == TokKind::Colon) {
+                                    name_end -= 2;
+                                }
+                                // Peel trailing `[dim]` array brackets if present (e.g. `uint32_t _values[2];`)
+                                std::string arr_dims;
+                                while (name_end > st + 1 && toks[name_end - 1].kind == TokKind::RBracket) {
+                                    int bd = 1;
+                                    std::size_t lb = name_end - 2;
+                                    while (lb > st && bd > 0) {
+                                        if (toks[lb].kind == TokKind::RBracket) ++bd;
+                                        else if (toks[lb].kind == TokKind::LBracket) --bd;
+                                        if (bd > 0) --lb;
+                                    }
+                                    if (bd == 0) {
+                                        std::string one_dim;
+                                        for (std::size_t q = lb; q < name_end; ++q) one_dim += text(q);
+                                        arr_dims = one_dim + arr_dims;
+                                        name_end = lb;
+                                    } else break;
+                                }
+                                if (name_end > st + 1 && toks[name_end - 1].kind == TokKind::Ident) {
+                                    std::string iv_name(text(name_end - 1));
+                                    std::string raw_ty;
+                                    std::string raw_ty_with_angles;
+                                    std::string prev_id;
+                                    for (std::size_t t = st; t < name_end - 1; ++t) {
+                                        if (!raw_ty_with_angles.empty()) raw_ty_with_angles += ' ';
+                                        raw_ty_with_angles += text(t);
+                                        if (toks[t].kind == TokKind::LT && (prev_id == "id" || is_known_objc_class(prev_id))) {
+                                            std::size_t gt = find_matching_angle(t);
+                                            if (gt < name_end - 1) {
+                                                for (std::size_t g = t + 1; g <= gt; ++g) {
+                                                    raw_ty_with_angles += ' ';
+                                                    raw_ty_with_angles += text(g);
+                                                }
+                                                t = gt;
+                                                continue;
+                                            }
+                                        }
+                                        std::string_view tt = text(t);
+                                        if (toks[t].kind == TokKind::Ident && tt == "_Atomic" &&
+                                            t + 1 < name_end - 1 && toks[t + 1].kind == TokKind::LParen) {
+                                            std::size_t pc = find_matching(t + 1);
+                                            if (pc < name_end - 1) {
+                                                for (std::size_t a = t + 2; a < pc; ++a) {
+                                                    if (!raw_ty.empty()) raw_ty += ' ';
+                                                    raw_ty += text(a);
+                                                }
+                                                t = pc;
+                                                continue;
+                                            }
+                                        }
+                                        if (toks[t].kind == TokKind::Ident && is_objc_qualifier(tt)) continue;
+                                        if (toks[t].kind == TokKind::Ident) prev_id = std::string(tt);
+                                        if (!raw_ty.empty()) raw_ty += ' ';
+                                        raw_ty += tt;
+                                    }
+                                    if (!iv_name.empty() && !raw_ty.empty()) {
+                                        std::string norm_ty = normalize_objc_type(raw_ty);
+                                        if (!arr_dims.empty() && norm_ty == "::ftlc_objc::AnyVoidPtr") norm_ty = "void*";
+                                        std::string ocls = extract_objc_class_from_type(raw_ty_with_angles);
+                                        if (raw_ty.starts_with("enum ") && raw_ty.contains('{')) {
+                                            hoisted_ivar_enums.push_back(raw_ty + ";\n");
+                                            norm_ty = "int";
+                                            ocls.clear();
+                                        }
+                                        for (std::size_t t = st; t < name_end - 1; ++t) {
+                                            if (toks[t].kind == TokKind::LT) {
+                                                std::size_t gt = find_matching_angle(t);
+                                                if (gt < name_end - 1) {
+                                                    std::string last_cls;
+                                                    for (std::size_t g = t + 1; g < gt; ++g) {
+                                                        if (toks[g].kind == TokKind::Ident && is_known_objc_class(text(g))) {
+                                                            last_cls = std::string(text(g));
+                                                        }
+                                                    }
+                                                    if (!last_cls.empty()) objc_elem_class[iv_name] = last_cls;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        auto [g, ge] = make_iv_guard();
+                                        if (!ocls.empty()) class_ivar_objc_class[cls_name][iv_name] = ocls;
+                                        class_ivars[cls_name].emplace(iv_name, norm_ty);
+                                        if (!arr_dims.empty()) impl_ivar_dims[iv_name] = arr_dims;
+                                        if (ge > 0) impl_ivar_guards[iv_name] = {g, ge};
+                                        if (kind == "@interface") iface_block_ivars.push_back({iv_name, norm_ty, arr_dims, g, ge});
+                                    }
+                                }
+                            }
+                        }
+                        if (iv < close && toks[iv].kind == TokKind::Semi) ++iv;
+                    }
                 }
                 i = close + 1;
                 break;
@@ -1463,27 +3476,107 @@ struct Transpiler {
             }
             if (k == TokKind::LT) {
                 std::size_t gt = find_matching_angle(i);
-                if (gt < limit) { i = gt + 1; continue; }
+                if (gt < limit) {
+                    if (!cls_name.empty() && (kind == "@interface" || kind == "@protocol")) {
+                        for (std::size_t pt = i + 1; pt < gt; ++pt) {
+                            if (toks[pt].kind == TokKind::Ident) {
+                                class_protocols[cls_name].push_back(std::string(text(pt)));
+                            }
+                        }
+                    }
+                    i = gt + 1;
+                    continue;
+                }
             }
-            // Stop header if we hit a newline-separated declaration like `typedef` or `#` or `;`
+            // Stop header if we hit a newline-separated declaration like `typedef`, `enum`, `struct`, `extern`, `#`, `;`
             if (k == TokKind::Preproc || k == TokKind::Semi) break;
+            if (k == TokKind::Ident) {
+                std::string_view ht = text(i);
+                if (ht == "typedef" || ht == "enum" || ht == "struct" || ht == "union" ||
+                    ht == "extern" || ht == "static" || ht == "const" ||
+                    ht == "FOUNDATION_EXPORT" || ht == "APPKIT_EXTERN" || ht == "NS_INLINE") break;
+                if (i > start + 2 && trivia(i).contains('\n') && i + 2 < limit &&
+                    toks[i + 1].kind == TokKind::Ident && toks[i + 2].kind == TokKind::LParen) break;
+            }
             ++i;
         }
 
         if (!parse_only && (kind == "@interface" || kind == "@protocol") && !cls_name.empty()) {
-            out += "using ";
-            out += cls_name;
-            out += " = void;\n";
+            const bool in_sdk = (sdk_classes_ptr && sdk_classes_ptr->contains(cls_name));
+            if (!in_sdk && emitted_class_aliases.insert(cls_name).second) {
+                out += "using ";
+                out += cls_name;
+                out += " = void;\n";
+            }
         }
 
-        struct ImplMethod {
-            bool is_class = false;
-            bool is_void = false;
-            std::string sel;
-            std::string fn_name;
-            std::vector<std::string> param_types;
-        };
-        std::vector<ImplMethod> impl_methods;
+        if (!parse_only && kind == "@interface" && !cls_name.empty() && !iface_block_ivars.empty()) {
+            // Emit cross-TU shared associated-object ivar struct for `@interface Cls { ... }` / `@interface Cls (Ext) { ... }`
+            std::string sig_key = cls_name;
+            for (const auto& ivf : iface_block_ivars) { sig_key += '|'; sig_key += ivf.name; }
+            std::string tag = cls_name + "_" + std::to_string(std::hash<std::string>{}(sig_key) & 0xffffffffULL);
+            std::string acc = "__ftlc_get_iv_" + tag;
+            for (const auto& ivf : iface_block_ivars) {
+                class_ivar_accessor[cls_name][ivf.name] = acc;
+            }
+            if (emitted_ivar_tags.insert(tag).second) {
+                needs_runtime = true;
+                out += "\nstruct __ftlc_iv_" + tag + " {\n";
+                for (const auto& ivf : iface_block_ivars) {
+                    if (ivf.pp_endifs > 0) out += ivf.pp_guard;
+                    out += "    " + ivf.type + " " + ivf.name + ivf.dims + "{};\n";
+                    for (int ei = 0; ei < ivf.pp_endifs; ++ei) out += "#endif\n";
+                }
+                out += "};\ninline const char __ftlc_ivk_" + tag + " = 0;\n"
+                    "static inline __ftlc_iv_" + tag + "& " + acc + "(const void* self) {\n"
+                    "    auto* p = reinterpret_cast<__ftlc_iv_" + tag + "*>(::ftlc_objc::get_associated_object(const_cast<void*>(self), &__ftlc_ivk_" + tag + "));\n"
+                    "    if (!p) { p = new __ftlc_iv_" + tag + "{}; ::ftlc_objc::set_associated_object(const_cast<void*>(self), &__ftlc_ivk_" + tag + ", p, 0); }\n"
+                    "    return *p;\n}\n";
+            }
+        }
+
+        const std::string saved_impl_class = current_impl_class;
+        std::string impl_body_buf;
+        std::string impl_hoist_buf;
+        int impl_pp_depth = 0;
+        std::size_t hoisted_fn_until = 0;
+        std::string& body_out = (!parse_only && kind == "@implementation" && !cls_name.empty())
+                                    ? impl_body_buf : out;
+        std::string reg_id;
+        std::size_t impl_method_idx = 0;
+        std::unordered_set<std::string> saved_impl_sels;
+        std::unordered_set<std::string> impl_dynamic_props;
+        std::unordered_map<std::string, std::string> impl_synth_map;
+        if (kind == "@implementation" && !cls_name.empty()) {
+            saved_impl_sels = std::move(impl_defined_instance_sels);
+            impl_defined_instance_sels.clear();
+            current_impl_class = cls_name;
+            reg_id = cls_name + (is_category ? ("_" + cat_name) : "") + "_" + std::to_string(++impl_serial);
+            // Auto-synthesize `_prop` ivars for properties declared on this class (or its class extensions)
+            if (!parse_only && !is_category) {
+                if (header_index_ptr) {
+                    if (auto nit = header_index_ptr->find(cls_name + "+Nullability.h"); nit != header_index_ptr->end()) {
+                        std::string dummy_nh;
+                        inline_objc_header(nit->second, dummy_nh);
+                    }
+                }
+                if (auto pit = class_prop_ivars.find(cls_name); pit != class_prop_ivars.end()) {
+                    for (const auto& [ivn, ivt] : pit->second) {
+                        if (!class_ivars[cls_name].contains(ivn)) {
+                            class_ivars[cls_name].emplace(ivn, ivt);
+                            if (auto oit = class_prop_ivar_objc_class[cls_name].find(ivn);
+                                oit != class_prop_ivar_objc_class[cls_name].end()) {
+                                class_ivar_objc_class[cls_name][ivn] = oit->second;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!parse_only && external_mlist_name.empty()) {
+                needs_runtime = true;
+                body_out += "\nstatic ::ftlc_objc::MethodRegNode* __ftlc_mlist_" + reg_id + " = nullptr;\n";
+            }
+        }
 
         // Parse body until `@end`
         bool found_end = false;
@@ -1496,8 +3589,8 @@ struct Transpiler {
             }
             if (k == TokKind::Preproc) {
                 if (!parse_only) {
-                    out += trivia(i);
-                    emit_preproc(i, out);
+                    body_out += trivia(i);
+                    emit_preproc(i, body_out);
                 }
                 ++i;
                 continue;
@@ -1506,12 +3599,61 @@ struct Transpiler {
                 std::string_view directive = text(i);
                 if (directive == "@property") {
                     ++i;
+                    bool p_readonly = false;
+                    bool p_class = false;
+                    bool p_weak_or_assign = false;
+                    bool p_copy = false;
+                    std::string p_custom_getter;
+                    std::string p_custom_setter;
                     if (i < limit && toks[i].kind == TokKind::LParen) {
                         std::size_t close = find_matching(i);
                         if (close >= limit) { fail(i, "unmatched '(' in @property"); return limit; }
+                        for (std::size_t a = i + 1; a < close; ++a) {
+                            if (toks[a].kind == TokKind::Ident) {
+                                std::string_view aw = text(a);
+                                if (aw == "readonly") p_readonly = true;
+                                else if (aw == "readwrite") p_readonly = false;
+                                else if (aw == "class") p_class = true;
+                                else if (aw == "weak" || aw == "assign" || aw == "unsafe_unretained") p_weak_or_assign = true;
+                                else if (aw == "copy") p_copy = true;
+                                else if (aw == "getter" && a + 2 < close && toks[a + 1].kind == TokKind::Assign && toks[a + 2].kind == TokKind::Ident) {
+                                    p_custom_getter = std::string(text(a + 2));
+                                    a += 2;
+                                } else if (aw == "setter" && a + 2 < close && toks[a + 1].kind == TokKind::Assign && toks[a + 2].kind == TokKind::Ident) {
+                                    p_custom_setter = std::string(text(a + 2));
+                                    if (a + 3 < close && toks[a + 3].kind == TokKind::Colon) { p_custom_setter += ':'; ++a; }
+                                    a += 2;
+                                }
+                            }
+                        }
                         i = close + 1;
                     }
-                    // Consume until `;`
+                    auto record_prop_info = [&](const std::string& pname, const std::string& norm_pt) {
+                        std::string gname = p_custom_getter.empty() ? pname : p_custom_getter;
+                        std::string sname = p_custom_setter.empty()
+                            ? ("set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])))) + pname.substr(1) + ":")
+                            : p_custom_setter;
+                        if (!p_custom_getter.empty()) {
+                            record_sel_ret(gname, norm_pt);
+                            record_class_sel(cls_name, gname, norm_pt);
+                        }
+                        auto& vec = class_props[cls_name];
+                        for (auto& existing : vec) {
+                            if (existing.name == pname) {
+                                existing.type = norm_pt;
+                                existing.getter = gname;
+                                existing.setter = sname;
+                                existing.is_readonly = p_readonly;
+                                existing.is_class_prop = p_class;
+                                existing.is_strong_obj = (!p_weak_or_assign && norm_pt == "::ftlc_objc::id");
+                                existing.is_copy = p_copy;
+                                return;
+                            }
+                        }
+                        vec.push_back(PropInfo{pname, norm_pt, gname, sname, p_readonly, p_class,
+                                               !p_weak_or_assign && norm_pt == "::ftlc_objc::id", p_copy});
+                    };
+                    std::size_t pstart = i;
                     while (i < limit && toks[i].kind != TokKind::Semi) {
                         if (toks[i].kind == TokKind::LParen || toks[i].kind == TokKind::LBracket || toks[i].kind == TokKind::LBrace) {
                             std::size_t close = find_matching(i);
@@ -1521,12 +3663,168 @@ struct Transpiler {
                             ++i;
                         }
                     }
+                    if (!parse_only && !cls_name.empty() && i > pstart + 1) {
+                        // Check for top-level (angle-depth 0) block property: `Ret (^name)(Args)`
+                        std::size_t lp_caret = i;
+                        int ang_d = 0;
+                        for (std::size_t t = pstart; t + 1 < i; ++t) {
+                            if (toks[t].kind == TokKind::LT) ++ang_d;
+                            else if (toks[t].kind == TokKind::GT && ang_d > 0) --ang_d;
+                            else if (toks[t].kind == TokKind::Op && text(t) == ">>" && ang_d > 0) ang_d = std::max(0, ang_d - 2);
+                            else if (ang_d == 0 && toks[t].kind == TokKind::LParen && toks[t + 1].kind == TokKind::Caret) {
+                                lp_caret = t;
+                                break;
+                            }
+                        }
+                        if (lp_caret < i) {
+                            std::size_t rp_caret = find_matching(lp_caret);
+                            if (rp_caret + 1 < i && toks[rp_caret + 1].kind == TokKind::LParen) {
+                                std::size_t ac = find_matching(rp_caret + 1);
+                                if (ac < i) {
+                                    std::string rpart;
+                                    for (std::size_t t = pstart; t < lp_caret; ++t) {
+                                        if (!rpart.empty()) rpart += ' ';
+                                        rpart += text(t);
+                                    }
+                                    std::string bname;
+                                    for (std::size_t t = lp_caret + 2; t < rp_caret; ++t) {
+                                        if (toks[t].kind == TokKind::Ident && !is_objc_qualifier(text(t)) && text(t) != "NS_NOESCAPE") {
+                                            bname = std::string(text(t));
+                                        }
+                                    }
+                                    std::string apart;
+                                    lower_range(rp_caret + 2, ac, apart, false);
+                                    while (!apart.empty() && apart.front() == ' ') apart.erase(apart.begin());
+                                    while (!apart.empty() && apart.back() == ' ') apart.pop_back();
+                                    if (apart == "void") apart.clear();
+                                    if (!bname.empty()) {
+                                        std::string norm_pt = "::ftlc_objc::Block<" + normalize_objc_type(rpart) + "(" + apart + ")>";
+                                        record_sel_ret(bname, norm_pt);
+                                        record_class_sel(cls_name, bname, norm_pt);
+                                        std::string setter = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(bname[0])))) + bname.substr(1) + ":";
+                                        record_sel_ret(setter, "void");
+                                        record_class_sel(cls_name, setter, "void");
+                                        record_prop_info(bname, norm_pt);
+                                        if (kind == "@interface" && !p_class) {
+                                            class_prop_ivars[cls_name].try_emplace("_" + bname, norm_pt);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Peel trailing availability/attribute macros (e.g. `API_AVAILABLE(macos(11))`, `NS_SWIFT_NAME(...)`, `__attribute__((...))`)
+                            std::size_t pend = i;
+                            while (pend > pstart + 1) {
+                                if (toks[pend - 1].kind == TokKind::RParen) {
+                                    int pd = 1;
+                                    std::size_t lp2 = pend - 2;
+                                    while (lp2 > pstart && pd > 0) {
+                                        if (toks[lp2].kind == TokKind::RParen) ++pd;
+                                        else if (toks[lp2].kind == TokKind::LParen) --pd;
+                                        if (pd > 0) --lp2;
+                                    }
+                                    if (pd == 0 && lp2 > pstart && toks[lp2 - 1].kind == TokKind::Ident) {
+                                        pend = lp2 - 1;
+                                        continue;
+                                    }
+                                } else if (toks[pend - 1].kind == TokKind::Ident) {
+                                    std::string_view tw = text(pend - 1);
+                                    if (tw == "NS_SWIFT_SENDABLE" || tw == "NS_SWIFT_NONISOLATED" ||
+                                        tw == "NS_SWIFT_UI_ACTOR" || tw == "DEPRECATED_ATTRIBUTE" ||
+                                        tw == "NS_RETURNS_NOT_RETAINED" || tw == "NS_RETURNS_RETAINED" ||
+                                        tw == "NS_RETURNS_INNER_POINTER") {
+                                        --pend;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            if (pend > pstart + 1 && toks[pend - 1].kind == TokKind::Ident) {
+                                std::string pname(text(pend - 1));
+                                std::string ptype;
+                                std::string prev_id;
+                                for (std::size_t t = pstart; t < pend - 1; ++t) {
+                                    if (toks[t].kind == TokKind::LT && (prev_id == "id" || is_known_objc_class(prev_id))) {
+                                        std::size_t gt = find_matching_angle(t);
+                                        if (gt < pend - 1) { t = gt; continue; }
+                                    }
+                                    std::string_view tt = text(t);
+                                    if (toks[t].kind == TokKind::Ident && is_objc_qualifier(tt)) continue;
+                                    if (toks[t].kind == TokKind::Ident) prev_id = std::string(tt);
+                                    if (!ptype.empty()) ptype += ' ';
+                                    ptype += tt;
+                                }
+                                if (!ptype.empty()) {
+                                    std::string norm_pt = normalize_objc_type(ptype);
+                                    std::string ocls = extract_objc_class_from_type(ptype);
+                                    record_sel_ret(pname, norm_pt);
+                                    record_class_sel(cls_name, pname, norm_pt, ocls);
+                                    if (!ocls.empty()) selector_ret_class[pname] = ocls;
+                                    std::string setter = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])))) + pname.substr(1) + ":";
+                                    record_sel_ret(setter, "void");
+                                    record_class_sel(cls_name, setter, "void");
+                                    record_prop_info(pname, norm_pt);
+                                    if (kind == "@interface" && !p_class &&
+                                        norm_pt != "void" && !norm_pt.contains("ibaction")) {
+                                        std::string syn_iv = "_" + pname;
+                                        class_prop_ivars[cls_name].try_emplace(syn_iv, norm_pt);
+                                        if (!ocls.empty()) class_prop_ivar_objc_class[cls_name].try_emplace(syn_iv, ocls);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (i < limit && toks[i].kind == TokKind::Semi) ++i;
                     continue;
                 }
-                if (directive == "@synthesize" || directive == "@dynamic") {
+                if (directive == "@synthesize") {
                     ++i;
-                    while (i < limit && toks[i].kind != TokKind::Semi) ++i;
+                    while (i < limit && toks[i].kind != TokKind::Semi) {
+                        if (toks[i].kind == TokKind::Ident && !parse_only && !cls_name.empty()) {
+                            std::string prop_n(text(i));
+                            std::string iv_n = prop_n;
+                            ++i;
+                            if (i + 1 < limit && toks[i].kind == TokKind::Assign && toks[i + 1].kind == TokKind::Ident) {
+                                iv_n = std::string(text(i + 1));
+                                i += 2;
+                            }
+                            std::string pty;
+                            std::string cur_c = cls_name;
+                            int depth_s = 0;
+                            while (!cur_c.empty() && pty.empty() && depth_s++ < 10) {
+                                if (auto pit = class_props.find(cur_c); pit != class_props.end()) {
+                                    for (const auto& pi : pit->second) {
+                                        if (pi.name == prop_n) { pty = pi.type; break; }
+                                    }
+                                }
+                                auto sit = class_super.find(cur_c);
+                                cur_c = (sit != class_super.end()) ? sit->second : "";
+                            }
+                            if (pty.empty()) {
+                                if (auto it = class_ivars[cls_name].find("_" + prop_n); it != class_ivars[cls_name].end()) {
+                                    pty = it->second;
+                                }
+                            }
+                            if (pty.empty()) {
+                                std::string r = lookup_sel_ret_for(cls_name, prop_n);
+                                if (!r.empty() && r != "void") pty = std::move(r);
+                            }
+                            if (pty.empty()) pty = "::ftlc_objc::id";
+                            class_ivars[cls_name][iv_n] = pty;
+                            impl_synth_map[prop_n] = iv_n;
+                        } else {
+                            ++i;
+                        }
+                    }
+                    if (i < limit) ++i;
+                    continue;
+                }
+                if (directive == "@dynamic") {
+                    ++i;
+                    while (i < limit && toks[i].kind != TokKind::Semi) {
+                        if (toks[i].kind == TokKind::Ident) impl_dynamic_props.insert(std::string(text(i)));
+                        ++i;
+                    }
                     if (i < limit) ++i;
                     continue;
                 }
@@ -1549,33 +3847,51 @@ struct Transpiler {
                     return limit;
                 }
                 std::string ret_type;
+                bool ret_is_instancetype = false;
                 for (std::size_t t = ret_open + 1; t < ret_close; ++t) {
                     std::string_view tt = text(t);
                     if (toks[t].kind == TokKind::Ident && (is_objc_qualifier(tt) || tt == "oneway" || tt == "IBAction")) continue;
-                    if (tt == "instancetype") tt = "::ftlc_objc::id";
+                    if (tt == "instancetype") { ret_is_instancetype = true; tt = "::ftlc_objc::id"; }
                     if (!ret_type.empty()) ret_type += ' ';
                     ret_type += tt;
                 }
                 if (ret_type.empty()) ret_type = "void";
+                std::string ret_objc_cls = ret_is_instancetype ? std::string("__INSTANCETYPE__") : extract_objc_class_from_type(ret_type);
                 ret_type = normalize_objc_type(ret_type);
 
                 std::size_t m = ret_close + 1;
                 std::string m_sel;
                 std::string m_sel_real;
-                std::vector<std::pair<std::string, std::string>> m_params;
+                bool is_variadic_method = false;
+                struct MParam { std::string type; std::string name; std::string objc_cls; };
+                std::vector<MParam> m_params;
                 while (m < limit && toks[m].kind != TokKind::Semi && toks[m].kind != TokKind::LBrace) {
+                    if (toks[m].kind == TokKind::Ellipsis) {
+                        is_variadic_method = true;
+                        ++m;
+                        continue;
+                    }
                     if (toks[m].kind == TokKind::Ident) {
+                        // Support macro-wrapped selector parts: e.g. `RKL_METHOD_PREPEND(isMatchedByRegex):` or `MACRO(foo)`
                         std::string_view part = text(m);
-                        if (m + 1 < limit && toks[m + 1].kind == TokKind::Colon) {
+                        std::size_t part_next = m + 1;
+                        if (m + 3 < limit && toks[m + 1].kind == TokKind::LParen &&
+                            toks[m + 2].kind == TokKind::Ident && toks[m + 3].kind == TokKind::RParen &&
+                            (m_sel.empty() || (m + 4 < limit && toks[m + 4].kind == TokKind::Colon))) {
+                            part = text(m + 2);
+                            part_next = m + 4;
+                        }
+                        if (part_next < limit && toks[part_next].kind == TokKind::Colon) {
                             m_sel += part;
                             m_sel += '_';
                             m_sel_real += part;
                             m_sel_real += ':';
-                            m += 2;
+                            m = part_next + 1;
                             std::string ptype = "::ftlc_objc::id";
+                            std::string pcls;
                             if (m < limit && toks[m].kind == TokKind::LParen) {
                                 std::size_t pc = find_matching(m);
-                                if (pc >= limit) { fail(m, "unmatched '(' in method parameter"); return limit; }
+                                if (pc >= limit) { current_generic_params = std::move(saved_generic_params); fail(m, "unmatched '(' in method parameter"); return limit; }
                                 ptype.clear();
                                 for (std::size_t t = m + 1; t < pc; ++t) {
                                     std::string_view tt = text(t);
@@ -1584,6 +3900,7 @@ struct Transpiler {
                                     if (!ptype.empty()) ptype += ' ';
                                     ptype += tt;
                                 }
+                                pcls = extract_objc_class_from_type(ptype);
                                 ptype = normalize_objc_type(ptype);
                                 m = pc + 1;
                             }
@@ -1592,11 +3909,11 @@ struct Transpiler {
                                 pname = std::string(text(m));
                                 ++m;
                             }
-                            m_params.emplace_back(std::move(ptype), std::move(pname));
+                            m_params.push_back(MParam{std::move(ptype), std::move(pname), std::move(pcls)});
                         } else if (m_sel.empty()) {
                             m_sel = std::string(part);
                             m_sel_real = std::string(part);
-                            ++m;
+                            m = part_next;
                         } else {
                             // Attributes like NS_AVAILABLE(...) or __attribute__((...))
                             ++m;
@@ -1609,19 +3926,43 @@ struct Transpiler {
                         m_sel += '_';
                         m_sel_real += ':';
                         ++m;
+                        std::string ptype = "::ftlc_objc::id";
+                        std::string pcls;
                         if (m < limit && toks[m].kind == TokKind::LParen) {
                             std::size_t pc = find_matching(m);
-                            if (pc >= limit) { fail(m, "unmatched '(' in unnamed method parameter"); return limit; }
+                            if (pc >= limit) { current_generic_params = std::move(saved_generic_params); fail(m, "unmatched '(' in unnamed method parameter"); return limit; }
+                            ptype.clear();
+                            for (std::size_t t = m + 1; t < pc; ++t) {
+                                std::string_view tt = text(t);
+                                if (toks[t].kind == TokKind::Ident && is_objc_qualifier(tt)) continue;
+                                if (tt == "instancetype") tt = "::ftlc_objc::id";
+                                if (!ptype.empty()) ptype += ' ';
+                                ptype += tt;
+                            }
+                            pcls = extract_objc_class_from_type(ptype);
+                            ptype = normalize_objc_type(ptype);
                             m = pc + 1;
                         }
-                        if (m < limit && toks[m].kind == TokKind::Ident) ++m;
+                        std::string pname = "_arg" + std::to_string(m_params.size());
+                        if (m < limit && toks[m].kind == TokKind::Ident) {
+                            pname = std::string(text(m));
+                            ++m;
+                        }
+                        m_params.push_back(MParam{std::move(ptype), std::move(pname), std::move(pcls)});
                     } else {
                         ++m;
                     }
                 }
 
                 if (!m_sel_real.empty()) {
-                    selector_ret_types[m_sel_real] = ret_type;
+                    record_sel_ret(m_sel_real, ret_type);
+                    record_class_sel(cls_name, m_sel_real, ret_type, ret_objc_cls);
+                    if (!ret_objc_cls.empty()) selector_ret_class[m_sel_real] = ret_objc_cls;
+                }
+
+                // Support old-style Obj-C `;` between method signature and `{` (e.g. `+ (id)foo:(id)x; { ... }`)
+                if (m + 1 < limit && toks[m].kind == TokKind::Semi && toks[m + 1].kind == TokKind::LBrace) {
+                    ++m;
                 }
 
                 if (m < limit && toks[m].kind == TokKind::LBrace) {
@@ -1630,34 +3971,150 @@ struct Transpiler {
                         fail(m, "unmatched '{' in method body");
                         return limit;
                     }
-                    std::string fn_name = (cls_name.empty() ? std::string("ObjC") : cls_name) + "_" +
-                                          (m_sel.empty() ? std::string("method") : m_sel);
-                    auto saved_id_vars = objc_id_vars;
+                    std::string prefix = cls_name.empty() ? std::string("ObjC") : cls_name;
+                    if (is_category && !cat_name.empty()) prefix += "_" + cat_name;
+                    std::string fn_name = prefix + (is_class_method ? "_c_" : "_i_") + (m_sel.empty() ? std::string("method") : m_sel);
+                    auto saved_id_vars = objc_var_class;
+                    auto saved_ret_blks = objc_ret_blocks;
+                    auto saved_shadows = local_shadow_vars;
+                    auto saved_ptr_ptrs = objc_ptr_ptr_vars;
+                    auto saved_cvp = c_void_ptr_vars;
+                    const bool saved_in_mb = in_method_body;
+                    const bool saved_in_im = in_instance_method;
+                    const bool saved_goto = in_goto_func;
+                    in_method_body = true;
+                    in_instance_method = !is_class_method;
+                    local_shadow_vars.clear();
+                    in_goto_func = false;
+                    if (!parse_only && !is_objcxx) {
+                        for (std::size_t g = m + 1; g < body_close; ++g) {
+                            if (toks[g].kind == TokKind::Ident && text(g) == "goto") { in_goto_func = true; break; }
+                        }
+                    }
                     if (!parse_only) {
                         needs_runtime = true;
-                        out += "\nextern \"C\" __attribute__((noinline)) ";
-                        out += ret_type;
-                        out += ' ';
-                        out += fn_name;
-                        out += "(::ftlc_objc::id self, ::ftlc_objc::SEL _cmd";
-                        for (const auto& [pt, pn] : m_params) {
-                            out += ", ";
-                            out += pt;
-                            out += ' ';
-                            out += pn;
-                            if (pt == "::ftlc_objc::id") objc_id_vars.insert(pn);
+                        body_out += "\nstatic __attribute__((noinline)) ";
+                        body_out += ret_type;
+                        body_out += ' ';
+                        body_out += fn_name;
+                        body_out += "(::ftlc_objc::id self, ::ftlc_objc::SEL _cmd";
+                        objc_var_class["self"] = cls_name;
+                        ++brace_depth;
+                        for (const auto& mp : m_params) {
+                            std::string mpn = mangle_c_ident(mp.name);
+                            local_shadow_vars.insert(mpn);
+                            body_out += ", ";
+                            if (mp.type.ends_with("]")) {
+                                std::size_t lb = mp.type.find('[');
+                                if (lb != std::string::npos) {
+                                    body_out += mp.type.substr(0, lb);
+                                    body_out += ' ';
+                                    body_out += mpn;
+                                    body_out += mp.type.substr(lb);
+                                } else {
+                                    body_out += mp.type;
+                                    body_out += ' ';
+                                    body_out += mpn;
+                                }
+                            } else {
+                                body_out += mp.type;
+                                body_out += ' ';
+                                body_out += mpn;
+                            }
+                            if (mp.type.starts_with("::ftlc_objc::Block<")) {
+                                if (mp.type.starts_with("::ftlc_objc::Block<::ftlc_objc::id(")) {
+                                    objc_ret_blocks[mpn] = mp.objc_cls;
+                                }
+                                objc_var_class.erase(mpn);
+                            } else if (mp.type == "::ftlc_objc::id*" || (mp.type.ends_with("**") && !mp.objc_cls.empty())) {
+                                objc_ptr_ptr_vars[mpn] = mp.objc_cls;
+                                objc_var_class.erase(mpn);
+                            } else if (mp.type == "::ftlc_objc::id" || !mp.objc_cls.empty()) {
+                                objc_var_class[mpn] = mp.objc_cls;
+                            }
                         }
-                        out += ") {";
+                        --brace_depth;
+                        if (is_variadic_method) body_out += ", ...";
+                        body_out += ") {";
+                        // Bind any ivar referenced by a local `#define` macro in this file so macro expansion sees it
+                        if (!is_class_method && !cls_name.empty() && !macro_used_idents.empty()) {
+                            for (const auto& miv : macro_used_idents) {
+                                if (local_shadow_vars.contains(miv)) continue;
+                                IvarLookup info = lookup_ivar_info(cls_name, miv);
+                                if (info.found) {
+                                    body_out += "\n    auto& " + miv + " = " + info.accessor + "(self)." + miv + "; (void)" + miv + ";";
+                                    local_shadow_vars.insert(miv);
+                                }
+                            }
+                        }
                     }
-                    lower_range(m + 1, body_close, out, true);
-                    objc_id_vars = std::move(saved_id_vars);
+                    ++brace_depth;
+                    lower_range(m + 1, body_close, body_out, true);
+                    --brace_depth;
+                    in_method_body = saved_in_mb;
+                    in_instance_method = saved_in_im;
+                    in_goto_func = saved_goto;
+                    objc_var_class = std::move(saved_id_vars);
+                    objc_ret_blocks = std::move(saved_ret_blks);
+                    local_shadow_vars = std::move(saved_shadows);
+                    objc_ptr_ptr_vars = std::move(saved_ptr_ptrs);
+                    c_void_ptr_vars = std::move(saved_cvp);
                     if (!parse_only) {
-                        out += trivia(body_close);
-                        out += "}\n";
+                        body_out += trivia(body_close);
+                        body_out += "}\n";
                         if (kind == "@implementation" && !cls_name.empty() && !m_sel_real.empty()) {
-                            std::vector<std::string> pts;
-                            for (const auto& [pt, pn] : m_params) pts.push_back(pt);
-                            impl_methods.push_back(ImplMethod{is_class_method, ret_type == "void", m_sel_real, fn_name, std::move(pts)});
+                            auto is_ptr_abi = [](std::string_view t) {
+                                while (t.ends_with("const") || t.ends_with("volatile") || t.ends_with(" ")) {
+                                    if (t.ends_with("const")) t.remove_suffix(5);
+                                    else if (t.ends_with("volatile")) t.remove_suffix(8);
+                                    else t.remove_suffix(1);
+                                }
+                                return t.ends_with("*");
+                            };
+                            auto is_scalar_abi = [&](const std::string& t) {
+                                return t == "::ftlc_objc::id" || is_ptr_abi(t) || t == "long" || t == "unsigned long" ||
+                                       t == "int" || t == "unsigned int" || t == "short" || t == "unsigned short" ||
+                                       t == "char" || t == "signed char" || t == "unsigned char" || t == "bool" ||
+                                       t == "double" || t == "float" || t == "long long" || t == "unsigned long long" ||
+                                       t == "int64_t" || t == "uint64_t" || t == "int32_t" || t == "uint32_t" ||
+                                       t == "NSInteger" || t == "NSUInteger" || t == "BOOL" || t == "CGFloat" ||
+                                       t == "size_t" || t == "ssize_t" || t == "unichar";
+                            };
+                            const std::size_t mi = ++impl_method_idx;
+                            const std::string mtag = fn_name + "_" + std::to_string(mi);
+                            const bool use_void_np = (ret_type == "void") || !is_scalar_abi(ret_type);
+                            body_out += use_void_np ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_";
+                            body_out += mtag;
+                            body_out += ", ";
+                            if (use_void_np) body_out += "(void)";
+                            body_out += fn_name;
+                            body_out += "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
+                            for (const auto& mp : m_params) {
+                                if (mp.type.ends_with("]")) {
+                                    body_out += ", nullptr";
+                                } else if (mp.type == "::ftlc_objc::id" || is_ptr_abi(mp.type)) {
+                                    body_out += ", reinterpret_cast<" + mp.type + ">(_v)";
+                                } else if (mp.type.ends_with("&")) {
+                                    body_out += ", *reinterpret_cast<std::remove_reference_t<" + mp.type + ">*>(_v)";
+                                } else if (is_scalar_abi(mp.type)) {
+                                    body_out += ", static_cast<" + mp.type + ">(_v)";
+                                } else if (mp.type.starts_with("struct ") || mp.type.starts_with("union ") || mp.type.starts_with("enum ")) {
+                                    body_out += ", std::type_identity_t<" + mp.type + ">{}";
+                                } else {
+                                    body_out += ", " + mp.type + "{}";
+                                }
+                            }
+                            body_out += "))\n";
+                            if (!is_class_method && !m_sel_real.empty()) {
+                                impl_defined_instance_sels.insert(m_sel_real);
+                            }
+                            body_out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + mtag + "{" +
+                                        (is_class_method ? "true" : "false") + ", \"" + m_sel_real +
+                                        "\", __ftlc_np_" + mtag + "(), nullptr};\n";
+                            const std::string mlist_target = external_mlist_name.empty() ? ("__ftlc_mlist_" + reg_id) : external_mlist_name;
+                            body_out += "static const int __ftlc_mr_" + mtag +
+                                        " = ::ftlc_objc::register_method_node(" + mlist_target +
+                                        ", __ftlc_mn_" + mtag + ");\n";
                         }
                     }
                     i = body_close + 1;
@@ -1671,50 +4128,422 @@ struct Transpiler {
                 continue;
             }
 
+            // Expand function-like Obj-C method macros inside `@implementation` (e.g. `FAST_BOOL_ACCESSOR(...)`, `DEFINE_BOOL(...)`)
+            if (!parse_only && kind == "@implementation" && k == TokKind::Ident &&
+                i + 1 < limit && toks[i + 1].kind == TokKind::LParen &&
+                objc_func_method_macros.contains(std::string(text(i)))) {
+                std::size_t lp = i + 1;
+                std::size_t rp = find_matching(lp);
+                if (rp < limit) {
+                    // Split macro invocation arguments at top-level commas
+                    auto split_macro_args = [](std::string_view arg_text) -> std::vector<std::string> {
+                        std::vector<std::string> args;
+                        int dp = 0, db = 0, dc = 0;
+                        bool in_str = false;
+                        std::size_t s = 0;
+                        for (std::size_t p = 0; p <= arg_text.size(); ++p) {
+                            if (p < arg_text.size()) {
+                                char c = arg_text[p];
+                                if (in_str) {
+                                    if (c == '\\' && p + 1 < arg_text.size()) { ++p; continue; }
+                                    if (c == '"') in_str = false;
+                                    continue;
+                                }
+                                if (c == '"') { in_str = true; continue; }
+                                if (c == '(') ++dp;
+                                else if (c == ')') --dp;
+                                else if (c == '[') ++db;
+                                else if (c == ']') --db;
+                                else if (c == '{') ++dc;
+                                else if (c == '}') --dc;
+                            }
+                            if (p == arg_text.size() || (dp == 0 && db == 0 && dc == 0 && arg_text[p] == ',')) {
+                                std::string a(arg_text.substr(s, p - s));
+                                while (!a.empty() && std::isspace(static_cast<unsigned char>(a.front()))) a.erase(a.begin());
+                                while (!a.empty() && std::isspace(static_cast<unsigned char>(a.back()))) a.pop_back();
+                                args.push_back(std::move(a));
+                                s = p + 1;
+                            }
+                        }
+                        return args;
+                    };
+                    auto expand_func_macro = [&](auto&& self_exp, const std::string& mname, const std::vector<std::string>& args, int depth) -> std::string {
+                        if (depth > 8) return {};
+                        auto it = objc_func_method_macros.find(mname);
+                        if (it == objc_func_method_macros.end()) return {};
+                        const FuncMacroDef& def = it->second;
+                        std::unordered_map<std::string, std::string> subst;
+                        for (std::size_t pi = 0; pi < def.params.size() && pi < args.size(); ++pi) {
+                            subst[def.params[pi]] = args[pi];
+                        }
+                        // Substitute params, `#param`, and `##` token pasting in `def.body`
+                        const std::string& bd = def.body;
+                        std::string out_s;
+                        out_s.reserve(bd.size() * 2);
+                        bool in_str = false;
+                        for (std::size_t p = 0; p < bd.size(); ) {
+                            if (in_str) {
+                                if (bd[p] == '\\' && p + 1 < bd.size()) { out_s += bd[p++]; out_s += bd[p++]; continue; }
+                                if (bd[p] == '"') in_str = false;
+                                out_s += bd[p++];
+                                continue;
+                            }
+                            if (bd[p] == '"') { in_str = true; out_s += bd[p++]; continue; }
+                            if (bd[p] == '#' && p + 1 < bd.size() && bd[p + 1] == '#') {
+                                while (!out_s.empty() && out_s.back() == ' ') out_s.pop_back();
+                                p += 2;
+                                while (p < bd.size() && bd[p] == ' ') ++p;
+                                continue;
+                            }
+                            if (bd[p] == '#') {
+                                std::size_t q = p + 1;
+                                while (q < bd.size() && bd[q] == ' ') ++q;
+                                std::size_t qs = q;
+                                while (q < bd.size() && is_ident_cont(static_cast<unsigned char>(bd[q]))) ++q;
+                                std::string pn = bd.substr(qs, q - qs);
+                                if (auto sit = subst.find(pn); sit != subst.end()) {
+                                    out_s += '"';
+                                    for (char ch : sit->second) {
+                                        if (ch == '\\' || ch == '"') out_s += '\\';
+                                        out_s += ch;
+                                    }
+                                    out_s += '"';
+                                    p = q;
+                                    continue;
+                                }
+                            }
+                            if (is_ident_start(static_cast<unsigned char>(bd[p]))) {
+                                std::size_t qs = p;
+                                while (p < bd.size() && is_ident_cont(static_cast<unsigned char>(bd[p]))) ++p;
+                                std::string idw = bd.substr(qs, p - qs);
+                                if (auto sit = subst.find(idw); sit != subst.end()) {
+                                    out_s += sit->second;
+                                } else {
+                                    out_s += idw;
+                                }
+                                continue;
+                            }
+                            out_s += bd[p++];
+                        }
+                        // Recursively expand any nested call to another recorded Obj-C method macro inside `out_s`
+                        std::string final_s;
+                        final_s.reserve(out_s.size());
+                        in_str = false;
+                        for (std::size_t p = 0; p < out_s.size(); ) {
+                            if (in_str) {
+                                if (out_s[p] == '\\' && p + 1 < out_s.size()) { final_s += out_s[p++]; final_s += out_s[p++]; continue; }
+                                if (out_s[p] == '"') in_str = false;
+                                final_s += out_s[p++];
+                                continue;
+                            }
+                            if (out_s[p] == '"') { in_str = true; final_s += out_s[p++]; continue; }
+                            if (is_ident_start(static_cast<unsigned char>(out_s[p]))) {
+                                std::size_t qs = p;
+                                while (p < out_s.size() && is_ident_cont(static_cast<unsigned char>(out_s[p]))) ++p;
+                                std::string idw = out_s.substr(qs, p - qs);
+                                if (p < out_s.size() && out_s[p] == '(' && objc_func_method_macros.contains(idw)) {
+                                    int d = 1;
+                                    std::size_t cp = p + 1;
+                                    bool is2 = false;
+                                    while (cp < out_s.size() && d > 0) {
+                                        if (is2) {
+                                            if (out_s[cp] == '\\' && cp + 1 < out_s.size()) { cp += 2; continue; }
+                                            if (out_s[cp] == '"') is2 = false;
+                                        } else {
+                                            if (out_s[cp] == '"') is2 = true;
+                                            else if (out_s[cp] == '(') ++d;
+                                            else if (out_s[cp] == ')') --d;
+                                        }
+                                        ++cp;
+                                    }
+                                    if (d == 0) {
+                                        auto sub_args = split_macro_args(std::string_view(out_s).substr(p + 1, (cp - 1) - (p + 1)));
+                                        final_s += self_exp(self_exp, idw, sub_args, depth + 1);
+                                        p = cp;
+                                        continue;
+                                    }
+                                }
+                                final_s += idw;
+                                continue;
+                            }
+                            final_s += out_s[p++];
+                        }
+                        return final_s;
+                    };
+
+                    std::size_t arg_start_off = toks[lp].offset + toks[lp].length;
+                    std::size_t arg_end_off = toks[rp].offset;
+                    auto inv_args = split_macro_args(src.substr(arg_start_off, arg_end_off - arg_start_off));
+                    std::string expanded = expand_func_macro(expand_func_macro, std::string(text(i)), inv_args, 0);
+                    if (!expanded.empty()) {
+                        // Wrap expanded text as a category `@implementation <cls> (__ftlc_mexp_...) ... @end`
+                        // registering directly into the enclosing `@implementation`'s method list in source order.
+                        std::string wrapped = "@implementation " + cls_name + " (__ftlc_mexp_" + std::to_string(++impl_serial) + ")\n" + expanded + "\n@end\n";
+                        Lexer mlex{wrapped};
+                        std::vector<Token> mtoks;
+                        if (mlex.tokenize(mtoks)) {
+                            Transpiler mtp{wrapped, mtoks};
+                            mtp.sdk_classes_ptr = sdk_classes_ptr;
+                            mtp.project_classes_ptr = project_classes_ptr;
+                            mtp.project_enum_types_ptr = project_enum_types_ptr;
+                            mtp.sdk_extern_ids_ptr = sdk_extern_ids_ptr;
+                            mtp.sdk_selectors_ptr = sdk_selectors_ptr;
+                            mtp.sdk_class_selectors_ptr = sdk_class_selectors_ptr;
+                            mtp.sdk_class_ret_class_ptr = sdk_class_ret_class_ptr;
+                            mtp.project_class_ret_elem_ptr = project_class_ret_elem_ptr;
+                            mtp.sdk_ret_class_ptr = sdk_ret_class_ptr;
+                            mtp.project_class_protocols_ptr = project_class_protocols_ptr;
+                            mtp.sdk_super_ptr = sdk_super_ptr;
+                            mtp.is_objcxx = is_objcxx;
+                            mtp.declared_classes = declared_classes;
+                            mtp.nsstring_macros = nsstring_macros;
+                            mtp.selector_ret_types = selector_ret_types;
+                            mtp.selector_ret_class = selector_ret_class;
+                            mtp.class_selector_ret = class_selector_ret;
+                            mtp.class_selector_ret_class = class_selector_ret_class;
+                            mtp.class_selector_ret_elem = class_selector_ret_elem;
+                            mtp.class_super = class_super;
+                            mtp.class_protocols = class_protocols;
+                            mtp.class_ivars = class_ivars;
+                            mtp.class_ivar_accessor = class_ivar_accessor;
+                            mtp.class_ivar_objc_class = class_ivar_objc_class;
+                            mtp.struct_objc_fields = struct_objc_fields;
+                            mtp.objc_ret_funcs = objc_ret_funcs;
+                            mtp.external_mlist_name = external_mlist_name.empty() ? ("__ftlc_mlist_" + reg_id) : external_mlist_name;
+                            mtp.impl_serial = ++impl_serial * 1000 + impl_method_idx;
+                            std::string mout;
+                            mtp.lower_range(0, mtoks.empty() ? 0 : mtoks.size() - 1, mout, false);
+                            if (!mtp.has_err) {
+                                needs_runtime = needs_runtime || mtp.needs_runtime;
+                                for (const auto& s : mtp.impl_defined_instance_sels) impl_defined_instance_sels.insert(s);
+                                body_out += "\n";
+                                body_out += mout;
+                                body_out += "\n";
+                                i = rp + 1;
+                                if (i < limit && toks[i].kind == TokKind::Semi) ++i;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Skip macro invocations inside `@protocol ... @end` or object-like Obj-C method macros inside `@implementation`
+            if (kind == "@implementation" && k == TokKind::Ident && objc_method_macros.contains(std::string(text(i)))) {
+                ++i;
+                continue;
+            }
+            if (kind == "@protocol" && k == TokKind::Ident && i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                std::size_t pc = find_matching(i + 1);
+                if (pc < limit && (pc + 1 >= limit || (toks[pc + 1].kind != TokKind::LBrace && toks[pc + 1].kind != TokKind::Semi))) {
+                    i = pc + 1;
+                    continue;
+                }
+            }
+
+            // Track preprocessor `#if` nesting inside `@implementation` so hoisted C typedefs/protos stay balanced
+            if (kind == "@implementation" && k == TokKind::Preproc) {
+                std::string_view pr = text(i);
+                if (pr.starts_with("#if")) ++impl_pp_depth;
+                else if (pr.starts_with("#endif") && impl_pp_depth > 0) --impl_pp_depth;
+            }
+
+            // Inside `@implementation` (at `#if` depth 0), hoist C `typedef` declarations and forward-declare C helper functions
+            // before methods so Obj-C methods declared earlier in `@implementation` can use them (matching Apple Clang Obj-C).
+            if (!parse_only && kind == "@implementation" && !cls_name.empty() && impl_pp_depth == 0 && i >= hoisted_fn_until && k == TokKind::Ident) {
+                std::string_view sw = text(i);
+                if (sw == "typedef") {
+                    std::size_t end_td = i + 1;
+                    while (end_td < limit && toks[end_td].kind != TokKind::Semi) {
+                        if (toks[end_td].kind == TokKind::LBrace || toks[end_td].kind == TokKind::LParen ||
+                            toks[end_td].kind == TokKind::LBracket) {
+                            std::size_t mc = find_matching(end_td);
+                            end_td = (mc < limit) ? (mc + 1) : limit;
+                        } else {
+                            ++end_td;
+                        }
+                    }
+                    if (end_td < limit && toks[end_td].kind == TokKind::Semi) {
+                        impl_hoist_buf += '\n';
+                        lower_range(i, end_td + 1, impl_hoist_buf, false);
+                        impl_hoist_buf += '\n';
+                        i = end_td + 1;
+                        continue;
+                    }
+                } else if (sw != "return" && sw != "if" && sw != "else" && sw != "while" && sw != "for" &&
+                           sw != "switch" && sw != "do" && sw != "struct" && sw != "union" && sw != "enum" &&
+                           sw != "extern") {
+                    // Check for C function definition: `[static|NS_INLINE|inline|...] Ret [*] fnName(params) { ... }`
+                    std::size_t q = i;
+                    std::size_t fn_lp = limit;
+                    bool bad = false;
+                    while (q < limit) {
+                        TokKind qk = toks[q].kind;
+                        if (qk == TokKind::Semi || qk == TokKind::Assign || qk == TokKind::LBrace ||
+                            qk == TokKind::AtIdent || qk == TokKind::Preproc) { bad = true; break; }
+                        if (qk == TokKind::LT) {
+                            std::size_t gt = find_matching_angle(q);
+                            q = (gt < limit) ? (gt + 1) : limit;
+                            continue;
+                        }
+                        if (qk == TokKind::LParen) {
+                            std::size_t pc = find_matching(q);
+                            if (pc >= limit) { bad = true; break; }
+                            if (q >= i + 2 && toks[q - 1].kind == TokKind::Ident &&
+                                text(q - 1) != "__attribute__" && text(q - 1) != "NS_AVAILABLE" &&
+                                text(q - 1) != "API_AVAILABLE" && text(q - 1) != "_Atomic" &&
+                                text(q - 1) != "typeof" && text(q - 1) != "__typeof" &&
+                                pc + 1 < limit && toks[pc + 1].kind == TokKind::LBrace) {
+                                fn_lp = q;
+                                break;
+                            }
+                            q = pc + 1;
+                            continue;
+                        }
+                        ++q;
+                    }
+                    if (!bad && fn_lp < limit) {
+                        std::size_t fn_rp = find_matching(fn_lp);
+                        if (fn_rp + 1 < limit && toks[fn_rp + 1].kind == TokKind::LBrace) {
+                            std::string fdecl;
+                            lower_range(i, fn_rp + 1, fdecl, false);
+                            impl_hoist_buf += '\n';
+                            impl_hoist_buf += fdecl;
+                            impl_hoist_buf += ";\n";
+                            std::size_t body_rb = find_matching(fn_rp + 1);
+                            hoisted_fn_until = (body_rb < limit) ? (body_rb + 1) : (fn_rp + 1);
+                        }
+                    }
+                }
+            }
+
             // Any other C/C++ item inside @interface/@implementation (functions, typedefs, statics, etc.)
-            i = lower_one(i, limit, out, true);
+            i = lower_one(i, limit, body_out, true);
         }
 
+        current_impl_class = saved_impl_class;
+        current_generic_params = std::move(saved_generic_params);
         if (!found_end && !has_err) {
             fail(start, "missing @end for " + std::string(kind));
         }
         if (!parse_only && !has_err && kind == "@implementation" && !cls_name.empty()) {
-            needs_runtime = true;
-            for (const auto& im : impl_methods) {
-                out += im.is_void ? "\nFTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "\nFTLC_NATIVE_PTR_CALL(__ftlc_np_";
-                out += im.fn_name;
-                out += ", ";
-                out += im.fn_name;
-                out += "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
-                for (const auto& pt : im.param_types) {
-                    if (pt == "::ftlc_objc::id" || pt.ends_with("*")) {
-                        out += ", reinterpret_cast<";
-                        out += pt;
-                        out += ">(_v)";
-                    } else {
-                        out += ", static_cast<";
-                        out += pt;
-                        out += ">(_v)";
+            if (!is_category) {
+                // Emit impl-private ivar struct for ivars not already emitted in an `@interface` shared struct
+                std::vector<std::pair<std::string, std::string>> priv_ivars;
+                for (const auto& [ivn, ivt] : class_ivars[cls_name]) {
+                    if (!class_ivar_accessor[cls_name].contains(ivn)) {
+                        priv_ivars.emplace_back(ivn, ivt);
                     }
                 }
-                out += "))\n";
+                if (!priv_ivars.empty()) {
+                    needs_runtime = true;
+                    for (const auto& he : hoisted_ivar_enums) out += he;
+                    out += "\nstruct __ftlc_iv_" + cls_name + "_impl {\n";
+                    for (const auto& [ivn, ivt] : priv_ivars) {
+                        std::string dims;
+                        if (auto dit = impl_ivar_dims.find(ivn); dit != impl_ivar_dims.end()) dims = dit->second;
+                        auto git = impl_ivar_guards.find(ivn);
+                        if (git != impl_ivar_guards.end() && git->second.second > 0) out += git->second.first;
+                        out += "    " + ivt + " " + ivn + dims + "{};\n";
+                        if (git != impl_ivar_guards.end()) {
+                            for (int ei = 0; ei < git->second.second; ++ei) out += "#endif\n";
+                        }
+                    }
+                    out += "};\nstatic inline __ftlc_iv_" + cls_name + "_impl& __ftlc_get_iv_" + cls_name + "_impl(const void* self) {\n"
+                        "    static const char _k = 0;\n"
+                        "    auto* p = reinterpret_cast<__ftlc_iv_" + cls_name + "_impl*>(::ftlc_objc::get_associated_object(const_cast<void*>(self), &_k));\n"
+                        "    if (!p) { p = new __ftlc_iv_" + cls_name + "_impl{}; ::ftlc_objc::set_associated_object(const_cast<void*>(self), &_k, p, 0); }\n"
+                        "    return *p;\n}\n";
+                }
             }
-            out += "\nstatic const int __ftlc_objc_reg_";
-            out += cls_name;
-            out += "_init = []() -> int {\n    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"";
-            out += cls_name;
-            out += "\", \"";
-            out += super_name;
-            out += "\");\n";
-            for (const auto& im : impl_methods) {
-                out += im.is_class ? "    ::ftlc_objc::add_class_method(_c, \""
-                                   : "    ::ftlc_objc::add_method(_c, \"";
-                out += im.sel;
-                out += "\", __ftlc_np_";
-                out += im.fn_name;
-                out += "());\n";
+            out += impl_hoist_buf;
+            out += impl_body_buf;
+            // Auto-synthesize getter/setter IMPs for declared instance @properties not manually implemented or @dynamic
+            if (!is_category) {
+                auto is_ptr_abi_p = [](std::string_view t) {
+                    while (t.ends_with("const") || t.ends_with("volatile") || t.ends_with(" ")) {
+                        if (t.ends_with("const")) t.remove_suffix(5);
+                        else if (t.ends_with("volatile")) t.remove_suffix(8);
+                        else t.remove_suffix(1);
+                    }
+                    return t.ends_with("*");
+                };
+                auto is_scalar_abi_p = [&](const std::string& t) {
+                    return t == "::ftlc_objc::id" || is_ptr_abi_p(t) || t == "long" || t == "unsigned long" ||
+                           t == "int" || t == "unsigned int" || t == "short" || t == "unsigned short" ||
+                           t == "char" || t == "signed char" || t == "unsigned char" || t == "bool" ||
+                           t == "double" || t == "float" || t == "long long" || t == "unsigned long long" ||
+                           t == "int64_t" || t == "uint64_t" || t == "int32_t" || t == "uint32_t" ||
+                           t == "NSInteger" || t == "NSUInteger" || t == "BOOL" || t == "CGFloat" ||
+                           t == "size_t" || t == "ssize_t" || t == "unichar";
+                };
+                if (auto pit = class_props.find(cls_name); pit != class_props.end()) {
+                    for (const auto& pi : pit->second) {
+                        if (pi.is_class_prop || impl_dynamic_props.contains(pi.name)) continue;
+                        if (pi.type.empty() || pi.type == "void" || pi.type.contains("ibaction") || pi.type.ends_with("]")) continue;
+                        std::string iv_n = "_" + pi.name;
+                        if (auto sit = impl_synth_map.find(pi.name); sit != impl_synth_map.end()) iv_n = sit->second;
+                        if (impl_ivar_guards.contains(iv_n) || impl_ivar_dims.contains(iv_n)) continue;
+                        IvarLookup iv = lookup_ivar_info(cls_name, iv_n);
+                        if (!iv.found || iv.type.empty() || iv.type == "void" || iv.type.ends_with("]")) continue;
+                        const std::string& pty = iv.type;
+                        if (!impl_defined_instance_sels.contains(pi.getter)) {
+                            const std::size_t mi = ++impl_method_idx;
+                            const std::string gfn = "__ftlc_syn_get_" + cls_name + "_" + std::to_string(mi);
+                            const bool use_void_np = !is_scalar_abi_p(pty);
+                            out += "\nstatic __attribute__((noinline)) " + pty + " " + gfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL) {\n";
+                            out += "    return " + iv.accessor + "(self)." + iv_n + ";\n}\n";
+                            out += use_void_np ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_";
+                            out += gfn + ", " + std::string(use_void_np ? "(void)" : "") + gfn +
+                                   "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
+                            out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + gfn + "{false, \"" + pi.getter + "\", __ftlc_np_" + gfn + "(), nullptr};\n";
+                            out += "static const int __ftlc_mr_" + gfn + " = ::ftlc_objc::register_method_node(__ftlc_mlist_" + reg_id + ", __ftlc_mn_" + gfn + ");\n";
+                            impl_defined_instance_sels.insert(pi.getter);
+                        }
+                        const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty));
+                        if (!pi.is_readonly && assignable_ty && !impl_defined_instance_sels.contains(pi.setter)) {
+                            const std::size_t mi = ++impl_method_idx;
+                            const std::string sfn = "__ftlc_syn_set_" + cls_name + "_" + std::to_string(mi);
+                            out += "\nstatic __attribute__((noinline)) void " + sfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL, " + pty + " _val) {\n";
+                            if (pty == "::ftlc_objc::id" && pi.is_copy) {
+                                out += "    ::ftlc_objc::store_copy(&" + iv.accessor + "(self)." + iv_n + ", _val);\n}\n";
+                            } else if (pty == "::ftlc_objc::id" && pi.is_strong_obj) {
+                                out += "    ::ftlc_objc::store_strong(&" + iv.accessor + "(self)." + iv_n + ", _val);\n}\n";
+                            } else {
+                                out += "    " + iv.accessor + "(self)." + iv_n + " = _val;\n}\n";
+                            }
+                            std::string dummy_arg;
+                            if (pty == "::ftlc_objc::id" || is_ptr_abi_p(pty)) dummy_arg = "reinterpret_cast<" + pty + ">(_v)";
+                            else if (is_scalar_abi_p(pty)) dummy_arg = "static_cast<" + pty + ">(_v)";
+                            else if (pty.starts_with("struct ") || pty.starts_with("union ") || pty.starts_with("enum ")) dummy_arg = "std::type_identity_t<" + pty + ">{}";
+                            else dummy_arg = pty + "{}";
+                            out += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + sfn + ", (void)" + sfn +
+                                   "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + dummy_arg + "))\n";
+                            out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + sfn + "{false, \"" + pi.setter + "\", __ftlc_np_" + sfn + "(), nullptr};\n";
+                            out += "static const int __ftlc_mr_" + sfn + " = ::ftlc_objc::register_method_node(__ftlc_mlist_" + reg_id + ", __ftlc_mn_" + sfn + ");\n";
+                            impl_defined_instance_sels.insert(pi.setter);
+                        }
+                    }
+                }
             }
-            out += "    ::ftlc_objc::register_class(_c);\n    return 1;\n}();\n";
+            if (external_mlist_name.empty()) {
+                impl_defined_instance_sels = std::move(saved_impl_sels);
+                needs_runtime = true;
+                out += "\nstatic const int __ftlc_objc_reg_" + reg_id + "_init = []() -> int {\n";
+                if (is_category) {
+                    out += "    ::ftlc_objc::Class _c = ::ftlc_objc::get_class(\"" + cls_name + "\");\n";
+                    out += "    for (auto* _n = __ftlc_mlist_" + reg_id + "; _n; _n = _n->next) {\n";
+                    out += "        if (_n->is_class) ::ftlc_objc::replace_class_method(_c, _n->sel, _n->imp);\n";
+                    out += "        else ::ftlc_objc::replace_method(_c, _n->sel, _n->imp);\n";
+                    out += "    }\n    return 1;\n}();\n";
+                } else {
+                    out += "    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + cls_name + "\", \"" + super_name + "\");\n";
+                    out += "    for (auto* _n = __ftlc_mlist_" + reg_id + "; _n; _n = _n->next) {\n";
+                    out += "        if (_n->is_class) ::ftlc_objc::add_class_method(_c, _n->sel, _n->imp);\n";
+                    out += "        else ::ftlc_objc::add_method(_c, _n->sel, _n->imp);\n";
+                    out += "    }\n    ::ftlc_objc::register_class(_c);\n    return 1;\n}();\n";
+                }
+            }
         }
         return i;
     }
@@ -1724,28 +4553,59 @@ struct Transpiler {
         TokKind k = toks[i].kind;
         if (k == TokKind::AtString) {
             needs_runtime = true;
-            std::string combined;
-            // Strip leading '@'
-            combined += text(i).substr(1);
+            std::vector<std::string> parts;
+            bool has_macro_part = false;
+            std::string cur_lit(text(i).substr(1));
             std::size_t j = i + 1;
-            // Handle adjacent string literal concatenation: @"a" @"b" or @"a" "b"
+            // Handle adjacent string literal concatenation: @"a" @"b", @"a" "b", or @"a" MACRO_NSSTR @"b"
             while (j < limit) {
                 if (toks[j].kind == TokKind::AtString) {
-                    combined += ' ';
-                    combined += text(j).substr(1);
+                    if (!cur_lit.empty()) cur_lit += ' ';
+                    cur_lit += text(j).substr(1);
                     ++j;
                 } else if (toks[j].kind == TokKind::String) {
-                    combined += ' ';
-                    combined += text(j);
+                    if (!cur_lit.empty()) cur_lit += ' ';
+                    cur_lit += text(j);
+                    ++j;
+                } else if (!active_macro_params.empty() && toks[j].kind == TokKind::Op && text(j) == "#" &&
+                           j + 1 < limit && toks[j + 1].kind == TokKind::Ident &&
+                           active_macro_params.contains(std::string(text(j + 1)))) {
+                    if (!cur_lit.empty()) cur_lit += ' ';
+                    cur_lit += '#';
+                    cur_lit += text(j + 1);
+                    j += 2;
+                } else if (toks[j].kind == TokKind::Ident && nsstring_macros.contains(std::string(text(j)))) {
+                    if (!cur_lit.empty()) {
+                        parts.push_back("::ftlc_objc::ns_string(" + cur_lit + ")");
+                        cur_lit.clear();
+                    }
+                    parts.push_back(std::string(text(j)));
+                    has_macro_part = true;
                     ++j;
                 } else {
                     break;
                 }
             }
+            if (!cur_lit.empty()) {
+                parts.push_back("::ftlc_objc::ns_string(" + cur_lit + ")");
+            }
             if (!parse_only) {
-                out += "::ftlc_objc::ns_string(";
-                out += combined;
-                out += ')';
+                std::string expr;
+                if (has_macro_part && parts.size() > 1) {
+                    expr = "::ftlc_objc::ns_string_concat(";
+                    for (std::size_t pi = 0; pi < parts.size(); ++pi) {
+                        if (pi > 0) expr += ", ";
+                        expr += parts[pi];
+                    }
+                    expr += ')';
+                } else {
+                    expr = parts.empty() ? std::string("::ftlc_objc::ns_string(\"\")") : parts[0];
+                }
+                if (j < limit && ((toks[j].kind == TokKind::Dot && j + 1 < limit && toks[j + 1].kind == TokKind::Ident) ||
+                                  toks[j].kind == TokKind::LBracket)) {
+                    return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", "NSString", j, limit, out);
+                }
+                out += expr;
             }
             return j;
         }
@@ -1753,9 +4613,12 @@ struct Transpiler {
         if (k == TokKind::AtNumber) {
             needs_runtime = true;
             if (!parse_only) {
-                out += "::ftlc_objc::ns_number(";
-                out += text(i).substr(1);
-                out += ')';
+                std::string expr = "::ftlc_objc::ns_number(" + std::string(text(i).substr(1)) + ")";
+                if (i + 1 < limit && ((toks[i + 1].kind == TokKind::Dot && i + 2 < limit && toks[i + 2].kind == TokKind::Ident) ||
+                                      toks[i + 1].kind == TokKind::LBracket)) {
+                    return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", "NSNumber", i + 1, limit, out);
+                }
+                out += expr;
             }
             return i + 1;
         }
@@ -1767,9 +4630,16 @@ struct Transpiler {
                 return limit;
             }
             needs_runtime = true;
-            if (!parse_only) out += "::ftlc_objc::ns_number(";
-            lower_range(i + 1, close, out, false);
-            if (!parse_only) out += ')';
+            std::string inner;
+            lower_range(i + 1, close, inner, false);
+            if (!parse_only) {
+                std::string expr = "::ftlc_objc::ns_number(" + inner + ")";
+                if (close + 1 < limit && ((toks[close + 1].kind == TokKind::Dot && close + 2 < limit && toks[close + 2].kind == TokKind::Ident) ||
+                                          toks[close + 1].kind == TokKind::LBracket)) {
+                    return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", "NSNumber", close + 1, limit, out);
+                }
+                out += expr;
+            }
             return close + 1;
         }
 
@@ -1807,12 +4677,17 @@ struct Transpiler {
                 cur = (end < close) ? end + 1 : close;
             }
             if (!parse_only) {
-                out += "::ftlc_objc::ns_array(";
+                std::string expr = "::ftlc_objc::ns_array(";
                 for (std::size_t idx = 0; idx < elems.size(); ++idx) {
-                    if (idx > 0) out += ", ";
-                    out += elems[idx];
+                    if (idx > 0) expr += ", ";
+                    expr += elems[idx];
                 }
-                out += ')';
+                expr += ')';
+                if (close + 1 < limit && ((toks[close + 1].kind == TokKind::Dot && close + 2 < limit && toks[close + 2].kind == TokKind::Ident) ||
+                                          toks[close + 1].kind == TokKind::LBracket)) {
+                    return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", "NSArray", close + 1, limit, out);
+                }
+                out += expr;
             }
             return close + 1;
         }
@@ -1864,14 +4739,19 @@ struct Transpiler {
                 cur = (end < close) ? end + 1 : close;
             }
             if (!parse_only) {
-                out += "::ftlc_objc::ns_dict(";
+                std::string expr = "::ftlc_objc::ns_dict(";
                 for (std::size_t idx = 0; idx < pairs.size(); ++idx) {
-                    if (idx > 0) out += ", ";
-                    out += pairs[idx].first;
-                    out += ", ";
-                    out += pairs[idx].second;
+                    if (idx > 0) expr += ", ";
+                    expr += pairs[idx].first;
+                    expr += ", ";
+                    expr += pairs[idx].second;
                 }
-                out += ')';
+                expr += ')';
+                if (close + 1 < limit && ((toks[close + 1].kind == TokKind::Dot && close + 2 < limit && toks[close + 2].kind == TokKind::Ident) ||
+                                          toks[close + 1].kind == TokKind::LBracket)) {
+                    return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", "NSDictionary", close + 1, limit, out);
+                }
+                out += expr;
             }
             return close + 1;
         }
@@ -2002,6 +4882,79 @@ struct Transpiler {
                 return i + 1;
             }
             if (kw == "@try") {
+                if (i + 1 < limit && toks[i + 1].kind == TokKind::LBrace) {
+                    std::size_t try_close = find_matching(i + 1);
+                    if (try_close >= limit) { fail(i + 1, "unmatched '{' in @try"); return limit; }
+                    // Scan following `@catch (...) { ... }` blocks and optional `@finally { ... }`
+                    std::size_t cur = try_close + 1;
+                    struct CatchBlk { std::size_t p_open, p_close, b_open, b_close; bool has_param; };
+                    std::vector<CatchBlk> catches;
+                    bool has_finally = false;
+                    std::size_t fin_open = 0, fin_close = 0;
+                    while (cur < limit && toks[cur].kind == TokKind::AtIdent && text(cur) == "@catch") {
+                        ++cur;
+                        CatchBlk cb{0, 0, 0, 0, false};
+                        if (cur < limit && toks[cur].kind == TokKind::LParen) {
+                            cb.p_open = cur;
+                            cb.p_close = find_matching(cur);
+                            if (cb.p_close >= limit) { fail(cur, "unmatched '(' in @catch"); return limit; }
+                            cb.has_param = true;
+                            cur = cb.p_close + 1;
+                        }
+                        if (cur >= limit || toks[cur].kind != TokKind::LBrace) { fail(cur, "expected '{' in @catch"); return limit; }
+                        cb.b_open = cur;
+                        cb.b_close = find_matching(cur);
+                        if (cb.b_close >= limit) { fail(cur, "unmatched '{' in @catch"); return limit; }
+                        catches.push_back(cb);
+                        cur = cb.b_close + 1;
+                    }
+                    if (cur < limit && toks[cur].kind == TokKind::AtIdent && text(cur) == "@finally") {
+                        ++cur;
+                        if (cur < limit && toks[cur].kind == TokKind::LBrace) {
+                            fin_open = cur;
+                            fin_close = find_matching(cur);
+                            if (fin_close >= limit) { fail(cur, "unmatched '{' in @finally"); return limit; }
+                            has_finally = true;
+                            cur = fin_close + 1;
+                        }
+                    }
+                    if (!parse_only) {
+                        out += "{ ";
+                        if (has_finally) {
+                            std::string fin_body;
+                            ++brace_depth;
+                            lower_range(fin_open + 1, fin_close, fin_body, true);
+                            --brace_depth;
+                            out += "auto _ftlc_fin_fn = [&]() {" + fin_body + "\n}; "
+                                   "struct _ftlc_fin_t { decltype(_ftlc_fin_fn)& f; ~_ftlc_fin_t() { f(); } } _ftlc_fin_guard{_ftlc_fin_fn}; ";
+                        }
+                        if (!catches.empty()) out += "try ";
+                        out += "{";
+                        ++brace_depth;
+                        lower_range(i + 2, try_close, out, true);
+                        --brace_depth;
+                        out += trivia(try_close);
+                        out += "}";
+                        for (const auto& cb : catches) {
+                            out += " catch (";
+                            if (cb.has_param) {
+                                std::string cp;
+                                lower_range(cb.p_open + 1, cb.p_close, cp, false);
+                                out += cp;
+                            } else {
+                                out += "...";
+                            }
+                            out += ") {";
+                            ++brace_depth;
+                            lower_range(cb.b_open + 1, cb.b_close, out, true);
+                            --brace_depth;
+                            out += trivia(cb.b_close);
+                            out += "}";
+                        }
+                        out += " }";
+                    }
+                    return cur;
+                }
                 if (!parse_only) out += "try";
                 return i + 1;
             }
@@ -2050,6 +5003,19 @@ struct Transpiler {
                 fail(i, "stray @end without matching @interface/@implementation/@protocol");
                 return i + 1;
             }
+            // `@MACRO` where MACRO expands to a C string literal (e.g. `@kIOPMACPowerKey`) -> `::ftlc_objc::ns_string(MACRO)`
+            if (kw.size() > 1) {
+                needs_runtime = true;
+                if (!parse_only) {
+                    std::string expr = "::ftlc_objc::ns_string(" + std::string(kw.substr(1)) + ")";
+                    if (i + 1 < limit && ((toks[i + 1].kind == TokKind::Dot && i + 2 < limit && toks[i + 2].kind == TokKind::Ident) ||
+                                          toks[i + 1].kind == TokKind::LBracket)) {
+                        return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", "NSString", i + 1, limit, out);
+                    }
+                    out += expr;
+                }
+                return i + 1;
+            }
         }
 
         if (!parse_only) out += text(i);
@@ -2069,6 +5035,23 @@ struct Transpiler {
                 if (s == "NO") { out += "false"; return; }
                 if (s == "instancetype") { out += "::ftlc_objc::id"; return; }
                 if (is_objc_qualifier(s)) return;
+                if (s == "operator" && i + 1 < toks.size()) {
+                    TokKind nk = toks[i + 1].kind;
+                    const bool prev_star = (i > 0 && toks[i - 1].kind == TokKind::Star);
+                    const bool spaced_assign = (nk == TokKind::Assign && !trivia(i + 1).empty());
+                    if (!prev_star && !spaced_assign &&
+                        (nk == TokKind::LT || nk == TokKind::GT || nk == TokKind::Assign ||
+                         nk == TokKind::Plus || nk == TokKind::Minus || nk == TokKind::Star ||
+                         nk == TokKind::Slash || nk == TokKind::Percent || nk == TokKind::Bang ||
+                         nk == TokKind::Amp || nk == TokKind::Pipe || nk == TokKind::Caret ||
+                         nk == TokKind::Tilde || nk == TokKind::LParen || nk == TokKind::LBracket ||
+                         nk == TokKind::Op)) {
+                        out += s;
+                        return;
+                    }
+                }
+                out += mangle_c_ident(s);
+                return;
             }
         }
         out += text(i);
@@ -2086,30 +5069,564 @@ struct Transpiler {
             k == TokKind::AtLBracket || k == TokKind::AtLBrace || k == TokKind::AtIdent) {
             return lower_at(i, limit, out);
         }
-        if (!parse_only && k == TokKind::Caret && i + 1 < limit && toks[i + 1].kind == TokKind::LBrace) {
-            std::size_t close = find_matching(i + 1);
-            if (close < limit) {
-                out += "[&]() {";
-                lower_range(i + 2, close, out, true);
-                out += trivia(close);
-                out += '}';
-                return close + 1;
+        if (!parse_only && k == TokKind::Caret) {
+            // `^{ ... }`
+            if (i + 1 < limit && toks[i + 1].kind == TokKind::LBrace) {
+                std::size_t close = find_matching(i + 1);
+                if (close < limit) {
+                    out += "[&]() {";
+                    lower_range(i + 2, close, out, true);
+                    out += trivia(close);
+                    out += '}';
+                    return close + 1;
+                }
             }
+            // `^(Args) { ... }`
+            if (i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                std::size_t pc = find_matching(i + 1);
+                if (pc + 1 < limit && toks[pc + 1].kind == TokKind::LBrace) {
+                    std::size_t close = find_matching(pc + 1);
+                    if (close < limit) {
+                        auto saved_blk_vars = objc_var_class;
+                        auto saved_blk_sh = local_shadow_vars;
+                        bool saved_bp = in_block_params;
+                        // Record block parameter names as shadows so they don't rewrite to ivars
+                        for (std::size_t p = i + 2; p < pc; ++p) {
+                            if (toks[p].kind == TokKind::Ident &&
+                                (p + 1 == pc || toks[p + 1].kind == TokKind::Comma)) {
+                                local_shadow_vars.insert(mangle_c_ident(text(p)));
+                            }
+                        }
+                        const bool is_nil_colon_ternary =
+                            (i >= 3 && toks[i - 1].kind == TokKind::Colon &&
+                             toks[i - 2].kind == TokKind::Ident &&
+                             (text(i - 2) == "nil" || text(i - 2) == "NULL" || text(i - 2) == "nullptr") &&
+                             toks[i - 3].kind == TokKind::Question);
+                        const bool is_ternary_nil =
+                            (i > 0 && toks[i - 1].kind == TokKind::Question &&
+                             close + 2 < limit && toks[close + 1].kind == TokKind::Colon &&
+                             toks[close + 2].kind == TokKind::Ident &&
+                             (text(close + 2) == "nil" || text(close + 2) == "NULL" || text(close + 2) == "nullptr"));
+                        if (is_nil_colon_ternary) {
+                            needs_runtime = true;
+                            if (auto np = out.rfind("nullptr"); np != std::string::npos && np + 16 >= out.size()) {
+                                out.replace(np, 7, "static_cast<::ftlc_objc::id>(nullptr)");
+                            }
+                            out += "::ftlc_objc::to_id(";
+                        } else if (is_ternary_nil) {
+                            needs_runtime = true;
+                            out += "::ftlc_objc::to_id(";
+                        }
+                        out += "[&](";
+                        in_block_params = true;
+                        lower_range(i + 2, pc, out, false);
+                        in_block_params = saved_bp;
+                        out += ") {";
+                        ++brace_depth;
+                        lower_range(pc + 2, close, out, true);
+                        --brace_depth;
+                        objc_var_class = std::move(saved_blk_vars);
+                        local_shadow_vars = std::move(saved_blk_sh);
+                        out += trivia(close);
+                        out += '}';
+                        if (is_nil_colon_ternary) {
+                            out += ')';
+                            return close + 1;
+                        }
+                        if (is_ternary_nil) {
+                            out += ") : static_cast<::ftlc_objc::id>(nullptr)";
+                            return close + 3;
+                        }
+                        return close + 1;
+                    }
+                }
+            }
+            // `^RetType (Args) { ... }` or `^RetType { ... }`
+            if (i + 1 < limit && toks[i + 1].kind == TokKind::Ident) {
+                std::size_t scan = i + 2;
+                while (scan < limit && (toks[scan].kind == TokKind::Star || toks[scan].kind == TokKind::Ident ||
+                                        toks[scan].kind == TokKind::LT)) {
+                    if (toks[scan].kind == TokKind::LT) {
+                        std::size_t gt = find_matching_angle(scan);
+                        if (gt < limit) { scan = gt + 1; continue; }
+                        break;
+                    }
+                    ++scan;
+                }
+                std::string raw_ret;
+                for (std::size_t r = i + 1; r < scan; ++r) {
+                    if (!raw_ret.empty()) raw_ret += ' ';
+                    raw_ret += text(r);
+                }
+                std::string norm_ret = normalize_objc_type(raw_ret);
+                if (scan < limit && toks[scan].kind == TokKind::LParen) {
+                    std::size_t pc = find_matching(scan);
+                    if (pc + 1 < limit && toks[pc + 1].kind == TokKind::LBrace) {
+                        std::size_t close = find_matching(pc + 1);
+                        if (close < limit) {
+                            auto saved_blk_vars = objc_var_class;
+                            auto saved_blk_sh = local_shadow_vars;
+                            bool saved_bp = in_block_params;
+                            for (std::size_t p = scan + 1; p < pc; ++p) {
+                                if (toks[p].kind == TokKind::Ident &&
+                                    (p + 1 == pc || toks[p + 1].kind == TokKind::Comma)) {
+                                    local_shadow_vars.insert(mangle_c_ident(text(p)));
+                                }
+                            }
+                            const bool is_ternary_nil =
+                                (i > 0 && toks[i - 1].kind == TokKind::Question &&
+                                 close + 2 < limit && toks[close + 1].kind == TokKind::Colon &&
+                                 toks[close + 2].kind == TokKind::Ident &&
+                                 (text(close + 2) == "nil" || text(close + 2) == "NULL" || text(close + 2) == "nullptr"));
+                            if (is_ternary_nil) {
+                                needs_runtime = true;
+                                out += "::ftlc_objc::to_id(";
+                            }
+                            out += "[&](";
+                            in_block_params = true;
+                            lower_range(scan + 1, pc, out, false);
+                            in_block_params = saved_bp;
+                            out += ") -> " + norm_ret + " {";
+                            ++brace_depth;
+                            lower_range(pc + 2, close, out, true);
+                            --brace_depth;
+                            objc_var_class = std::move(saved_blk_vars);
+                            local_shadow_vars = std::move(saved_blk_sh);
+                            out += trivia(close);
+                            out += '}';
+                            if (is_ternary_nil) {
+                                out += ") : static_cast<::ftlc_objc::id>(nullptr)";
+                                return close + 3;
+                            }
+                            return close + 1;
+                        }
+                    }
+                } else if (scan < limit && toks[scan].kind == TokKind::LBrace) {
+                    std::size_t close = find_matching(scan);
+                    if (close < limit) {
+                        auto saved_blk_vars = objc_var_class;
+                        out += "[&]() -> " + norm_ret + " {";
+                        ++brace_depth;
+                        lower_range(scan + 1, close, out, true);
+                        --brace_depth;
+                        objc_var_class = std::move(saved_blk_vars);
+                        out += trivia(close);
+                        out += '}';
+                        return close + 1;
+                    }
+                }
+            }
+        }
+        if (k == TokKind::Semi) {
+            if (brace_depth == 0) pending_param_var_class.clear();
+            if (!parse_only) out += ';';
+            return i + 1;
         }
         if (k == TokKind::Ident) {
             std::string_view s = text(i);
-            if (!parse_only && objc_id_vars.contains(std::string(s)) &&
-                i + 2 < limit && toks[i + 1].kind == TokKind::Dot && toks[i + 2].kind == TokKind::Ident) {
-                std::string prop(text(i + 2));
+            // Strip C11 `_Atomic(T)` and `_Atomic T` cleanly in C++23
+            if (!parse_only && s == "_Atomic") {
+                if (i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                    std::size_t pc = find_matching(i + 1);
+                    if (pc < limit) {
+                        lower_range(i + 2, pc, out, false);
+                        return pc + 1;
+                    }
+                }
+                return i + 1;
+            }
+            // C tag-namespace collision in C++: `typedef int Foo; enum Foo { ... };` -> `enum { ... };`
+            // and C elaborated `enum Foo x;` when `Foo` is an integer typedef (`NS_ENUM` / `GPB_ENUM`) -> `Foo x;`
+            if (!parse_only && s == "enum" && i + 1 < limit && toks[i + 1].kind == TokKind::Ident) {
+                std::string ename(text(i + 1));
+                if (i + 2 < limit && toks[i + 2].kind == TokKind::LBrace && typedef_names.contains(ename)) {
+                    out += "enum";
+                    return i + 2;
+                }
+                if ((i + 2 >= limit || (toks[i + 2].kind != TokKind::LBrace && toks[i + 2].kind != TokKind::Colon)) &&
+                    (typedef_names.contains(ename) || (project_enum_types_ptr && project_enum_types_ptr->contains(ename)))) {
+                    return i + 1;
+                }
+            }
+            // Track `__typeof(expr) var` / `typeof(expr) var` / `__typeof__(expr) var` for Obj-C vars (e.g. `weakSelf`/`strongSelf`)
+            if (!parse_only && (s == "__typeof" || s == "__typeof__" || s == "typeof") &&
+                i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                std::size_t rp = find_matching(i + 1);
+                if (rp + 1 < limit) {
+                    std::size_t vn_i = rp + 1;
+                    while (vn_i < limit && toks[vn_i].kind == TokKind::Ident &&
+                           (is_objc_qualifier(text(vn_i)) || text(vn_i) == "const")) ++vn_i;
+                    if (vn_i < limit && toks[vn_i].kind == TokKind::Ident && rp == i + 3 && toks[i + 2].kind == TokKind::Ident) {
+                        std::string src_v(text(i + 2));
+                        if (src_v == "self") {
+                            objc_var_class[std::string(text(vn_i))] = current_impl_class;
+                        } else if (auto vit = objc_var_class.find(src_v); vit != objc_var_class.end()) {
+                            objc_var_class[std::string(text(vn_i))] = vit->second;
+                        }
+                    }
+                }
+            }
+            // Track C functions returning `void *` (e.g. custom allocators) so calls in `.m` files convert implicitly to `T*`
+            if (!parse_only && brace_depth == 0 && s == "void" && i + 3 < limit &&
+                toks[i + 1].kind == TokKind::Star && toks[i + 2].kind == TokKind::Ident &&
+                toks[i + 3].kind == TokKind::LParen) {
+                void_ret_funcs.insert(std::string(text(i + 2)));
+            }
+            // Wrap calls to C `void*`-returning allocator functions (`malloc`/`calloc`/`realloc`/`alloca`/etc.) in `.m` files
+            if (!parse_only && !is_objcxx && brace_depth > 0 &&
+                i + 1 < limit && toks[i + 1].kind == TokKind::LParen &&
+                void_ret_funcs.contains(std::string(s))) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon ||
+                                               toks[i - 1].kind == TokKind::Star);
+                if (!prev_member) {
+                    std::size_t rp = find_matching(i + 1);
+                    if (rp < limit) {
+                        needs_runtime = true;
+                        out += "::ftlc_objc::AnyVoidPtr(";
+                        out += s;
+                        out += '(';
+                        lower_range(i + 2, rp, out, false);
+                        out += "))";
+                        return rp + 1;
+                    }
+                }
+            }
+            // Track Obj-C object variable declarations everywhere (methods, NS_INLINE C functions, blocks, globals)
+            if (!parse_only) {
+                if (s == "id" && i + 1 < limit) {
+                    std::size_t sc = i + 1;
+                    std::string proto_cls;
+                    if (toks[sc].kind == TokKind::LT) {
+                        std::size_t gt = find_matching_angle(sc);
+                        if (gt < limit) {
+                            if (sc + 1 < gt && toks[sc + 1].kind == TokKind::Ident) proto_cls = std::string(text(sc + 1));
+                            sc = gt + 1;
+                        }
+                    }
+                    while (sc < limit && toks[sc].kind == TokKind::Ident && is_objc_qualifier(text(sc))) ++sc;
+                    if (sc < limit && toks[sc].kind == TokKind::Ident) {
+                        std::string vn = mangle_c_ident(text(sc));
+                        if (sc + 1 < limit && toks[sc + 1].kind == TokKind::LBracket) {
+                            objc_var_class.erase(vn);
+                            objc_ptr_array_vars[vn] = proto_cls;
+                        } else {
+                            objc_var_class[vn] = proto_cls;
+                        }
+                    }
+                } else if (is_known_objc_class(s)) {
+                    std::size_t sc = i + 1;
+                    std::string gen_elem_cls;
+                    if (sc < limit && toks[sc].kind == TokKind::LT) {
+                        std::size_t gt = find_matching_angle(sc);
+                        if (gt < limit) {
+                            std::string raw_gen(s);
+                            for (std::size_t g = sc; g <= gt; ++g) {
+                                raw_gen += ' ';
+                                raw_gen += text(g);
+                            }
+                            gen_elem_cls = extract_objc_elem_class_from_type(raw_gen);
+                            sc = gt + 1;
+                        }
+                    }
+                    if (sc < limit && toks[sc].kind == TokKind::Star) {
+                        ++sc;
+                        if (sc < limit && toks[sc].kind == TokKind::Star) {
+                            ++sc;
+                            while (sc < limit && toks[sc].kind == TokKind::Ident &&
+                                   (is_objc_qualifier(text(sc)) || text(sc) == "const")) ++sc;
+                            if (sc < limit && toks[sc].kind == TokKind::Ident) {
+                                std::string vn = mangle_c_ident(text(sc));
+                                local_shadow_vars.insert(vn);
+                                objc_ptr_ptr_vars[vn] = std::string(s);
+                                objc_var_class.erase(vn);
+                            }
+                        } else {
+                            while (sc < limit && toks[sc].kind == TokKind::Ident &&
+                                   (is_objc_qualifier(text(sc)) || text(sc) == "const")) ++sc;
+                            if (sc < limit && toks[sc].kind == TokKind::Ident) {
+                                std::string vn = mangle_c_ident(text(sc));
+                                local_shadow_vars.insert(vn);
+                                if (sc + 1 < limit && toks[sc + 1].kind == TokKind::LBracket) {
+                                    objc_var_class.erase(vn);
+                                    objc_ptr_array_vars[vn] = std::string(s);
+                                } else {
+                                    objc_var_class[vn] = std::string(s);
+                                    if (!gen_elem_cls.empty()) objc_elem_class[vn] = gen_elem_cls;
+                                }
+                            }
+                        }
+                    }
+                } else if (i + 3 < limit && toks[i + 1].kind == TokKind::LParen &&
+                           toks[i + 2].kind == TokKind::Ident && is_known_objc_class(text(i + 2))) {
+                    std::size_t rp = find_matching(i + 1);
+                    if (rp + 2 < limit && toks[rp + 1].kind == TokKind::Star && toks[rp + 2].kind == TokKind::Ident) {
+                        objc_var_class[mangle_c_ident(text(rp + 2))] = std::string(text(i + 2));
+                    }
+                } else if (i + 1 < limit && toks[i + 1].kind == TokKind::Ident &&
+                           (s == "NSRect" || s == "CGRect" || s == "NSPoint" || s == "CGPoint" ||
+                            s == "NSSize" || s == "CGSize" || s == "NSRange" || s == "NSEdgeInsets" ||
+                            s == "int" || s == "long" || s == "double" || s == "float" || s == "bool" ||
+                            s == "BOOL" || s == "NSInteger" || s == "NSUInteger" || s == "CGFloat" ||
+                            s == "size_t" || s == "char" || s == "unichar")) {
+                    objc_var_class.erase(mangle_c_ident(text(i + 1)));
+                }
+            }
+            // In `.m` files, track `const void *p` and `void *p` variables/params so implicit C `void *` -> `T*` / `const T*` / `Class` works in C++
+            if (!parse_only && !is_objcxx && s == "const" && i + 3 < limit &&
+                toks[i + 1].kind == TokKind::Ident && text(i + 1) == "void" &&
+                toks[i + 2].kind == TokKind::Star && toks[i + 3].kind == TokKind::Ident) {
+                c_void_ptr_vars.insert(mangle_c_ident(text(i + 3)));
+            } else if (!parse_only && !is_objcxx && s == "void" && i + 2 < limit &&
+                       toks[i + 1].kind == TokKind::Star && toks[i + 2].kind == TokKind::Ident &&
+                       (i + 3 >= limit || toks[i + 3].kind != TokKind::LParen)) {
+                c_void_ptr_vars.insert(mangle_c_ident(text(i + 2)));
+            }
+            if (!parse_only && !is_objcxx && brace_depth > 0 && i > 0 &&
+                toks[i - 1].kind == TokKind::Assign && c_void_ptr_vars.contains(mangle_c_ident(s)) &&
+                (i + 1 >= limit || toks[i + 1].kind == TokKind::Semi || toks[i + 1].kind == TokKind::Comma)) {
                 needs_runtime = true;
-                out += "::ftlc_objc::msg_send<";
-                out += lookup_sel_ret(prop);
-                out += ">(";
-                out += s;
-                out += ", FTLC_SEL(\"";
-                out += prop;
-                out += "\"))";
-                return i + 3;
+                out += "::ftlc_objc::AnyVoidPtr(const_cast<void*>(" + mangle_c_ident(s) + "))";
+                return i + 1;
+            }
+            // Inside `#define` bodies, rewrite `expr.MACRO_PARAM` where `MACRO_PARAM` is an active macro param
+            if (!parse_only && !active_macro_params.empty() && i + 2 < limit &&
+                toks[i + 1].kind == TokKind::Dot && toks[i + 2].kind == TokKind::Ident &&
+                active_macro_params.contains(std::string(text(i + 2)))) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon);
+                if (!prev_member) {
+                    needs_runtime = true;
+                    std::string expr = "::ftlc_objc::msg_send_dyn(" + mangle_c_ident(s) +
+                                       ", ::ftlc_objc::register_sel(#" + std::string(text(i + 2)) + "))";
+                    return lower_objc_postfix(std::move(expr), "::ftlc_objc::id", {}, i + 3, limit, out);
+                }
+            }
+            // In `.m` files inside functions containing `goto`, split non-const/non-static local var init `T v = expr;` -> `T v; v = expr;`
+            // (plus `const T *v = expr;` pointer-to-const locals!) so C-valid `goto` jumps crossing initializations compile in C++23.
+            if (!parse_only && !is_objcxx && in_goto_func && brace_depth > 0 &&
+                s != "static" && s != "extern" && s != "typedef" && s != "return" &&
+                s != "if" && s != "else" && s != "while" && s != "for" && s != "switch" &&
+                s != "case" && s != "default" && s != "goto" && s != "do" && s != "struct" &&
+                s != "union" && s != "enum") {
+                bool at_stmt_start = (i == 0) ||
+                    toks[i - 1].kind == TokKind::Semi || toks[i - 1].kind == TokKind::LBrace ||
+                    toks[i - 1].kind == TokKind::RBrace || toks[i - 1].kind == TokKind::Colon ||
+                    toks[i - 1].kind == TokKind::Preproc;
+                if (at_stmt_start) {
+                    const bool starts_const = (s == "const");
+                    std::size_t q = i + 1;
+                    if (starts_const && q < limit && toks[q].kind == TokKind::Ident) ++q;
+                    // Optional Obj-C generics `<...>`
+                    if (q < limit && toks[q].kind == TokKind::LT) {
+                        std::size_t gt = find_matching_angle(q);
+                        if (gt < limit) q = gt + 1;
+                    }
+                    bool saw_star = false;
+                    while (q < limit && (toks[q].kind == TokKind::Star ||
+                                         (toks[q].kind == TokKind::Ident &&
+                                          (is_objc_qualifier(text(q)) || text(q) == "int" || text(q) == "long" ||
+                                           text(q) == "short" || text(q) == "char" || text(q) == "unsigned" ||
+                                           text(q) == "signed")))) {
+                        if (toks[q].kind == TokKind::Star) saw_star = true;
+                        ++q;
+                    }
+                    // Look for `var = expr;` (not `const T v` scalar, only `const T *v` pointer-to-const; not `[`, not `{`)
+                    if ((!starts_const || saw_star) && q + 2 < limit && toks[q].kind == TokKind::Ident &&
+                        toks[q + 1].kind == TokKind::Assign && toks[q + 2].kind != TokKind::LBrace) {
+                        // Make sure we're not mistaking a function call or assignment to existing var: `q > i + 1` or `s` is a type
+                        auto is_camel_type = [](std::string_view w) {
+                            if (w.size() < 2 || !std::isupper(static_cast<unsigned char>(w[0]))) return false;
+                            for (char ch : w) if (std::islower(static_cast<unsigned char>(ch))) return true;
+                            return false;
+                        };
+                        bool looks_type = (q > i + 1) || is_known_objc_class(s) || typedef_names.contains(std::string(s)) ||
+                                          is_camel_type(s) ||
+                                          s == "id" || s == "BOOL" || s == "bool" || s == "int" || s == "long" ||
+                                          s == "double" || s == "float" || s == "char" || s == "short" ||
+                                          s == "unsigned" || s == "signed" || s == "NSInteger" || s == "NSUInteger" ||
+                                          s == "CGFloat" || s == "OSStatus" || s == "UInt32" || s == "SInt32" ||
+                                          s == "CFDataRef" || s == "CFStringRef" || s == "CFArrayRef" || s == "CFDictionaryRef" ||
+                                          s == "CFTypeRef" || s == "CFIndex" || s == "CFHashCode" || s == "CFTypeID" ||
+                                          s == "Boolean" || s == "UniChar" || s == "UniCharCount" || s == "UInt8" ||
+                                          s == "UInt16" || s == "UInt64" || s == "SInt64" || s == "pid_t" ||
+                                          s == "uid_t" || s == "gid_t" || s == "dev_t" || s == "off_t" ||
+                                          s == "time_t" || s == "uintptr_t" || s == "intptr_t" || s == "ptrdiff_t" ||
+                                          s == "size_t" || s == "ssize_t" || s == "int32_t" ||
+                                          s == "uint32_t" || s == "int64_t" || s == "uint64_t" || s == "unichar";
+                        if (looks_type) {
+                            std::size_t semi = q + 2;
+                            std::vector<std::size_t> top_commas;
+                            while (semi < limit && toks[semi].kind != TokKind::Semi) {
+                                if (toks[semi].kind == TokKind::LParen || toks[semi].kind == TokKind::LBracket ||
+                                    toks[semi].kind == TokKind::LBrace || toks[semi].kind == TokKind::AtLParen ||
+                                    toks[semi].kind == TokKind::AtLBracket || toks[semi].kind == TokKind::AtLBrace) {
+                                    std::size_t mc = find_matching(semi);
+                                    semi = (mc < limit) ? (mc + 1) : limit;
+                                } else {
+                                    if (toks[semi].kind == TokKind::Comma) top_commas.push_back(semi);
+                                    ++semi;
+                                }
+                            }
+                            if (top_commas.empty() && semi < limit && toks[semi].kind == TokKind::Semi) {
+                                std::string vname = mangle_c_ident(text(q));
+                                // Emit `Type var; var = expr;` while preserving var class tracking via lower_range
+                                lower_range(i, q + 1, out, false);
+                                out += "; " + vname + " =";
+                                lower_range(q + 2, semi + 1, out, true);
+                                return semi + 1;
+                            }
+                            if (!top_commas.empty() && semi < limit && toks[semi].kind == TokKind::Semi) {
+                                // Comma-separated scalar or pointer multi-decl: `T *a = e1, **b = e2;` -> `T *a, **b; a = e1; b = e2;`
+                                bool all_simple = true;
+                                struct MultiVar { std::string stars; std::string name; std::size_t init_s; std::size_t init_e; };
+                                std::vector<MultiVar> mvs;
+                                mvs.push_back({"", mangle_c_ident(text(q)), q + 2, top_commas[0]});
+                                for (std::size_t ci = 0; ci < top_commas.size(); ++ci) {
+                                    std::size_t vs = top_commas[ci] + 1;
+                                    std::size_t ve = (ci + 1 < top_commas.size()) ? top_commas[ci + 1] : semi;
+                                    std::string stars;
+                                    while (vs < ve && toks[vs].kind == TokKind::Star) { stars += '*'; ++vs; }
+                                    if (vs < ve && toks[vs].kind == TokKind::Ident) {
+                                        if (vs + 1 == ve) {
+                                            mvs.push_back({std::move(stars), mangle_c_ident(text(vs)), ve, ve});
+                                        } else if (vs + 2 < ve && toks[vs + 1].kind == TokKind::Assign && toks[vs + 2].kind != TokKind::LBrace) {
+                                            mvs.push_back({std::move(stars), mangle_c_ident(text(vs)), vs + 2, ve});
+                                        } else { all_simple = false; break; }
+                                    } else { all_simple = false; break; }
+                                }
+                                if (all_simple) {
+                                    lower_range(i, q, out, false);
+                                    for (std::size_t mi = 0; mi < mvs.size(); ++mi) {
+                                        out += (mi == 0 ? " " : ", ");
+                                        out += mvs[mi].stars;
+                                        out += mvs[mi].name;
+                                    }
+                                    out += ";";
+                                    for (const auto& mv : mvs) {
+                                        if (mv.init_s < mv.init_e) {
+                                            out += " " + mv.name + " =";
+                                            lower_range(mv.init_s, mv.init_e, out, true);
+                                            out += ";";
+                                        }
+                                    }
+                                    return semi + 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // In `.mm` files, adapt libc++ `std::begin(x) + doubleExpr` for raw-pointer `std::vector::iterator`
+            if (!parse_only && is_objcxx && s == "std" && i + 6 < limit &&
+                toks[i + 1].kind == TokKind::ColonColon && toks[i + 2].kind == TokKind::Ident &&
+                (text(i + 2) == "begin" || text(i + 2) == "end") && toks[i + 3].kind == TokKind::LParen) {
+                std::size_t rp = find_matching(i + 3);
+                if (rp + 2 < limit && (toks[rp + 1].kind == TokKind::Plus || toks[rp + 1].kind == TokKind::Minus) &&
+                    toks[rp + 2].kind == TokKind::Ident &&
+                    (rp + 3 >= limit || toks[rp + 3].kind == TokKind::Comma || toks[rp + 3].kind == TokKind::RParen || toks[rp + 3].kind == TokKind::Semi)) {
+                    out += "std::";
+                    out += text(i + 2);
+                    out += '(';
+                    lower_range(i + 4, rp, out, false);
+                    out += ") ";
+                    out += text(rp + 1);
+                    out += " static_cast<std::ptrdiff_t>(";
+                    out += text(rp + 2);
+                    out += ')';
+                    return rp + 3;
+                }
+            }
+            // Rewrite Obj-C variable postfix: `var->ivar`, `var.prop`, `var[idx]`
+            if (!parse_only) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon);
+                if (!prev_member) {
+                    std::string ms = mangle_c_ident(s);
+                    if (auto vit = objc_var_class.find(ms); vit != objc_var_class.end()) {
+                        if (i + 2 < limit && toks[i + 1].kind == TokKind::Arrow && toks[i + 2].kind == TokKind::Ident) {
+                            std::string cls_hint = !vit->second.empty() ? vit->second : current_impl_class;
+                            if (!cls_hint.empty()) {
+                                std::string iv(text(i + 2));
+                                IvarLookup info = lookup_ivar_info(cls_hint, iv);
+                                if (info.found) {
+                                    needs_runtime = true;
+                                    std::string iv_expr = info.accessor + "(" + ms + ")." + iv;
+                                    return lower_objc_postfix(std::move(iv_expr), info.type, info.objc_class, i + 3, limit, out);
+                                }
+                            }
+                        }
+                        if (i + 1 < limit &&
+                            ((toks[i + 1].kind == TokKind::LBracket) ||
+                             (toks[i + 1].kind == TokKind::Dot && i + 2 < limit && toks[i + 2].kind == TokKind::Ident))) {
+                            std::string ec;
+                            if (auto eit = objc_elem_class.find(ms); eit != objc_elem_class.end()) ec = eit->second;
+                            return lower_objc_postfix(ms, "::ftlc_objc::id", vit->second, i + 1, limit, out, std::move(ec));
+                        }
+                    } else if (auto ait = objc_ptr_array_vars.find(ms); ait != objc_ptr_array_vars.end() &&
+                               i + 1 < limit && toks[i + 1].kind == TokKind::LBracket) {
+                        std::size_t rb1 = find_matching(i + 1);
+                        if (rb1 + 1 < limit &&
+                            (toks[rb1 + 1].kind == TokKind::LBracket ||
+                             (toks[rb1 + 1].kind == TokKind::Dot && rb1 + 2 < limit && toks[rb1 + 2].kind == TokKind::Ident))) {
+                            std::string arr_elem = ms + "[";
+                            lower_range(i + 2, rb1, arr_elem, false);
+                            arr_elem += ']';
+                            return lower_objc_postfix(std::move(arr_elem), "::ftlc_objc::id", ait->second, rb1 + 1, limit, out);
+                        }
+                    } else if (auto bit = objc_ret_blocks.find(ms); bit != objc_ret_blocks.end() &&
+                               i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                        std::size_t rp1 = find_matching(i + 1);
+                        if (rp1 + 1 < limit &&
+                            (toks[rp1 + 1].kind == TokKind::LBracket ||
+                             (toks[rp1 + 1].kind == TokKind::Dot && rp1 + 2 < limit && toks[rp1 + 2].kind == TokKind::Ident))) {
+                            std::string call_e = ms + "(";
+                            lower_range(i + 2, rp1, call_e, false);
+                            call_e += ')';
+                            return lower_objc_postfix(std::move(call_e), "::ftlc_objc::id", bit->second, rp1 + 1, limit, out);
+                        }
+                    } else if (sdk_extern_ids_ptr && sdk_extern_ids_ptr->contains(std::string(s)) &&
+                               i + 2 < limit && toks[i + 1].kind == TokKind::Dot && toks[i + 2].kind == TokKind::Ident) {
+                        return lower_objc_postfix(std::string(s), "::ftlc_objc::id", {}, i + 1, limit, out);
+                    } else if (is_objcxx && brace_depth > 0 &&
+                               ((i + 2 < limit && toks[i + 1].kind == TokKind::Dot && toks[i + 2].kind == TokKind::Ident) ||
+                                (i + 1 < limit && toks[i + 1].kind == TokKind::LBracket))) {
+                        // Inside C++ class methods in `.mm`, bare Obj-C pointer member fields (e.g. `_textureArray.atlasSize`)
+                        if (auto fit = struct_objc_fields.find(ms); fit != struct_objc_fields.end()) {
+                            return lower_objc_postfix(ms, "::ftlc_objc::id", fit->second, i + 1, limit, out);
+                        }
+                    }
+                }
+            }
+            // Rewrite class dot-property syntax: `NSWorkspace.sharedWorkspace`, `NSUserDefaults.standardUserDefaults`
+            if (!parse_only && is_known_objc_class(s) &&
+                i + 2 < limit && toks[i + 1].kind == TokKind::Dot && toks[i + 2].kind == TokKind::Ident) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon);
+                if (!prev_member) {
+                    needs_runtime = true;
+                    return lower_objc_postfix("FTLC_CLASS(\"" + std::string(s) + "\")", "::ftlc_objc::id", std::string(s), i + 1, limit, out);
+                }
+            }
+            // Rewrite bare ivar references inside @implementation instance methods (with full postfix chaining including `->`!)
+            if (!parse_only && in_method_body && in_instance_method && !in_block_params && !current_impl_class.empty()) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon);
+                std::string ms_iv = mangle_c_ident(s);
+                if (!prev_member && !local_shadow_vars.contains(ms_iv)) {
+                    IvarLookup info = lookup_ivar_info(current_impl_class, std::string(s));
+                    if (info.found) {
+                        std::string iv_expr = info.accessor + "(self)." + std::string(s);
+                        std::string ec;
+                        if (auto eit = objc_elem_class.find(std::string(s)); eit != objc_elem_class.end()) ec = eit->second;
+                        return lower_objc_postfix(std::move(iv_expr), info.type, info.objc_class, i + 1, limit, out, std::move(ec));
+                    }
+                }
             }
             if (s == "CFSTR" && i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
                 return lower_cfstr(i, limit, out);
@@ -2117,13 +5634,423 @@ struct Transpiler {
             if (s == "for" && i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
                 return lower_for(i, limit, out);
             }
-            // Strip ObjC lightweight generic / protocol angle brackets on ObjC types: `NSArray<NSString*>*`, `id<Proto>`
-            if (!parse_only && (s == "id" || is_known_apple_prefix(s)) &&
+            if (s == "typedef" && !parse_only) {
+                // Guard `typedef NS_ENUM(T, Name) { ... };` / `typedef NS_OPTIONS(T, Name) { ... };` against redefinition across `*-Swift.h` re-exports
+                if (i + 5 < limit && toks[i + 1].kind == TokKind::Ident &&
+                    (text(i + 1) == "NS_ENUM" || text(i + 1) == "NS_OPTIONS" || text(i + 1) == "NS_CLOSED_ENUM") &&
+                    toks[i + 2].kind == TokKind::LParen) {
+                    std::size_t rp = find_matching(i + 2);
+                    if (rp + 1 < limit && toks[rp + 1].kind == TokKind::LBrace) {
+                        std::size_t rb = find_matching(rp + 1);
+                        if (rb + 1 < limit && toks[rb + 1].kind == TokKind::Semi) {
+                            std::string ename;
+                            for (std::size_t t = i + 3; t < rp; ++t) {
+                                if (toks[t].kind == TokKind::Comma && t + 1 < rp && toks[t + 1].kind == TokKind::Ident) {
+                                    ename = std::string(text(t + 1));
+                                    break;
+                                }
+                            }
+                            if (!ename.empty()) {
+                                typedef_names.insert(ename);
+                                out += "\n#ifndef __FTLC_ENUM_" + ename + "\n#define __FTLC_ENUM_" + ename + "\ntypedef";
+                                lower_range(i + 1, rb + 2, out, true);
+                                out += "\n#endif\n";
+                                return rb + 2;
+                            }
+                        }
+                    }
+                }
+                // Record simple `typedef T Name;` so subsequent `enum Name {` avoids C++ tag collision
+                {
+                    std::size_t ts = i + 1;
+                    while (ts < limit && toks[ts].kind != TokKind::Semi && toks[ts].kind != TokKind::LBrace && toks[ts].kind != TokKind::LParen) ++ts;
+                    if (ts < limit && toks[ts].kind == TokKind::Semi && ts > i + 2 && toks[ts - 1].kind == TokKind::Ident) {
+                        typedef_names.insert(std::string(text(ts - 1)));
+                    }
+                }
+                // Track `typedef KnownObjCClass NewAlias;`
+                if (i + 2 < limit && toks[i + 1].kind == TokKind::Ident && is_known_objc_class(text(i + 1))) {
+                    std::size_t ts = i + 2;
+                    if (ts < limit && toks[ts].kind == TokKind::LT) {
+                        std::size_t gt = find_matching_angle(ts);
+                        if (gt < limit) ts = gt + 1;
+                    }
+                    if (ts + 1 < limit && toks[ts].kind == TokKind::Ident && toks[ts + 1].kind == TokKind::Semi) {
+                        declared_classes.insert(std::string(text(ts)));
+                    }
+                }
+                // Detect Obj-C block typedef: `typedef Ret (^Name)(Args);`
+                std::size_t scan = i + 1;
+                std::size_t lp_caret = limit;
+                while (scan < limit && toks[scan].kind != TokKind::Semi && toks[scan].kind != TokKind::LBrace) {
+                    if (toks[scan].kind == TokKind::LParen && scan + 1 < limit && toks[scan + 1].kind == TokKind::Caret) {
+                        lp_caret = scan;
+                        break;
+                    }
+                    ++scan;
+                }
+                if (lp_caret < limit) {
+                    std::size_t rp_caret = find_matching(lp_caret);
+                    if (rp_caret + 1 < limit && toks[rp_caret + 1].kind == TokKind::LParen) {
+                        std::size_t args_close = find_matching(rp_caret + 1);
+                        if (args_close < limit) {
+                            std::string ret_s;
+                            lower_range(i + 1, lp_caret, ret_s, false);
+                            std::string bname;
+                            for (std::size_t t = lp_caret + 2; t < rp_caret; ++t) {
+                                if (toks[t].kind == TokKind::Ident && !is_objc_qualifier(text(t)) && text(t) != "NS_NOESCAPE") {
+                                    bname = std::string(text(t));
+                                }
+                            }
+                            std::string args_s;
+                            lower_range(rp_caret + 2, args_close, args_s, false);
+                            if (args_s == "void" || args_s == " void") args_s.clear();
+                            if (!bname.empty()) {
+                                out += "using " + bname + " = ::ftlc_objc::Block<" + normalize_objc_type(ret_s) + "(" + args_s + ")>";
+                                return args_close + 1;
+                            }
+                        }
+                    }
+                }
+            }
+            // Detect inline Obj-C block parameter/variable type BEFORE stripping `<...>`: `Ret<T> *(^name)(Args)`
+            if (!parse_only && i + 2 < limit) {
+                std::size_t sc = i + 1;
+                while (sc < limit) {
+                    if (toks[sc].kind == TokKind::LT && (s == "id" || is_known_objc_class(s))) {
+                        std::size_t gt = find_matching_angle(sc);
+                        if (gt < limit) { sc = gt + 1; continue; }
+                    }
+                    if (toks[sc].kind == TokKind::Star ||
+                        (toks[sc].kind == TokKind::Ident &&
+                         (is_objc_qualifier(text(sc)) || text(sc) == "const" ||
+                          text(sc) == "unsigned" || text(sc) == "signed" || text(sc) == "long" ||
+                          text(sc) == "short" || text(sc) == "char" || text(sc) == "int" ||
+                          text(sc) == "double" || text(sc) == "struct"))) {
+                        ++sc;
+                        continue;
+                    }
+                    break;
+                }
+                if (sc + 1 < limit && toks[sc].kind == TokKind::LParen && toks[sc + 1].kind == TokKind::Caret) {
+                    std::size_t rp_c = find_matching(sc);
+                    if (rp_c + 1 < limit && toks[rp_c + 1].kind == TokKind::LParen) {
+                        std::size_t ac = find_matching(rp_c + 1);
+                        if (ac < limit) {
+                            std::string ret_s;
+                            lower_range(i, sc, ret_s, false);
+                            std::string bname;
+                            for (std::size_t t = sc + 2; t < rp_c; ++t) {
+                                if (toks[t].kind == TokKind::Ident && !is_objc_qualifier(text(t)) && text(t) != "NS_NOESCAPE") {
+                                    bname = std::string(text(t));
+                                }
+                            }
+                            std::string args_s;
+                            lower_range(rp_c + 2, ac, args_s, false);
+                            if (args_s == "void" || args_s == " void") args_s.clear();
+                            std::string norm_ret_b = normalize_objc_type(ret_s);
+                            out += "::ftlc_objc::Block<" + norm_ret_b + "(" + args_s + ")>";
+                            if (!bname.empty()) {
+                                out += ' ';
+                                out += bname;
+                                if (norm_ret_b == "::ftlc_objc::id") {
+                                    objc_ret_blocks[bname] = extract_objc_class_from_type(ret_s);
+                                }
+                            }
+                            return ac + 1;
+                        }
+                    }
+                }
+            }
+            // Strip ObjC lightweight generic / protocol angle brackets on ObjC types: `NSArray<NSString*>*`, `id<Proto>`, `Class<Proto>`, `MyClass<T>*`
+            if (!parse_only && (s == "id" || s == "Class" || is_known_objc_class(s)) &&
                 i + 1 < limit && toks[i + 1].kind == TokKind::LT) {
                 std::size_t gt = find_matching_angle(i + 1);
                 if (gt < limit) {
-                    out += (s == "id") ? "::ftlc_objc::id" : s;
+                    if (s == "id") out += "::ftlc_objc::id";
+                    else if (s == "Class") out += "::ftlc_objc::Class";
+                    else out += s;
+                    if (gt + 1 < limit && trivia(gt + 1).empty() && toks[gt + 1].kind == TokKind::Ident) {
+                        out += ' ';
+                    }
                     return gt + 1;
+                }
+            }
+            // Concatenate adjacent `#define K @"..."` NSString macros (e.g. `KEY_A KEY_B`, `KEY_A @"suffix"`, `KEY_A "lit"`)
+            if (!parse_only && nsstring_macros.contains(std::string(s)) && i + 1 < limit &&
+                ((toks[i + 1].kind == TokKind::Ident && nsstring_macros.contains(std::string(text(i + 1)))) ||
+                 toks[i + 1].kind == TokKind::AtString || toks[i + 1].kind == TokKind::String)) {
+                needs_runtime = true;
+                std::vector<std::string> parts;
+                parts.push_back(std::string(s));
+                std::size_t j = i + 1;
+                while (j < limit) {
+                    if (toks[j].kind == TokKind::Ident && nsstring_macros.contains(std::string(text(j)))) {
+                        parts.push_back(std::string(text(j)));
+                        ++j;
+                    } else if (toks[j].kind == TokKind::AtString) {
+                        std::string lit(text(j).substr(1));
+                        ++j;
+                        while (j < limit && (toks[j].kind == TokKind::String || toks[j].kind == TokKind::AtString)) {
+                            lit += ' ';
+                            lit += (toks[j].kind == TokKind::AtString) ? text(j).substr(1) : text(j);
+                            ++j;
+                        }
+                        parts.push_back("::ftlc_objc::ns_string(" + lit + ")");
+                    } else if (toks[j].kind == TokKind::String) {
+                        std::string lit(text(j));
+                        ++j;
+                        while (j < limit && toks[j].kind == TokKind::String) { lit += ' '; lit += text(j); ++j; }
+                        parts.push_back("::ftlc_objc::ns_string(" + lit + ")");
+                    } else break;
+                }
+                out += "::ftlc_objc::ns_string_concat(";
+                for (std::size_t pi = 0; pi < parts.size(); ++pi) {
+                    if (pi > 0) out += ", ";
+                    out += parts[pi];
+                }
+                out += ')';
+                return j;
+            }
+            // In `.m` files, handle C99 non-null-terminated `char arr[N] = "lit";` where strlen("lit") == N
+            if (!parse_only && !is_objcxx && s == "char" && i + 6 < limit &&
+                toks[i + 1].kind == TokKind::Ident && toks[i + 2].kind == TokKind::LBracket &&
+                toks[i + 3].kind == TokKind::Number && toks[i + 4].kind == TokKind::RBracket &&
+                toks[i + 5].kind == TokKind::Assign && toks[i + 6].kind == TokKind::String) {
+                std::size_t arr_n = static_cast<std::size_t>(std::strtoull(std::string(text(i + 3)).c_str(), nullptr, 0));
+                std::string_view sl = text(i + 6);
+                if (arr_n > 0 && arr_n <= 32 && sl.size() >= 2 && sl.front() == '"' && sl.back() == '"') {
+                    std::vector<unsigned char> bytes;
+                    for (std::size_t p = 1; p + 1 < sl.size(); ++p) {
+                        if (sl[p] == '\\' && p + 2 < sl.size()) {
+                            ++p;
+                            if (sl[p] == 'x') {
+                                unsigned v = 0;
+                                while (p + 1 < sl.size() - 1 && std::isxdigit(static_cast<unsigned char>(sl[p + 1]))) {
+                                    ++p;
+                                    char c = sl[p];
+                                    v = v * 16 + (c <= '9' ? c - '0' : (std::tolower(c) - 'a' + 10));
+                                }
+                                bytes.push_back(static_cast<unsigned char>(v));
+                            } else if (sl[p] == 'n') bytes.push_back('\n');
+                            else if (sl[p] == 'r') bytes.push_back('\r');
+                            else if (sl[p] == 't') bytes.push_back('\t');
+                            else if (sl[p] == '0') bytes.push_back(0);
+                            else bytes.push_back(static_cast<unsigned char>(sl[p]));
+                        } else {
+                            bytes.push_back(static_cast<unsigned char>(sl[p]));
+                        }
+                    }
+                    if (bytes.size() == arr_n) {
+                        out += "char " + std::string(text(i + 1)) + "[" + std::string(text(i + 3)) + "] = {";
+                        for (std::size_t bi = 0; bi < bytes.size(); ++bi) {
+                            if (bi > 0) out += ", ";
+                            out += std::to_string(static_cast<int>(static_cast<signed char>(bytes[bi])));
+                        }
+                        out += "}";
+                        return i + 7;
+                    }
+                }
+            }
+            // Rewrite C function calls returning Obj-C object pointers followed by `[idx]` or `.prop`: e.g. `CachedDict()[k]`
+            if (!parse_only && objc_ret_funcs.contains(std::string(s)) &&
+                i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                std::size_t rp = find_matching(i + 1);
+                if (rp + 1 < limit && (toks[rp + 1].kind == TokKind::LBracket ||
+                                       (toks[rp + 1].kind == TokKind::Dot && rp + 2 < limit && toks[rp + 2].kind == TokKind::Ident))) {
+                    std::string call_str = std::string(s) + "(";
+                    lower_range(i + 2, rp, call_str, false);
+                    call_str += ')';
+                    return lower_objc_postfix(std::move(call_str), "::ftlc_objc::id", {}, rp + 1, limit, out);
+                }
+            }
+            // In `.m` files, allow C-style `Ret [*] (*fn)(Args) = (void *)expr;` by wrapping `(void *)` in `AnyVoidPtr`
+            if (!parse_only && !is_objcxx && brace_depth > 0) {
+                std::size_t rp_st = i + 1;
+                while (rp_st < limit && rp_st <= i + 3 &&
+                       (toks[rp_st].kind == TokKind::Star ||
+                        (toks[rp_st].kind == TokKind::Ident &&
+                         (text(rp_st) == "const" || text(rp_st) == "unsigned" || text(rp_st) == "signed" ||
+                          text(rp_st) == "long" || text(rp_st) == "int" || text(rp_st) == "char")))) {
+                    ++rp_st;
+                }
+                if (rp_st + 4 < limit && toks[rp_st].kind == TokKind::LParen &&
+                    toks[rp_st + 1].kind == TokKind::Star && toks[rp_st + 2].kind == TokKind::Ident &&
+                    toks[rp_st + 3].kind == TokKind::RParen && toks[rp_st + 4].kind == TokKind::LParen) {
+                    std::size_t ac = find_matching(rp_st + 4);
+                    if (ac + 5 < limit && toks[ac + 1].kind == TokKind::Assign &&
+                        toks[ac + 2].kind == TokKind::LParen && toks[ac + 3].kind == TokKind::Ident &&
+                        text(ac + 3) == "void" && toks[ac + 4].kind == TokKind::Star &&
+                        toks[ac + 5].kind == TokKind::RParen) {
+                        needs_runtime = true;
+                        lower_range(i, rp_st, out, false);
+                        out += " (*";
+                        out += text(rp_st + 2);
+                        out += ")(";
+                        lower_range(rp_st + 5, ac, out, false);
+                        out += ") = ::ftlc_objc::AnyVoidPtr(";
+                        std::size_t end_init = ac + 6;
+                        while (end_init < limit && toks[end_init].kind != TokKind::Semi) ++end_init;
+                        lower_range(ac + 6, end_init, out, false);
+                        out += ")";
+                        return end_init;
+                    }
+                }
+            }
+            // In `.m` files, decay C99 VLA function parameters `Type param[sizeParam]` -> `Type *param` for C++23
+            if (!parse_only && !is_objcxx && brace_depth == 0 && i + 3 < limit &&
+                toks[i + 1].kind == TokKind::LBracket && toks[i + 2].kind == TokKind::Ident &&
+                toks[i + 3].kind == TokKind::RBracket &&
+                (i + 4 >= limit || toks[i + 4].kind == TokKind::Comma || toks[i + 4].kind == TokKind::RParen)) {
+                // Only rewrite when inside a function parameter list (next `)` precedes `;` or `{`) and dim is camelCase/lowercase (not ALL_CAPS macro)
+                std::string_view dim = text(i + 2);
+                bool has_lower = false;
+                for (char ch : dim) { if (std::islower(static_cast<unsigned char>(ch))) { has_lower = true; break; } }
+                if (has_lower && i > 0 && (toks[i - 1].kind == TokKind::Ident || toks[i - 1].kind == TokKind::Star)) {
+                    out += "*" + mangle_c_ident(s);
+                    return i + 4;
+                }
+            }
+            // In `.m` files, lower GNU C array range designated initializer: `arr[N] = { [0 ... END] = INIT };`
+            if (!parse_only && !is_objcxx && i + 5 < limit &&
+                toks[i + 1].kind == TokKind::LBracket) {
+                std::size_t rb_sz = find_matching(i + 1);
+                if (rb_sz + 3 < limit && toks[rb_sz + 1].kind == TokKind::Assign &&
+                    toks[rb_sz + 2].kind == TokKind::LBrace && toks[rb_sz + 3].kind == TokKind::LBracket) {
+                    std::size_t init_rb = find_matching(rb_sz + 2);
+                    std::size_t rng_rb = find_matching(rb_sz + 3);
+                    if (init_rb < limit && rng_rb < init_rb && rng_rb + 2 < init_rb &&
+                        toks[rng_rb + 1].kind == TokKind::Assign) {
+                        bool has_ellipsis = false;
+                        for (std::size_t q = rb_sz + 4; q < rng_rb; ++q) {
+                            if (toks[q].kind == TokKind::Ellipsis) { has_ellipsis = true; break; }
+                        }
+                        if (has_ellipsis && init_rb + 1 < limit && toks[init_rb + 1].kind == TokKind::Semi) {
+                            std::string arr_name = mangle_c_ident(s);
+                            out += arr_name;
+                            out += '[';
+                            lower_range(i + 2, rb_sz, out, false);
+                            out += "] = {};\nstatic const int __ftlc_arr_init_" + std::to_string(++arr_init_serial) +
+                                   " = []() { for (auto& _e : " + arr_name + ") _e = ";
+                            lower_range(rng_rb + 2, init_rb, out, false);
+                            out += "; return 0; }();";
+                            return init_rb + 2;
+                        }
+                    }
+                }
+            }
+            // Rewrite C/C++ member function call returning Obj-C object followed by `.prop` or `[idx]`: `obj->get_texture().label`
+            if (!parse_only && i + 4 < limit &&
+                (toks[i + 1].kind == TokKind::Arrow || toks[i + 1].kind == TokKind::Dot) &&
+                toks[i + 2].kind == TokKind::Ident && toks[i + 3].kind == TokKind::LParen &&
+                objc_ret_funcs.contains(std::string(text(i + 2)))) {
+                std::size_t rp = find_matching(i + 3);
+                if (rp + 1 < limit &&
+                    (toks[rp + 1].kind == TokKind::LBracket ||
+                     (toks[rp + 1].kind == TokKind::Dot && rp + 2 < limit && toks[rp + 2].kind == TokKind::Ident))) {
+                    std::string base_e = mangle_c_ident(s) + std::string(text(i + 1)) + std::string(text(i + 2)) + "(";
+                    lower_range(i + 4, rp, base_e, false);
+                    base_e += ')';
+                    return lower_objc_postfix(std::move(base_e), "::ftlc_objc::id", {}, rp + 1, limit, out);
+                }
+            }
+            // Rewrite C struct Obj-C pointer field postfix: `structPtr->objcField.prop` or `structPtr->objcField[idx]`
+            if (!parse_only && i + 3 < limit &&
+                (toks[i + 1].kind == TokKind::Arrow || toks[i + 1].kind == TokKind::Dot) &&
+                toks[i + 2].kind == TokKind::Ident &&
+                ((toks[i + 3].kind == TokKind::Dot && i + 4 < limit && toks[i + 4].kind == TokKind::Ident) ||
+                 toks[i + 3].kind == TokKind::LBracket)) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon);
+                if (!prev_member) {
+                    std::string fn_f(text(i + 2));
+                    if (auto fit = struct_objc_fields.find(fn_f); fit != struct_objc_fields.end()) {
+                        std::string base_e = mangle_c_ident(s) + std::string(text(i + 1)) + fn_f;
+                        return lower_objc_postfix(std::move(base_e), "::ftlc_objc::id", fit->second, i + 3, limit, out);
+                    }
+                }
+            }
+            // In `.m` files, preserve C99 `<string.h>` return type (`char*`) for `strchr`/`strrchr`/`strstr`/`memchr`
+            if (!parse_only && !is_objcxx && brace_depth > 0 &&
+                i + 1 < limit && toks[i + 1].kind == TokKind::LParen &&
+                (s == "strchr" || s == "strrchr" || s == "strstr" || s == "memchr")) {
+                bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
+                                               toks[i - 1].kind == TokKind::Arrow ||
+                                               toks[i - 1].kind == TokKind::ColonColon);
+                if (!prev_member) {
+                    std::size_t rp = find_matching(i + 1);
+                    if (rp < limit) {
+                        if (s == "memchr") {
+                            needs_runtime = true;
+                            out += "::ftlc_objc::AnyVoidPtr(memchr(";
+                            lower_range(i + 2, rp, out, false);
+                            out += "))";
+                        } else {
+                            out += "const_cast<char*>(";
+                            out += s;
+                            out += '(';
+                            lower_range(i + 2, rp, out, false);
+                            out += "))";
+                        }
+                        return rp + 1;
+                    }
+                }
+            }
+            // In `.m` files, allow C-style `void *key = "literal";` by adding `const` (C++ rejects string literal -> void*)
+            if (!parse_only && !is_objcxx && s == "void" && i + 4 < limit &&
+                toks[i + 1].kind == TokKind::Star && toks[i + 2].kind == TokKind::Ident &&
+                toks[i + 3].kind == TokKind::Assign && toks[i + 4].kind == TokKind::String) {
+                out += "const void";
+                return i + 1;
+            }
+            // In `.m` files, wrap `case X:` bodies that declare an initialized local variable in `{ ... }` to satisfy C++ switch-jump rules
+            if (!parse_only && !is_objcxx && s == "case" && brace_depth > 0) {
+                std::size_t col = i + 1;
+                int cp = 0;
+                while (col < limit && !(cp == 0 && toks[col].kind == TokKind::Colon)) {
+                    if (toks[col].kind == TokKind::LParen) ++cp;
+                    else if (toks[col].kind == TokKind::RParen) --cp;
+                    else if (toks[col].kind == TokKind::Semi || toks[col].kind == TokKind::LBrace) { col = limit; break; }
+                    ++col;
+                }
+                if (col + 1 < limit && toks[col + 1].kind != TokKind::LBrace) {
+                    // Scan statements in this case up to next `case`/`default` at depth 0
+                    std::size_t scan = col + 1;
+                    bool has_decl_init = false;
+                    bool ends_with_term = false;
+                    std::size_t last_stmt_kw = limit;
+                    while (scan < limit) {
+                        TokKind sk = toks[scan].kind;
+                        if (sk == TokKind::Ident && (text(scan) == "case" || text(scan) == "default")) break;
+                        if (sk == TokKind::LBrace || sk == TokKind::LParen || sk == TokKind::LBracket ||
+                            sk == TokKind::AtLBrace || sk == TokKind::AtLParen || sk == TokKind::AtLBracket) {
+                            std::size_t mc = find_matching(scan);
+                            scan = (mc < limit) ? (mc + 1) : limit;
+                            continue;
+                        }
+                        if (sk == TokKind::Ident && (text(scan) == "break" || text(scan) == "return" || text(scan) == "continue")) {
+                            last_stmt_kw = scan;
+                        }
+                        if (sk == TokKind::Assign && scan >= 2 && toks[scan - 1].kind == TokKind::Ident) {
+                            TokKind pk = toks[scan - 2].kind;
+                            if (pk == TokKind::Star || pk == TokKind::Ident) has_decl_init = true;
+                        }
+                        ++scan;
+                    }
+                    if (last_stmt_kw < scan && scan > col + 1) ends_with_term = true;
+                    if (has_decl_init && ends_with_term) {
+                        out += "case";
+                        lower_range(i + 1, col + 1, out, true);
+                        out += " {";
+                        auto saved_cv = objc_var_class;
+                        ++brace_depth;
+                        lower_range(col + 1, scan, out, true);
+                        --brace_depth;
+                        objc_var_class = std::move(saved_cv);
+                        out += " }";
+                        return scan;
+                    }
                 }
             }
             if (!parse_only) emit_simple_token(i, out);
@@ -2143,7 +6070,7 @@ struct Transpiler {
                 fail(i, "unmatched '['");
                 return limit;
             }
-            return lower_bracket(i, close, out);
+            return lower_bracket(i, close, limit, out);
         }
         if (k == TokKind::LBrace) {
             std::size_t close = find_matching(i);
@@ -2151,8 +6078,42 @@ struct Transpiler {
                 fail(i, "unmatched '{'");
                 return limit;
             }
+            auto saved_vars = objc_var_class;
+            auto saved_cvp = c_void_ptr_vars;
+            const bool saved_goto = in_goto_func;
+            if (brace_depth == 0) {
+                if (!pending_param_var_class.empty()) {
+                    for (const auto& [v, vc] : pending_param_var_class) objc_var_class[v] = vc;
+                    pending_param_var_class.clear();
+                }
+                if (!parse_only && !is_objcxx) {
+                    in_goto_func = false;
+                    for (std::size_t g = i + 1; g < close; ++g) {
+                        if (toks[g].kind == TokKind::Ident && text(g) == "goto") { in_goto_func = true; break; }
+                    }
+                }
+            } else if (!parse_only && !is_objcxx && !in_goto_func) {
+                // Also handle C switch-block Duff's-device / nested `case` label inside a `{ ... }` block (e.g. `case A: { T x = y; ... case B:`)
+                for (std::size_t g = i + 1; g < close; ++g) {
+                    TokKind gk = toks[g].kind;
+                    if (gk == TokKind::LBrace) {
+                        std::size_t mc = find_matching(g);
+                        g = (mc < close) ? mc : close;
+                        continue;
+                    }
+                    if (gk == TokKind::Ident && (text(g) == "case" || text(g) == "default")) {
+                        in_goto_func = true;
+                        break;
+                    }
+                }
+            }
             if (!parse_only) out += '{';
+            ++brace_depth;
             lower_range(i + 1, close, out, true);
+            --brace_depth;
+            objc_var_class = std::move(saved_vars);
+            c_void_ptr_vars = std::move(saved_cvp);
+            in_goto_func = saved_goto;
             if (!parse_only) {
                 out += trivia(close);
                 out += '}';
@@ -2176,9 +6137,282 @@ struct Transpiler {
         }
     }
 
+    void prescan_local_selectors() {
+        // Fast pass over this file's tokens to collect selector return types from both methods AND `@property`
+        const std::size_t n = toks.empty() ? 0 : toks.size() - 1;
+        auto saved_gp = current_generic_params;
+        std::string cur_cls;
+        for (std::size_t i = 0; i + 2 < n; ++i) {
+            TokKind k = toks[i].kind;
+            if (k == TokKind::AtIdent && (text(i) == "@interface" || text(i) == "@protocol" || text(i) == "@implementation")) {
+                std::string_view atw = text(i);
+                // Ignore `@protocol(Name)` expression inside method bodies and forward `@protocol A, B;`
+                if (atw == "@protocol" && i + 1 < n && toks[i + 1].kind == TokKind::LParen) continue;
+                if (atw == "@protocol" && i + 2 < n && (toks[i + 2].kind == TokKind::Semi || toks[i + 2].kind == TokKind::Comma)) continue;
+                current_generic_params.clear();
+                cur_cls.clear();
+                if (i + 1 < n && toks[i + 1].kind == TokKind::Ident) {
+                    cur_cls = std::string(text(i + 1));
+                    std::size_t p = i + 2;
+                    if (p < n && toks[p].kind == TokKind::LT && (atw == "@interface" || atw == "@protocol")) {
+                        // Distinguish `<GenericParam>` vs `<Protocol>` (for `@interface`, followed by `:` or `(` means generic params!)
+                        std::size_t gt = find_matching_angle(p);
+                        if (gt < n) {
+                            bool is_gen = (atw == "@interface" && gt + 1 < n &&
+                                           (toks[gt + 1].kind == TokKind::Colon || toks[gt + 1].kind == TokKind::LParen));
+                            if (is_gen) {
+                                std::size_t gp = p + 1;
+                                while (gp < gt) {
+                                    while (gp < gt && toks[gp].kind == TokKind::Ident &&
+                                           (text(gp) == "__covariant" || text(gp) == "__contravariant")) ++gp;
+                                    if (gp < gt && toks[gp].kind == TokKind::Ident) {
+                                        current_generic_params.insert(std::string(text(gp)));
+                                    }
+                                    while (gp < gt && toks[gp].kind != TokKind::Comma) ++gp;
+                                    if (gp < gt && toks[gp].kind == TokKind::Comma) ++gp;
+                                }
+                            } else {
+                                for (std::size_t pt = p + 1; pt < gt; ++pt) {
+                                    if (toks[pt].kind == TokKind::Ident) class_protocols[cur_cls].push_back(std::string(text(pt)));
+                                }
+                            }
+                            p = gt + 1;
+                        }
+                    }
+                    if (p + 1 < n && toks[p].kind == TokKind::Colon && toks[p + 1].kind == TokKind::Ident) {
+                        class_super.try_emplace(cur_cls, std::string(text(p + 1)));
+                        p += 2;
+                    } else if (p < n && toks[p].kind == TokKind::LParen) {
+                        std::size_t pc = find_matching(p);
+                        if (pc < n) p = pc + 1;
+                    }
+                    if (p < n && toks[p].kind == TokKind::LT) {
+                        std::size_t gt = find_matching_angle(p);
+                        if (gt < n) {
+                            for (std::size_t pt = p + 1; pt < gt; ++pt) {
+                                if (toks[pt].kind == TokKind::Ident) class_protocols[cur_cls].push_back(std::string(text(pt)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (k == TokKind::AtIdent && text(i) == "@end") {
+                current_generic_params.clear();
+                cur_cls.clear();
+                continue;
+            }
+            if (k == TokKind::AtIdent && text(i) == "@property") {
+                std::size_t p = i + 1;
+                std::string getter_override;
+                if (p < n && toks[p].kind == TokKind::LParen) {
+                    std::size_t pc = find_matching(p);
+                    if (pc >= n) continue;
+                    for (std::size_t a = p + 1; a + 2 < pc; ++a) {
+                        if (toks[a].kind == TokKind::Ident && text(a) == "getter" &&
+                            toks[a + 1].kind == TokKind::Assign && toks[a + 2].kind == TokKind::Ident) {
+                            getter_override = std::string(text(a + 2));
+                        }
+                    }
+                    p = pc + 1;
+                }
+                std::size_t pstart = p;
+                while (p < n && toks[p].kind != TokKind::Semi) {
+                    if (toks[p].kind == TokKind::LParen || toks[p].kind == TokKind::LBracket || toks[p].kind == TokKind::LBrace) {
+                        std::size_t mc = find_matching(p);
+                        p = (mc < n) ? (mc + 1) : n;
+                    } else ++p;
+                }
+                if (p > pstart + 1 && p < n && toks[p - 1].kind == TokKind::Ident) {
+                    std::string pname(text(p - 1));
+                    std::string ptype;
+                    std::string ptype_with_angles;
+                    bool has_top_paren = false;
+                    int ang_d = 0;
+                    for (std::size_t t = pstart; t < p - 1; ++t) {
+                        if (!ptype_with_angles.empty()) ptype_with_angles += ' ';
+                        ptype_with_angles += text(t);
+                        if (toks[t].kind == TokKind::LT) { ++ang_d; continue; }
+                        if (toks[t].kind == TokKind::GT && ang_d > 0) { --ang_d; continue; }
+                        if (toks[t].kind == TokKind::Op && text(t) == ">>" && ang_d > 0) { ang_d = std::max(0, ang_d - 2); continue; }
+                        if (ang_d > 0) continue;
+                        if (toks[t].kind == TokKind::LParen) { has_top_paren = true; break; }
+                        std::string_view tt = text(t);
+                        if (toks[t].kind == TokKind::Ident && is_objc_qualifier(tt)) continue;
+                        if (!ptype.empty()) ptype += ' ';
+                        ptype += tt;
+                    }
+                    if (!has_top_paren && !ptype.empty()) {
+                        std::string rty = normalize_objc_type(ptype);
+                        std::string rcls = extract_objc_class_from_type(ptype_with_angles);
+                        std::string relem = extract_objc_elem_class_from_type(ptype_with_angles);
+                        if (project_enum_types_ptr && project_enum_types_ptr->contains(rty)) rty = "long";
+                        std::string gsel = getter_override.empty() ? pname : getter_override;
+                        record_sel_ret(gsel, rty);
+                        if (!cur_cls.empty()) record_class_sel(cur_cls, gsel, rty, rcls, relem, false);
+                        if (!rcls.empty()) selector_ret_class[gsel] = rcls;
+                    }
+                }
+                i = p;
+                continue;
+            }
+            if ((k == TokKind::Minus || k == TokKind::Plus) && toks[i + 1].kind == TokKind::LParen) {
+                // Verify we are at statement/decl boundary (prev token is `;`, `}`, `)`, `>`, `@end`, `Preproc`, or start)
+                if (i > 0) {
+                    TokKind pk = toks[i - 1].kind;
+                    if (pk != TokKind::Semi && pk != TokKind::RBrace && pk != TokKind::RParen &&
+                        pk != TokKind::GT && pk != TokKind::Preproc && pk != TokKind::AtIdent && pk != TokKind::Ident) continue;
+                }
+                std::size_t rc = find_matching(i + 1);
+                if (rc >= n) continue;
+                std::string rraw;
+                bool r_is_instancetype = false;
+                for (std::size_t t = i + 2; t < rc; ++t) {
+                    std::string_view tt = text(t);
+                    if (toks[t].kind == TokKind::Ident && (is_objc_qualifier(tt) || tt == "oneway" || tt == "IBAction")) continue;
+                    if (tt == "instancetype") { r_is_instancetype = true; tt = "::ftlc_objc::id"; }
+                    if (!rraw.empty()) rraw += ' ';
+                    rraw += tt;
+                }
+                if (rraw.empty()) rraw = "void";
+                std::string rcls = r_is_instancetype ? std::string("__INSTANCETYPE__") : extract_objc_class_from_type(rraw);
+                std::string relem = extract_objc_elem_class_from_type(rraw);
+                std::string rty = normalize_objc_type(rraw);
+                const bool is_cls_m = (k == TokKind::Plus);
+                if (project_enum_types_ptr && project_enum_types_ptr->contains(rty)) rty = "long";
+                std::size_t m = rc + 1;
+                std::string sel;
+                while (m < n && toks[m].kind != TokKind::Semi && toks[m].kind != TokKind::LBrace) {
+                    if (toks[m].kind == TokKind::Ident) {
+                        // Support macro-wrapped selector parts: e.g. `RKL_METHOD_PREPEND(isMatchedByRegex):` or `MACRO(foo);`
+                        if (m + 3 < n && toks[m + 1].kind == TokKind::LParen &&
+                            toks[m + 2].kind == TokKind::Ident && toks[m + 3].kind == TokKind::RParen) {
+                            std::string_view inner_sel = text(m + 2);
+                            if (m + 4 < n && toks[m + 4].kind == TokKind::Colon) {
+                                sel += inner_sel;
+                                sel += ':';
+                                m += 5;
+                                if (m < n && toks[m].kind == TokKind::LParen) {
+                                    std::size_t pc = find_matching(m);
+                                    m = (pc < n) ? (pc + 1) : n;
+                                }
+                                if (m < n && toks[m].kind == TokKind::Ident) ++m;
+                                continue;
+                            } else if (sel.empty()) {
+                                sel = std::string(inner_sel);
+                                m += 4;
+                                break;
+                            }
+                        }
+                        if (m + 1 < n && toks[m + 1].kind == TokKind::Colon) {
+                            sel += text(m);
+                            sel += ':';
+                            m += 2;
+                            if (m < n && toks[m].kind == TokKind::LParen) {
+                                std::size_t pc = find_matching(m);
+                                m = (pc < n) ? (pc + 1) : n;
+                            }
+                            if (m < n && toks[m].kind == TokKind::Ident) ++m;
+                        } else if (sel.empty()) {
+                            sel = std::string(text(m));
+                            ++m;
+                            break;
+                        } else {
+                            break;
+                        }
+                    } else if (toks[m].kind == TokKind::LParen) {
+                        std::size_t pc = find_matching(m);
+                        m = (pc < n) ? (pc + 1) : n;
+                    } else if (toks[m].kind == TokKind::Ellipsis || toks[m].kind == TokKind::Comma) {
+                        ++m;
+                    } else {
+                        break;
+                    }
+                }
+                if (!sel.empty() && m < n && (toks[m].kind == TokKind::Semi || toks[m].kind == TokKind::LBrace)) {
+                    record_sel_ret(sel, rty);
+                    if (!cur_cls.empty()) record_class_sel(cur_cls, sel, rty, rcls, relem, is_cls_m);
+                    if (!rcls.empty()) selector_ret_class[sel] = rcls;
+                }
+            }
+            // Also detect C/C++ struct/union/class Obj-C pointer / `id<Proto>` fields: `class Foo { ... NSString *_haystack; id<Del> delegate; ... };`
+            if (k == TokKind::Ident && (text(i) == "struct" || text(i) == "union" || text(i) == "class")) {
+                std::size_t lb = i + 1;
+                if (lb < n && toks[lb].kind == TokKind::Ident) ++lb;
+                // Skip optional C++ inheritance `: public Base` before `{`
+                if (lb < n && toks[lb].kind == TokKind::Colon) {
+                    while (lb < n && toks[lb].kind != TokKind::LBrace && toks[lb].kind != TokKind::Semi) ++lb;
+                }
+                if (lb < n && toks[lb].kind == TokKind::LBrace) {
+                    std::size_t rb = find_matching(lb);
+                    if (rb < n) {
+                        std::size_t f = lb + 1;
+                        while (f < rb) {
+                            std::size_t fs = f;
+                            while (f < rb && toks[f].kind != TokKind::Semi) {
+                                if (toks[f].kind == TokKind::LBrace || toks[f].kind == TokKind::LParen) {
+                                    std::size_t mc = find_matching(f);
+                                    f = (mc < rb) ? (mc + 1) : rb;
+                                } else ++f;
+                            }
+                            if (f > fs + 1 && toks[f - 1].kind == TokKind::Ident) {
+                                std::string fname(text(f - 1));
+                                std::string fcls;
+                                bool has_star = false;
+                                bool has_id = false;
+                                for (std::size_t q = fs; q < f - 1; ++q) {
+                                    if (toks[q].kind == TokKind::Star) has_star = true;
+                                    else if (toks[q].kind == TokKind::Ident) {
+                                        std::string_view qt = text(q);
+                                        if (qt == "id") has_id = true;
+                                        else if (is_known_objc_class(qt) || (has_id && q > fs && toks[q - 1].kind == TokKind::LT)) {
+                                            fcls = std::string(qt);
+                                        }
+                                    }
+                                }
+                                if ((has_star && !fcls.empty()) || has_id) struct_objc_fields.try_emplace(fname, fcls);
+                            }
+                            if (f < rb && toks[f].kind == TokKind::Semi) ++f;
+                        }
+                    }
+                }
+            }
+            // Also detect C helper functions returning Obj-C object pointers: `[static] KnownCls [<...>] *fnName(`
+            if (k == TokKind::Ident && (text(i) == "id" || is_known_objc_class(text(i)))) {
+                std::size_t q = i + 1;
+                if (q < n && toks[q].kind == TokKind::LT) {
+                    std::size_t gt = find_matching_angle(q);
+                    if (gt < n) q = gt + 1;
+                }
+                bool saw_star = (text(i) == "id");
+                while (q < n && (toks[q].kind == TokKind::Star ||
+                                 (toks[q].kind == TokKind::Ident && is_objc_qualifier(text(q))))) {
+                    if (toks[q].kind == TokKind::Star) saw_star = true;
+                    ++q;
+                }
+                if (saw_star && q + 1 < n && toks[q].kind == TokKind::Ident && toks[q + 1].kind == TokKind::LParen) {
+                    std::size_t rp = find_matching(q + 1);
+                    std::size_t after_rp = rp + 1;
+                    while (after_rp < n && toks[after_rp].kind == TokKind::Ident &&
+                           (text(after_rp) == "const" || text(after_rp) == "noexcept" ||
+                            text(after_rp) == "override" || text(after_rp) == "final")) {
+                        ++after_rp;
+                    }
+                    if (after_rp < n && (toks[after_rp].kind == TokKind::LBrace || toks[after_rp].kind == TokKind::Semi)) {
+                        objc_ret_funcs.insert(std::string(text(q)));
+                    }
+                }
+            }
+        }
+        current_generic_params = std::move(saved_gp);
+    }
+
     bool run(std::string& final_out) {
         std::string body;
-        if (!parse_only) body.reserve(src.size() + 256);
+        if (!parse_only) {
+            body.reserve(src.size() + 256);
+            prescan_local_selectors();
+        }
 
         std::size_t end = toks.empty() ? 0 : toks.size() - 1;  // exclude Eof
         lower_range(0, end, body, true);
@@ -2199,7 +6433,8 @@ struct Transpiler {
                 }
                 final_out += '\n';
             }
-            if (needs_runtime && !emitted_fw_headers.contains("fw/Foundation.hpp")) {
+            if (needs_runtime && !emitted_fw_headers.contains("fw/Foundation.hpp") &&
+                !emitted_fw_headers.contains("fw/Cocoa.hpp")) {
                 final_out += "#include \"ftlc_objc.hpp\"\n";
             }
             final_out += body;
@@ -2230,6 +6465,10 @@ int main(int argc, char** argv) {
     bool parse_only = false;
     bool quiet = false;
     std::string out_path;
+    std::string sdk_dir;
+    std::string batch_manifest;
+    std::string out_dir;
+    std::vector<std::string> prefix_headers;
     std::vector<std::string> include_dirs;
     std::vector<std::string> inputs;
 
@@ -2241,16 +6480,307 @@ int main(int argc, char** argv) {
             quiet = true;
         } else if (arg == "-o" && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (arg == "--sdk-dir" && i + 1 < argc) {
+            sdk_dir = argv[++i];
+        } else if (arg == "--prefix-header" && i + 1 < argc) {
+            prefix_headers.emplace_back(argv[++i]);
+        } else if (arg == "--batch-manifest" && i + 1 < argc) {
+            batch_manifest = argv[++i];
+        } else if (arg == "--out-dir" && i + 1 < argc) {
+            out_dir = argv[++i];
+        } else if (arg == "--inc-dirs-file" && i + 1 < argc) {
+            std::string df;
+            if (read_file_all(argv[++i], df)) {
+                std::size_t p = 0;
+                while (p < df.size()) {
+                    std::size_t nl = df.find('\n', p);
+                    std::string line = (nl == std::string::npos) ? df.substr(p) : df.substr(p, nl - p);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (!line.empty()) include_dirs.push_back(std::move(line));
+                    if (nl == std::string::npos) break;
+                    p = nl + 1;
+                }
+            }
         } else if (arg == "-I" && i + 1 < argc) {
             include_dirs.emplace_back(argv[++i]);
         } else if (arg.size() > 2 && arg.starts_with("-I")) {
             include_dirs.emplace_back(arg.substr(2));
         } else if (arg == "-h" || arg == "--help") {
-            std::fprintf(stderr, "Usage: objc2ftlc [--parse-only] [-q] [-I dir] [-o out.cpp] <input.m|.mm> ...\n");
+            std::fprintf(stderr, "Usage: objc2ftlc [--parse-only] [-q] [--sdk-dir dir] [-I dir] [-o out.cpp | --batch-manifest list --out-dir dir] <input.m|.mm> ...\n");
             return 0;
         } else {
             inputs.emplace_back(arg);
         }
+    }
+
+    // Load optional SDK class & selector return-type tables once
+    std::unordered_set<std::string> sdk_classes;
+    std::unordered_set<std::string> sdk_extern_ids;
+    std::unordered_map<std::string, std::string> sdk_selectors;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> sdk_class_selectors;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> sdk_class_ret_class;
+    std::unordered_map<std::string, std::string> sdk_ret_class;
+    std::unordered_map<std::string, std::string> sdk_super;
+    if (!sdk_dir.empty()) {
+        std::string cls_txt, sel_txt, csel_txt, ext_txt, sup_txt, rc_txt;
+        if (read_file_all(sdk_dir + "/sdk_classes.txt", cls_txt)) {
+            std::istringstream iss(cls_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) if (!ln.empty()) sdk_classes.insert(ln);
+        }
+        if (read_file_all(sdk_dir + "/sdk_extern_ids.txt", ext_txt)) {
+            std::istringstream iss(ext_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) if (!ln.empty()) sdk_extern_ids.insert(ln);
+        }
+        if (read_file_all(sdk_dir + "/sdk_selectors.txt", sel_txt)) {
+            std::istringstream iss(sel_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                auto tab = ln.find('\t');
+                if (tab != std::string::npos) {
+                    sdk_selectors[ln.substr(0, tab)] = ln.substr(tab + 1);
+                }
+            }
+        }
+        if (read_file_all(sdk_dir + "/sdk_class_selectors.txt", csel_txt)) {
+            std::istringstream iss(csel_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                auto t1 = ln.find('\t');
+                if (t1 == std::string::npos) continue;
+                auto t2 = ln.find('\t', t1 + 1);
+                if (t2 == std::string::npos) continue;
+                sdk_class_selectors[ln.substr(0, t1)][ln.substr(t1 + 1, t2 - t1 - 1)] = ln.substr(t2 + 1);
+            }
+        }
+        if (read_file_all(sdk_dir + "/sdk_super.txt", sup_txt)) {
+            std::istringstream iss(sup_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                auto tab = ln.find('\t');
+                if (tab != std::string::npos) sdk_super[ln.substr(0, tab)] = ln.substr(tab + 1);
+            }
+        }
+        if (read_file_all(sdk_dir + "/sdk_ret_class.txt", rc_txt)) {
+            std::istringstream iss(rc_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                auto t1 = ln.find('\t');
+                if (t1 == std::string::npos) continue;
+                auto t2 = ln.find('\t', t1 + 1);
+                if (t2 == std::string::npos) continue;
+                std::string c = ln.substr(0, t1);
+                std::string s = ln.substr(t1 + 1, t2 - t1 - 1);
+                std::string r = ln.substr(t2 + 1);
+                if (c == "*") sdk_ret_class.try_emplace(s, r);
+                else sdk_class_ret_class[c][s] = r;
+            }
+        }
+    }
+
+    if (!batch_manifest.empty() && !out_dir.empty()) {
+        std::string mf;
+        if (!read_file_all(batch_manifest, mf)) {
+            std::fprintf(stderr, "objc2ftlc: cannot read manifest '%s'\n", batch_manifest.c_str());
+            return 1;
+        }
+        std::vector<std::string> files;
+        std::istringstream iss(mf);
+        std::string ln;
+        while (std::getline(iss, ln)) if (!ln.empty()) files.push_back(ln);
+        std::filesystem::create_directories(out_dir);
+
+        // Pre-index all headers (.h/.m/.mm) in include_dirs and preload their contents once
+        std::unordered_map<std::string, std::string> header_index;
+        std::unordered_map<std::string, std::string> header_cache;
+        for (const auto& dir : include_dirs) {
+            std::error_code ec;
+            for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+                if (!ent.is_regular_file()) continue;
+                auto ext = ent.path().extension();
+                if (ext == ".h" || ext == ".m" || ext == ".mm") {
+                    std::string bn = ent.path().filename().string();
+                    std::string full = ent.path().string();
+                    bool inserted = false;
+                    auto it_h = header_index.find(bn);
+                    if (it_h == header_index.end()) {
+                        header_index.emplace(bn, full);
+                        inserted = true;
+                    } else if (it_h->second.contains("/ThirdParty/") && !full.contains("/ThirdParty/")) {
+                        it_h->second = full;
+                        inserted = true;
+                    }
+                    if (inserted || !header_cache.contains(full)) {
+                        std::string content;
+                        if (read_file_all(full, content)) header_cache.emplace(full, std::move(content));
+                    }
+                }
+            }
+        }
+        // Project-wide pre-scan of cached headers to populate universal C/Cocoa scalar/struct selector return types
+        // (avoids void* mismatches when a selector is declared in a category/Swift/unimported header).
+        auto is_universal_c_type = [](const std::string& t) {
+            return t == "signed char" || t == "int" || t == "unsigned int" || t == "long" ||
+                   t == "unsigned long" || t == "long long" || t == "unsigned long long" ||
+                   t == "double" || t == "float" || t == "const char*" || t == "const char *" ||
+                   t == "NSRect" || t == "NSSize" || t == "NSPoint" || t == "NSRange" ||
+                   t == "CGRect" || t == "CGSize" || t == "CGPoint";
+        };
+        std::unordered_set<std::string> project_classes;
+        std::unordered_set<std::string> project_enum_types;
+        // Pass 1: discover all project-wide `@interface`, `@class`, and `NS_ENUM`/`NS_OPTIONS` names
+        for (const auto& [hpath, hsrc] : header_cache) {
+            if (!hpath.ends_with(".h")) continue;
+            if (!hsrc.contains("@interface") && !hsrc.contains("@protocol") &&
+                !hsrc.contains("@class") && !hsrc.contains("NS_ENUM") && !hsrc.contains("NS_OPTIONS")) continue;
+            Lexer hlex{hsrc};
+            std::vector<Token> htoks;
+            if (!hlex.tokenize(htoks)) continue;
+            for (std::size_t ti = 0; ti + 1 < htoks.size(); ++ti) {
+                if (htoks[ti].kind == TokKind::AtIdent) {
+                    std::string_view atw = std::string_view(hsrc).substr(htoks[ti].offset, htoks[ti].length);
+                    if (atw == "@interface" && htoks[ti + 1].kind == TokKind::Ident) {
+                        project_classes.insert(hsrc.substr(htoks[ti + 1].offset, htoks[ti + 1].length));
+                    } else if (atw == "@class") {
+                        std::size_t tj = ti + 1;
+                        while (tj < htoks.size() && htoks[tj].kind != TokKind::Semi) {
+                            if (htoks[tj].kind == TokKind::Ident) {
+                                project_classes.insert(hsrc.substr(htoks[tj].offset, htoks[tj].length));
+                            }
+                            ++tj;
+                        }
+                    }
+                } else if (htoks[ti].kind == TokKind::Ident && ti + 5 < htoks.size()) {
+                    std::string_view iw = std::string_view(hsrc).substr(htoks[ti].offset, htoks[ti].length);
+                    if ((iw == "NS_ENUM" || iw == "NS_OPTIONS" || iw == "NS_CLOSED_ENUM") &&
+                        htoks[ti + 1].kind == TokKind::LParen) {
+                        std::size_t tj = ti + 2;
+                        while (tj < htoks.size() && htoks[tj].kind != TokKind::Comma && htoks[tj].kind != TokKind::RParen) ++tj;
+                        if (tj + 1 < htoks.size() && htoks[tj].kind == TokKind::Comma && htoks[tj + 1].kind == TokKind::Ident) {
+                            project_enum_types.insert(hsrc.substr(htoks[tj + 1].offset, htoks[tj + 1].length));
+                        }
+                    }
+                }
+            }
+        }
+        // Pass 2: collect universal C/Cocoa scalar/struct/enum selector return types AND class-scoped selectors from all project headers
+        std::unordered_map<std::string, std::vector<std::string>> project_class_protocols;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> project_class_ret_elem;
+        for (const auto& [hpath, hsrc] : header_cache) {
+            if (!hpath.ends_with(".h")) continue;
+            if (!hsrc.contains("@interface") && !hsrc.contains("@protocol")) continue;
+            Lexer hlex{hsrc};
+            std::vector<Token> htoks;
+            if (!hlex.tokenize(htoks)) continue;
+            Transpiler htp{hsrc, htoks};
+            htp.sdk_classes_ptr = &sdk_classes;
+            htp.project_classes_ptr = &project_classes;
+            htp.project_enum_types_ptr = &project_enum_types;
+            htp.sdk_selectors_ptr = &sdk_selectors;
+            htp.prescan_local_selectors();
+            for (const auto& [sel, rty] : htp.selector_ret_types) {
+                if (is_universal_c_type(rty) && !sdk_selectors.contains(sel)) {
+                    sdk_selectors.emplace(sel, rty);
+                }
+            }
+            for (const auto& [cls, smap] : htp.class_selector_ret) {
+                for (const auto& [sel, rty] : smap) {
+                    if (!rty.empty() && !rty.contains('^') && !rty.contains('{')) {
+                        // Avoid leaking opaque third-party C struct pointers (like `LIBSSH2_SESSION *`) into TUs that don't include that C header
+                        if (rty.ends_with("*") && rty != "const char*" && rty != "const char *" &&
+                            rty != "char*" && rty != "char *" && rty != "const double*" && rty != "const double *" &&
+                            rty != "const float*" && rty != "const float *" && rty != "unsigned char*" &&
+                            rty != "unsigned char *" && rty != "const unsigned char*" && rty != "const unsigned char *" &&
+                            rty != "::ftlc_objc::id*") {
+                            sdk_class_selectors[cls][sel] = "::ftlc_objc::AnyVoidPtr";
+                        } else {
+                            sdk_class_selectors[cls][sel] = rty;
+                        }
+                    }
+                }
+            }
+            for (const auto& [cls, smap] : htp.class_selector_ret_class) {
+                for (const auto& [sel, rc] : smap) {
+                    sdk_class_ret_class[cls][sel] = rc;
+                }
+            }
+            for (const auto& [cls, smap] : htp.class_selector_ret_elem) {
+                for (const auto& [sel, ec] : smap) {
+                    project_class_ret_elem[cls][sel] = ec;
+                }
+            }
+            for (const auto& [sub, sup] : htp.class_super) {
+                sdk_super.try_emplace(sub, sup);
+            }
+            for (const auto& [cls, plist] : htp.class_protocols) {
+                auto& dst = project_class_protocols[cls];
+                for (const auto& pr : plist) dst.push_back(pr);
+            }
+        }
+        std::string prefix_prepend;
+        for (const auto& ph : prefix_headers) {
+            prefix_prepend += "#import \"" + ph + "\"\n";
+        }
+
+        std::atomic<std::size_t> next{0};
+        std::atomic<int> ok_cnt{0};
+        std::atomic<int> err_cnt{0};
+        unsigned nt = std::thread::hardware_concurrency();
+        if (nt == 0) nt = 4;
+        if (nt > files.size()) nt = static_cast<unsigned>(files.size());
+
+        auto worker = [&]() {
+            while (true) {
+                std::size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= files.size()) break;
+                const std::string& path = files[idx];
+                std::string raw_src;
+                if (!read_file_all(path, raw_src)) { ++err_cnt; continue; }
+                std::string src = prefix_prepend.empty() ? std::move(raw_src) : (prefix_prepend + raw_src);
+                Lexer lex{src};
+                std::vector<Token> toks;
+                if (!lex.tokenize(toks)) { ++err_cnt; continue; }
+                std::vector<std::string> dirs;
+                const std::size_t sl = path.find_last_of('/');
+                dirs.push_back(sl == std::string::npos ? std::string(".") : path.substr(0, sl));
+                std::unordered_set<std::string> imported;
+                Transpiler tp{src, toks};
+                tp.sdk_classes_ptr = &sdk_classes;
+                tp.project_classes_ptr = &project_classes;
+                tp.project_enum_types_ptr = &project_enum_types;
+                tp.sdk_extern_ids_ptr = &sdk_extern_ids;
+                tp.sdk_selectors_ptr = &sdk_selectors;
+                tp.sdk_class_selectors_ptr = &sdk_class_selectors;
+                tp.sdk_class_ret_class_ptr = &sdk_class_ret_class;
+                tp.project_class_ret_elem_ptr = &project_class_ret_elem;
+                tp.sdk_ret_class_ptr = &sdk_ret_class;
+                tp.project_class_protocols_ptr = &project_class_protocols;
+                tp.sdk_super_ptr = &sdk_super;
+                tp.is_objcxx = path.ends_with(".mm");
+                tp.no_arc = (raw_src.contains("#if __has_feature(objc_arc)\n#error") ||
+                             raw_src.contains("#if __has_feature(objc_arc)\r\n#error"));
+                tp.header_index_ptr = &header_index;
+                tp.header_cache_ptr = &header_cache;
+                tp.include_dirs = std::move(dirs);
+                tp.imported_headers = &imported;
+                std::string out;
+                if (!tp.run(out)) {
+                    if (!quiet) std::fprintf(stderr, "%s:%u:%u: error: %s\n", path.c_str(), tp.err.line, tp.err.col, tp.err.msg.c_str());
+                    ++err_cnt;
+                    continue;
+                }
+                std::string stem = std::filesystem::path(path).stem().string();
+                std::string dest = out_dir + "/" + std::to_string(idx) + "_" + stem + ".cpp";
+                if (write_file_all(dest, out)) ++ok_cnt;
+                else ++err_cnt;
+            }
+        };
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < nt; ++t) pool.emplace_back(worker);
+        for (auto& th : pool) th.join();
+        std::printf("objc2ftlc batch: %d/%zu transpiled (%d errors)\n", ok_cnt.load(), files.size(), err_cnt.load());
+        return err_cnt.load() == 0 ? 0 : 1;
     }
 
     if (inputs.empty()) {
@@ -2277,7 +6807,8 @@ int main(int argc, char** argv) {
                 ++failed;
                 continue;
             }
-            Transpiler tp{src, toks, {}, {}, {}, {}, {}, true, false, false};
+            Transpiler tp{src, toks};
+            tp.parse_only = true;
             std::string dummy;
             if (!tp.run(dummy)) {
                 if (!quiet) {
@@ -2315,7 +6846,9 @@ int main(int argc, char** argv) {
     dirs.insert(dirs.begin(), slash == std::string::npos ? std::string(".") : inputs[0].substr(0, slash));
     std::unordered_set<std::string> imported;
 
-    Transpiler tp{src, toks, {}, {}, {}, {}, {}, false, false, false};
+    Transpiler tp{src, toks};
+    tp.sdk_classes_ptr = &sdk_classes;
+    tp.sdk_selectors_ptr = &sdk_selectors;
     tp.include_dirs = std::move(dirs);
     tp.imported_headers = &imported;
     std::string output;

@@ -1,7 +1,10 @@
 #include "objc_bridge.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace swift2ftlc {
 
@@ -94,11 +97,17 @@ BridgedType map_objc_to_bridged(const std::string& raw_in) {
     return {"::ftlc_objc::id", "::ftlc_objc::id", "id", false};
 }
 
-BridgedType map_swift_type_to_bridged(const TypeRef* tr) {
+BridgedType map_swift_type_to_bridged(const TypeRef* tr,
+                                      const std::unordered_map<std::string, std::string>* objc_enums = nullptr,
+                                      const std::unordered_map<std::string, std::string>* objc_value_types = nullptr,
+                                      std::unordered_set<std::string>* used_headers = nullptr,
+                                      const std::unordered_set<std::string>* objc_known_classes = nullptr,
+                                      const std::unordered_map<std::string, std::string>* swift_class_objc_names = nullptr) {
     if (!tr) return {"void", "void", "void", true};
     if (tr->kind == TypeRef::Kind::Optional && tr->inner) {
-        BridgedType inner = map_swift_type_to_bridged(tr->inner.get());
-        return {"std::optional<" + inner.swift_cpp + ">", "::ftlc_objc::id", "id", false};
+        BridgedType inner = map_swift_type_to_bridged(tr->inner.get(), objc_enums, objc_value_types, used_headers, objc_known_classes, swift_class_objc_names);
+        std::string opt_decl = inner.objc_decl.ends_with("*") ? inner.objc_decl : std::string("id");
+        return {"std::optional<" + inner.swift_cpp + ">", "::ftlc_objc::id", opt_decl, false};
     }
     if (tr->kind == TypeRef::Kind::Array) {
         return {"::swiftrt::Array<std::string>", "::ftlc_objc::id", "NSArray *", false};
@@ -110,18 +119,92 @@ BridgedType map_swift_type_to_bridged(const TypeRef* tr) {
         if (tr->name == "Void") return {"void", "void", "void", true};
         if (tr->name == "String") return {"std::string", "::ftlc_objc::id", "NSString *", false};
         if (tr->name == "Data") return {"::swiftrt::Data", "::ftlc_objc::id", "NSData *", false};
-        if (tr->name == "Int" || tr->name == "Int64" || tr->name == "Int32") {
+        if (tr->name == "Int" || tr->name == "Int64" || tr->name == "NSInteger" || tr->name == "ComparisonResult" ||
+            tr->name == "NSModalResponse" || tr->name == "ModalResponse" || tr->name == "NSApplication.ModalResponse") {
             return {"int64_t", "long", "NSInteger", false};
         }
-        if (tr->name == "UInt" || tr->name == "UInt64") {
+        if (tr->name == "UnsafePointer" || tr->name == "UnsafeMutablePointer" ||
+            tr->name == "UnsafeRawPointer" || tr->name == "UnsafeMutableRawPointer") {
+            return {"void*", "::ftlc_objc::AnyVoidPtr", "const void *", false};
+        }
+        if (tr->name == "Int32" || tr->name == "CInt" || tr->name == "pid_t" || tr->name == "dev_t") {
+            return {"int32_t", "int", "int", false};
+        }
+        if (tr->name == "Int16") {
+            return {"int16_t", "short", "short", false};
+        }
+        if (tr->name == "UInt16" || tr->name == "unichar" || tr->name == "UniChar") {
+            return {"uint16_t", "unsigned short", "unichar", false};
+        }
+        if (tr->name == "Int8") {
+            return {"int8_t", "signed char", "int8_t", false};
+        }
+        if (tr->name == "UInt8") {
+            return {"uint8_t", "unsigned char", "uint8_t", false};
+        }
+        if (tr->name == "UInt" || tr->name == "UInt64" || tr->name == "NSUInteger" ||
+            tr->name == "NSDragOperation" || tr->name == "DragOperation" ||
+            tr->name == "NSEvent.ModifierFlags" || tr->name == "ModifierFlags") {
             return {"uint64_t", "unsigned long", "NSUInteger", false};
         }
+        if (tr->name == "UInt32" || tr->name == "UTF32Char") {
+            return {"uint32_t", "unsigned int", "uint32_t", false};
+        }
         if (tr->name == "Bool") return {"bool", "signed char", "BOOL", false};
-        if (tr->name == "Double") return {"double", "double", "double", false};
+        if (tr->name == "Double" || tr->name == "CGFloat" || tr->name == "TimeInterval" || tr->name == "NSTimeInterval") {
+            return {"double", "double", "double", false};
+        }
         if (tr->name == "Float") return {"float", "float", "float", false};
+        if (tr->name == "CGSize" || tr->name == "NSSize") return {"CGSize", "CGSize", "CGSize", false};
+        if (tr->name == "CGRect" || tr->name == "NSRect") return {"CGRect", "CGRect", "CGRect", false};
+        if (tr->name == "CGPoint" || tr->name == "NSPoint") return {"CGPoint", "CGPoint", "CGPoint", false};
+        if (tr->name == "NSRange") return {"NSRange", "NSRange", "NSRange", false};
+        if (tr->name == "MTLScissorRect" || tr->name == "MTLOrigin" || tr->name == "MTLSize" ||
+            tr->name == "MTLRegion" || tr->name == "MTLViewport" || tr->name == "MTLClearColor" ||
+            tr->name == "NSEdgeInsets" || tr->name == "CGAffineTransform" || tr->name == "CATransform3D" ||
+            tr->name == "simd_float2" || tr->name == "simd_float3" || tr->name == "simd_float4" ||
+            tr->name == "vector_float2" || tr->name == "vector_float3" || tr->name == "vector_float4" ||
+            tr->name == "vector_uint2" || tr->name == "simd_uint2") {
+            return {tr->name, tr->name, tr->name, false};
+        }
+        if (objc_enums) {
+            if (auto it = objc_enums->find(tr->name); it != objc_enums->end()) {
+                return {it->second, it->second, it->second, false};
+            }
+        }
+        if (objc_value_types) {
+            if (auto it = objc_value_types->find(tr->name); it != objc_value_types->end()) {
+                if (used_headers && !it->second.empty()) used_headers->insert(it->second);
+                return {tr->name, tr->name, tr->name, false};
+            }
+        }
+        if (swift_class_objc_names) {
+            if (auto it = swift_class_objc_names->find(tr->name); it != swift_class_objc_names->end()) {
+                return {tr->name, "::ftlc_objc::id", it->second + " *", false};
+            }
+        }
+        if (objc_known_classes && objc_known_classes->contains(tr->name)) {
+            return {tr->name, "::ftlc_objc::id", tr->name + " *", false};
+        }
         return {tr->name, "::ftlc_objc::id", "id", false};
     }
     return {"::ftlc_objc::id", "::ftlc_objc::id", "id", false};
+}
+
+bool starts_with_objc_preposition(std::string_view lbl) {
+    static constexpr std::string_view kPreps[] = {
+        "with", "by", "for", "from", "in", "of", "on", "to", "at", "as",
+        "into", "onto", "over", "under", "through", "using", "after",
+        "before", "without", "between", "above", "below"
+    };
+    for (std::string_view p : kPreps) {
+        if (lbl.starts_with(p)) {
+            if (lbl.size() == p.size() || std::isupper(static_cast<unsigned char>(lbl[p.size()]))) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::string objc_selector_to_swift_name(const std::string& first_part) {
@@ -496,141 +579,543 @@ std::string emit_objc_bridging_proxies(const std::vector<ObjCInterface>& ifaces)
     return out;
 }
 
-SwiftObjCExport emit_swift_objc_exports(const std::vector<SourceFile>& files) {
+SwiftObjCExport emit_swift_objc_exports(
+    const std::vector<SourceFile>& files,
+    const std::unordered_map<std::string, std::string>* objc_value_types,
+    const std::string* extra_header_decls,
+    const std::unordered_set<std::string>* objc_known_classes) {
     SwiftObjCExport res;
     std::string cpp;
-    std::string hdr = "#pragma once\n#import <Foundation/Foundation.h>\n\n";
+    std::string hdr_body;
+    std::unordered_set<std::string> used_headers;
+    std::string& hdr = hdr_body;
+
+    auto get_objc_explicit = [&](const Decl& decl) -> std::string {
+        for (const auto& a : decl.attrs) {
+            if (a.name == "objc" && !a.raw_args.empty()) {
+                std::string s = trim(a.raw_args);
+                if (!s.empty() && s.front() == '(' && s.back() == ')') s = trim(s.substr(1, s.size() - 2));
+                if (!s.empty()) return s;
+            }
+        }
+        return {};
+    };
+    auto get_objc_name = [&](const Decl& decl) -> std::string {
+        std::string e = get_objc_explicit(decl);
+        return e.empty() ? decl.name : e;
+    };
+
+    // Pre-scan all `@objc enum` names (including nested and `#if` branches) mapping Swift name -> Obj-C name
+    std::unordered_map<std::string, std::string> objc_enums;
+    auto collect_enums = [&](auto&& self, const Decl* d) -> void {
+        if (!d) return;
+        if (d->kind == Decl::Kind::IfConfig) {
+            for (const auto& br : d->if_config_branches) {
+                for (const auto& md : br.decls) self(self, md.get());
+            }
+            return;
+        }
+        if (d->kind == Decl::Kind::Enum && has_attr(*d, "objc")) {
+            std::string oname = get_objc_name(*d);
+            objc_enums[d->name] = oname;
+            objc_enums[oname] = oname;
+        }
+        for (const auto& m : d->members) {
+            if (m && (m->kind == Decl::Kind::Enum || m->kind == Decl::Kind::Class ||
+                      m->kind == Decl::Kind::Struct || m->kind == Decl::Kind::Extension ||
+                      m->kind == Decl::Kind::IfConfig)) {
+                self(self, m.get());
+            }
+        }
+    };
+    for (const auto& sf : files) {
+        for (const auto& d : sf.decls) collect_enums(collect_enums, d.get());
+    }
+
+    auto emit_method_header = [&](const Decl* m, bool is_static, const BridgedType& ret, std::string& out_sel) {
+        const std::string exp = get_objc_explicit(*m);
+        hdr += is_static ? "+ (" : "- (";
+        hdr += ret.objc_decl + ")";
+        if (!exp.empty()) {
+            out_sel = exp;
+            if (!exp.contains(':')) {
+                hdr += exp + ";\n";
+            } else {
+                std::size_t pos = 0;
+                std::size_t pi = 0;
+                while (pos < exp.size()) {
+                    std::size_t col = exp.find(':', pos);
+                    if (col == std::string::npos) break;
+                    std::string part = exp.substr(pos, col - pos);
+                    if (pi > 0) hdr += ' ';
+                    std::string pt_decl = "id";
+                    std::string pname = "_a" + std::to_string(pi);
+                    if (pi < m->params.size()) {
+                        pt_decl = map_swift_type_to_bridged(m->params[pi].type.get(), &objc_enums, objc_value_types, &used_headers).objc_decl;
+                        if (!m->params[pi].name.empty()) pname = m->params[pi].name;
+                    }
+                    hdr += part + ":(" + pt_decl + ")" + pname;
+                    pos = col + 1;
+                    ++pi;
+                }
+                hdr += ";\n";
+            }
+            return;
+        }
+        if (m->params.empty()) {
+            out_sel = m->name;
+            hdr += m->name + ";\n";
+            return;
+        }
+        for (std::size_t i = 0; i < m->params.size(); ++i) {
+            const auto& p = m->params[i];
+            const BridgedType pt = map_swift_type_to_bridged(p.type.get(), &objc_enums, objc_value_types, &used_headers);
+            const std::string lbl = p.label.empty() ? p.name : p.label;
+            if (i == 0) {
+                std::string p0;
+                if (lbl == "_") {
+                    p0 = m->name;
+                } else if (starts_with_objc_preposition(lbl)) {
+                    p0 = m->name + capitalize_first(lbl);
+                } else {
+                    p0 = m->name + "With" + capitalize_first(lbl);
+                }
+                out_sel += p0 + ":";
+                hdr += p0 + ":(" + pt.objc_decl + ")" + p.name;
+            } else {
+                std::string pk = (lbl == "_") ? p.name : lbl;
+                out_sel += pk + ":";
+                hdr += " " + pk + ":(" + pt.objc_decl + ")" + p.name;
+            }
+        }
+        hdr += ";\n";
+    };
+
+    // Pre-scan all Swift classes that are Obj-C-visible (explicit `@objc` OR transitively inherit from an Obj-C class like NSObject/NSView/etc.)
+    std::unordered_set<std::string> swift_objc_classes;
+    std::unordered_map<std::string, std::string> swift_class_objc_names;
+    auto is_likely_objc_base = [&](const std::string& b) -> bool {
+        if (b == "NSObject") return true;
+        if (objc_known_classes && objc_known_classes->contains(b)) return true;
+        if (b.size() >= 3 && std::isupper(static_cast<unsigned char>(b[2]))) {
+            if (b.starts_with("NS") || b.starts_with("UI") || b.starts_with("WK") ||
+                b.starts_with("CA") || b.starts_with("MK") || b.starts_with("AV") ||
+                b.starts_with("SK") || b.starts_with("CN") || b.starts_with("CL") ||
+                b.starts_with("UN") || b.starts_with("MT") || b.starts_with("CT")) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<const Decl*> all_classes;
+    auto collect_classes = [&](auto&& self, const Decl* d) -> void {
+        if (!d) return;
+        if (d->kind == Decl::Kind::IfConfig) {
+            for (const auto& br : d->if_config_branches) {
+                for (const auto& md : br.decls) self(self, md.get());
+            }
+            return;
+        }
+        if (d->kind == Decl::Kind::Class) all_classes.push_back(d);
+        for (const auto& m : d->members) {
+            if (m && (m->kind == Decl::Kind::Class || m->kind == Decl::Kind::Struct ||
+                      m->kind == Decl::Kind::Extension || m->kind == Decl::Kind::IfConfig)) {
+                self(self, m.get());
+            }
+        }
+    };
+    for (const auto& sf : files) {
+        for (const auto& d : sf.decls) collect_classes(collect_classes, d.get());
+    }
+    for (const Decl* c : all_classes) {
+        if (has_attr(*c, "objc")) {
+            swift_objc_classes.insert(c->name);
+            continue;
+        }
+        for (const auto& inh : c->inheritance) {
+            if (inh && inh->kind == TypeRef::Kind::Named && is_likely_objc_base(inh->name)) {
+                swift_objc_classes.insert(c->name);
+                break;
+            }
+        }
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const Decl* c : all_classes) {
+            if (swift_objc_classes.contains(c->name)) continue;
+            for (const auto& inh : c->inheritance) {
+                if (inh && inh->kind == TypeRef::Kind::Named && swift_objc_classes.contains(inh->name)) {
+                    swift_objc_classes.insert(c->name);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    for (const Decl* c : all_classes) {
+        if (swift_objc_classes.contains(c->name)) {
+            swift_class_objc_names[c->name] = get_objc_name(*c);
+        }
+    }
+
+    std::size_t ext_serial = 0;
+    auto process_decl = [&](auto&& self, const Decl* d) -> void {
+        if (!d) return;
+        if (d->kind == Decl::Kind::IfConfig) {
+            for (const auto& br : d->if_config_branches) {
+                for (const auto& md : br.decls) self(self, md.get());
+            }
+            return;
+        }
+        const bool is_objc_decl = has_attr(*d, "objc");
+        if (d->kind == Decl::Kind::Enum && is_objc_decl) {
+            res.has_exports = true;
+            std::string ename = get_objc_name(*d);
+            hdr += "typedef NS_ENUM(NSInteger, " + ename + ") {\n";
+            for (const auto& m : d->members) {
+                if (m && m->kind == Decl::Kind::EnumCase) {
+                    for (const auto& ci : m->enum_cases) {
+                        std::string cname = ename + capitalize_first(ci.name);
+                        hdr += "    " + cname + ",\n";
+                    }
+                }
+            }
+            hdr += "};\n\n";
+            return;
+        }
+        if (d->kind == Decl::Kind::Protocol && is_objc_decl) {
+            res.has_exports = true;
+            std::string pname = get_objc_name(*d);
+            std::string inh_list;
+            for (const auto& inh : d->inheritance) {
+                if (inh && inh->kind == TypeRef::Kind::Named && !inh->name.empty()) {
+                    if (inh->name == "AnyObject" || inh->name == "Sendable" || inh->name == "Hashable" ||
+                        inh->name == "Equatable" || inh->name == "Codable" || inh->name == "Encodable" ||
+                        inh->name == "Decodable" || inh->name == "CustomStringConvertible" ||
+                        inh->name == "CustomDebugStringConvertible" || inh->name == "Identifiable") continue;
+                    if (!inh_list.empty()) inh_list += ", ";
+                    std::string iname = inh->name;
+                    if (iname.size() > 8 && iname.ends_with("Protocol")) {
+                        std::string base = iname.substr(0, iname.size() - 8);
+                        if (base == "NSObject" || (objc_known_classes && objc_known_classes->contains(base))) {
+                            iname = std::move(base);
+                        }
+                    }
+                    inh_list += iname;
+                }
+            }
+            if (inh_list.empty()) inh_list = "NSObject";
+            hdr += "@protocol " + pname + " <" + inh_list + ">\n";
+            for (const auto& m : d->members) {
+                if (!m) continue;
+                if (m->kind == Decl::Kind::Var) {
+                    const std::string exp = get_objc_explicit(*m);
+                    for (const auto& b : m->bindings) {
+                        if (b.name.empty() || !b.type) continue;
+                        const BridgedType pt = map_swift_type_to_bridged(b.type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names);
+                        if (!pt.is_void) {
+                            hdr += "@property (nonatomic) " + pt.objc_decl + " " + (exp.empty() ? b.name : exp) + ";\n";
+                        }
+                    }
+                } else if (m->kind == Decl::Kind::Func) {
+                    const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
+                    const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names);
+                    std::string sel;
+                    emit_method_header(m.get(), is_static, ret, sel);
+                }
+            }
+            hdr += "@end\n\n";
+            return;
+        }
+        if (d->kind == Decl::Kind::Struct) {
+            for (const auto& m : d->members) {
+                if (m && (m->kind == Decl::Kind::Enum || m->kind == Decl::Kind::Class ||
+                          m->kind == Decl::Kind::Protocol || m->kind == Decl::Kind::Struct)) {
+                    self(self, m.get());
+                }
+            }
+            return;
+        }
+        if (d->kind == Decl::Kind::Extension) {
+            for (const auto& m : d->members) {
+                if (m && (m->kind == Decl::Kind::Enum || m->kind == Decl::Kind::Class ||
+                          m->kind == Decl::Kind::Protocol || m->kind == Decl::Kind::Struct)) {
+                    self(self, m.get());
+                }
+            }
+            // Export `@objc` methods and properties from `extension Cls { ... }` into `*-Swift.h`
+            const bool ext_is_objc = is_objc_decl;
+            std::vector<const Decl*> ext_methods;
+            std::vector<const Decl*> ext_vars;
+            for (const auto& m : d->members) {
+                if (!m) continue;
+                if (m->kind == Decl::Kind::Func && (ext_is_objc || has_attr(*m, "objc"))) ext_methods.push_back(m.get());
+                else if (m->kind == Decl::Kind::Var && (ext_is_objc || has_attr(*m, "objc"))) ext_vars.push_back(m.get());
+            }
+            if (!d->name.empty() && (!ext_methods.empty() || !ext_vars.empty())) {
+                res.has_exports = true;
+                hdr += "@interface " + d->name + " (SwiftExt" + std::to_string(++ext_serial) + ")\n";
+                for (const Decl* v : ext_vars) {
+                    const std::string exp = get_objc_explicit(*v);
+                    const bool is_static = v->is_static || v->is_class_member || has_mod(*v, "static") || has_mod(*v, "class");
+                    for (const auto& b : v->bindings) {
+                        if (b.name.empty()) continue;
+                        std::string pdecl = "id";
+                        if (b.type) {
+                            pdecl = map_swift_type_to_bridged(b.type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names).objc_decl;
+                        } else if (b.init) {
+                            if (b.init->kind == Expr::Kind::BoolLit) pdecl = "BOOL";
+                            else if (b.init->kind == Expr::Kind::IntLit) pdecl = "NSInteger";
+                            else if (b.init->kind == Expr::Kind::FloatLit) pdecl = "double";
+                            else if (b.init->kind == Expr::Kind::StringLit) pdecl = "NSString *";
+                            else if (b.init->kind == Expr::Kind::Call && b.init->lhs && b.init->lhs->kind == Expr::Kind::Ident) {
+                                const std::string& cn = b.init->lhs->text;
+                                if (cn == "CGFloat" || cn == "Double" || cn == "TimeInterval" || cn == "NSTimeInterval") pdecl = "double";
+                                else if (cn == "Float") pdecl = "float";
+                                else if (cn == "Int" || cn == "Int64" || cn == "NSInteger") pdecl = "NSInteger";
+                                else if (cn == "UInt" || cn == "UInt64" || cn == "NSUInteger") pdecl = "NSUInteger";
+                                else if (cn == "Int32" || cn == "CInt") pdecl = "int";
+                                else if (cn == "UInt32") pdecl = "uint32_t";
+                                else if (cn == "Bool") pdecl = "BOOL";
+                                else if (cn == "String") pdecl = "NSString *";
+                                else if (cn == "NSRect" || cn == "CGRect") pdecl = "CGRect";
+                                else if (cn == "NSSize" || cn == "CGSize") pdecl = "CGSize";
+                                else if (cn == "NSPoint" || cn == "CGPoint") pdecl = "CGPoint";
+                                else if (objc_enums.contains(cn)) pdecl = objc_enums[cn];
+                                else if (objc_value_types && objc_value_types->contains(cn)) {
+                                    if (!objc_value_types->at(cn).empty()) used_headers.insert(objc_value_types->at(cn));
+                                    pdecl = cn;
+                                }
+                                else if (swift_class_objc_names.contains(cn) && swift_objc_classes.contains(cn)) pdecl = swift_class_objc_names[cn] + " *";
+                                else if (objc_known_classes && objc_known_classes->contains(cn)) pdecl = cn + " *";
+                            } else if (b.init->kind == Expr::Kind::Member && b.init->lhs && b.init->lhs->kind == Expr::Kind::Ident) {
+                                const std::string& bn = b.init->lhs->text;
+                                if (bn == "NSRect" || bn == "CGRect") pdecl = "CGRect";
+                                else if (bn == "NSSize" || bn == "CGSize") pdecl = "CGSize";
+                                else if (bn == "NSPoint" || bn == "CGPoint") pdecl = "CGPoint";
+                                else if (objc_enums.contains(bn)) pdecl = objc_enums[bn];
+                                else if (objc_value_types && objc_value_types->contains(bn)) {
+                                    if (!objc_value_types->at(bn).empty()) used_headers.insert(objc_value_types->at(bn));
+                                    pdecl = bn;
+                                }
+                            } else if (b.init->kind == Expr::Kind::Ident) {
+                                if (b.init->text == "NSZeroRect" || b.init->text == "CGRectZero") pdecl = "CGRect";
+                                else if (b.init->text == "NSZeroSize" || b.init->text == "CGSizeZero") pdecl = "CGSize";
+                                else if (b.init->text == "NSZeroPoint" || b.init->text == "CGPointZero") pdecl = "CGPoint";
+                            }
+                        }
+                        if (pdecl != "void") {
+                            hdr += is_static ? "@property (class, nonatomic) " : "@property (nonatomic) ";
+                            hdr += pdecl + " " + (exp.empty() ? b.name : exp) + ";\n";
+                        }
+                    }
+                }
+                for (const Decl* m : ext_methods) {
+                    const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
+                    const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names);
+                    std::string sel;
+                    emit_method_header(m, is_static, ret, sel);
+                }
+                hdr += "@end\n\n";
+            }
+            return;
+        }
+        if (d->kind != Decl::Kind::Class) return;
+        // Also export nested `@objc` enums/classes/protocols declared inside a class
+        for (const auto& m : d->members) {
+            if (m && (m->kind == Decl::Kind::Enum || m->kind == Decl::Kind::Class ||
+                      m->kind == Decl::Kind::Protocol || m->kind == Decl::Kind::Struct)) {
+                self(self, m.get());
+            }
+        }
+        const bool class_is_objc = is_objc_decl || swift_objc_classes.contains(d->name);
+        std::vector<const Decl*> exported_methods;
+        for (const auto& m : d->members) {
+            if (!m || m->kind != Decl::Kind::Func) continue;
+            if (is_objc_decl || has_attr(*m, "objc")) {
+                exported_methods.push_back(m.get());
+            }
+        }
+        if (!class_is_objc && exported_methods.empty()) return;
+
+        res.has_exports = true;
+        const std::string objc_cls_name = get_objc_name(*d);
+        std::string super_objc = "NSObject";
+        for (const auto& inh : d->inheritance) {
+            if (inh && inh->kind == TypeRef::Kind::Named) {
+                if (auto sit = swift_class_objc_names.find(inh->name);
+                    sit != swift_class_objc_names.end() && swift_objc_classes.contains(inh->name)) {
+                    super_objc = sit->second;
+                    break;
+                }
+                if (is_likely_objc_base(inh->name)) {
+                    super_objc = inh->name;
+                    break;
+                }
+            }
+        }
+        hdr += "@interface " + objc_cls_name + " : " + super_objc + "\n";
+
+        // Export `@objc` stored/computed properties into the Obj-C header
+        for (const auto& m : d->members) {
+            if (!m || m->kind != Decl::Kind::Var) continue;
+            if (!is_objc_decl && !has_attr(*m, "objc")) continue;
+            const std::string exp = get_objc_explicit(*m);
+            const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
+            for (const auto& b : m->bindings) {
+                if (b.name.empty()) continue;
+                std::string pdecl = "id";
+                if (b.type) {
+                    pdecl = map_swift_type_to_bridged(b.type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names).objc_decl;
+                } else if (b.init) {
+                    if (b.init->kind == Expr::Kind::BoolLit) pdecl = "BOOL";
+                    else if (b.init->kind == Expr::Kind::IntLit) pdecl = "NSInteger";
+                    else if (b.init->kind == Expr::Kind::FloatLit) pdecl = "double";
+                    else if (b.init->kind == Expr::Kind::StringLit) pdecl = "NSString *";
+                    else if (b.init->kind == Expr::Kind::Call && b.init->lhs && b.init->lhs->kind == Expr::Kind::Ident) {
+                        const std::string& cn = b.init->lhs->text;
+                        if (cn == "CGFloat" || cn == "Double" || cn == "TimeInterval" || cn == "NSTimeInterval") pdecl = "double";
+                        else if (cn == "Float") pdecl = "float";
+                        else if (cn == "Int" || cn == "Int64" || cn == "NSInteger") pdecl = "NSInteger";
+                        else if (cn == "UInt" || cn == "UInt64" || cn == "NSUInteger") pdecl = "NSUInteger";
+                        else if (cn == "Int32" || cn == "CInt") pdecl = "int";
+                        else if (cn == "UInt32") pdecl = "uint32_t";
+                        else if (cn == "Bool") pdecl = "BOOL";
+                        else if (cn == "String") pdecl = "NSString *";
+                        else if (cn == "NSRect" || cn == "CGRect") pdecl = "CGRect";
+                        else if (cn == "NSSize" || cn == "CGSize") pdecl = "CGSize";
+                        else if (cn == "NSPoint" || cn == "CGPoint") pdecl = "CGPoint";
+                        else if (objc_enums.contains(cn)) pdecl = objc_enums[cn];
+                        else if (objc_value_types && objc_value_types->contains(cn)) {
+                            if (!objc_value_types->at(cn).empty()) used_headers.insert(objc_value_types->at(cn));
+                            pdecl = cn;
+                        }
+                        else if (swift_class_objc_names.contains(cn) && swift_objc_classes.contains(cn)) pdecl = swift_class_objc_names[cn] + " *";
+                        else if (objc_known_classes && objc_known_classes->contains(cn)) pdecl = cn + " *";
+                    } else if (b.init->kind == Expr::Kind::Member && b.init->lhs && b.init->lhs->kind == Expr::Kind::Ident) {
+                        const std::string& bn = b.init->lhs->text;
+                        if (bn == "NSRect" || bn == "CGRect") pdecl = "CGRect";
+                        else if (bn == "NSSize" || bn == "CGSize") pdecl = "CGSize";
+                        else if (bn == "NSPoint" || bn == "CGPoint") pdecl = "CGPoint";
+                        else if (objc_enums.contains(bn)) pdecl = objc_enums[bn];
+                        else if (objc_value_types && objc_value_types->contains(bn)) {
+                            if (!objc_value_types->at(bn).empty()) used_headers.insert(objc_value_types->at(bn));
+                            pdecl = bn;
+                        }
+                    } else if (b.init->kind == Expr::Kind::Ident) {
+                        if (b.init->text == "NSZeroRect" || b.init->text == "CGRectZero") pdecl = "CGRect";
+                        else if (b.init->text == "NSZeroSize" || b.init->text == "CGSizeZero") pdecl = "CGSize";
+                        else if (b.init->text == "NSZeroPoint" || b.init->text == "CGPointZero") pdecl = "CGPoint";
+                    }
+                }
+                if (pdecl != "void") {
+                    hdr += is_static ? "@property (class, nonatomic) " : "@property (nonatomic) ";
+                    hdr += pdecl + " " + (exp.empty() ? b.name : exp) + ";\n";
+                }
+            }
+        }
+
+        struct RegEntry {
+            bool is_class;
+            std::string sel;
+            std::string imp_name;
+        };
+        std::vector<RegEntry> regs;
+
+        for (const Decl* m : exported_methods) {
+            const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
+            const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names);
+
+            std::string sel;
+            emit_method_header(m, is_static, ret, sel);
+
+            // Emit C-ABI IMP trampoline
+            const std::string imp_name = "__ftlc_swift_imp_" + d->name + "_" + sanitize_sel_ident(sel);
+            cpp += "extern \"C\" __attribute__((noinline)) " + ret.objc_abi + " " + imp_name + "(::ftlc_objc::id, ::ftlc_objc::SEL";
+            std::string dummy_args = "reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
+            for (std::size_t i = 0; i < m->params.size(); ++i) {
+                const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums);
+                cpp += ", " + pt.objc_abi + " _p" + std::to_string(i);
+                if (pt.objc_abi == "::ftlc_objc::id" || pt.objc_abi.ends_with("*")) {
+                    dummy_args += ", reinterpret_cast<" + pt.objc_abi + ">(_v)";
+                } else {
+                    dummy_args += ", static_cast<" + pt.objc_abi + ">(_v)";
+                }
+            }
+            cpp += ") {\n";
+
+            std::string args_str;
+            for (std::size_t i = 0; i < m->params.size(); ++i) {
+                if (i > 0) args_str += ", ";
+                const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums);
+                args_str += "::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(_p" + std::to_string(i) + ")";
+            }
+
+            std::string call;
+            if (is_static) {
+                call = d->name + "::" + m->name + "(" + args_str + ")";
+            } else {
+                cpp += "    " + d->name + " _inst{};\n";
+                call = "_inst." + m->name + "(" + args_str + ")";
+            }
+
+            if (ret.is_void) {
+                cpp += "    " + call + ";\n";
+            } else {
+                cpp += "    auto _res = " + call + ";\n";
+                cpp += "    return ::ftlc_bridge::to_objc(_res);\n";
+            }
+            cpp += "}\n";
+            cpp += (ret.is_void ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_") +
+                   imp_name + ", " + imp_name + "(" + dummy_args + "))\n";
+
+            regs.push_back(RegEntry{is_static, sel, imp_name});
+        }
+
+        hdr += "@end\n\n";
+
+        cpp += "static const int __ftlc_swift_reg_" + d->name + "_init = []() -> int {\n";
+        cpp += "    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + d->name + "\", \"NSObject\");\n";
+        for (const auto& r : regs) {
+            cpp += r.is_class ? "    ::ftlc_objc::add_class_method(_c, \""
+                              : "    ::ftlc_objc::add_method(_c, \"";
+            cpp += r.sel + "\", __ftlc_np_" + r.imp_name + "());\n";
+        }
+        cpp += "    ::ftlc_objc::register_class(_c);\n";
+        cpp += "    return 1;\n}();\n\n";
+    };
 
     for (const auto& sf : files) {
         for (const auto& d : sf.decls) {
-            if (!d || d->kind != Decl::Kind::Class) continue;
-            const bool class_is_objc = has_attr(*d, "objc");
-            std::vector<const Decl*> exported_methods;
-            for (const auto& m : d->members) {
-                if (!m || m->kind != Decl::Kind::Func) continue;
-                if (class_is_objc || has_attr(*m, "objc")) {
-                    exported_methods.push_back(m.get());
-                }
-            }
-            if (!class_is_objc && exported_methods.empty()) continue;
-
-            res.has_exports = true;
-            hdr += "@interface " + d->name + " : NSObject\n";
-
-            struct RegEntry {
-                bool is_class;
-                std::string sel;
-                std::string imp_name;
-            };
-            std::vector<RegEntry> regs;
-
-            for (const Decl* m : exported_methods) {
-                const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
-                const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get());
-
-                // Build Obj-C selector from Swift method name + param labels
-                std::string sel;
-                if (m->params.empty()) {
-                    sel = m->name;
-                } else {
-                    for (std::size_t i = 0; i < m->params.size(); ++i) {
-                        const auto& p = m->params[i];
-                        const std::string lbl = p.label.empty() ? p.name : p.label;
-                        if (i == 0) {
-                            if (lbl == "_") {
-                                sel += m->name + ":";
-                            } else {
-                                sel += m->name + "With" + capitalize_first(lbl) + ":";
-                            }
-                        } else {
-                            sel += (lbl == "_" ? p.name : lbl) + ":";
-                        }
-                    }
-                }
-
-                // Emit Obj-C header declaration
-                hdr += is_static ? "+ (" : "- (";
-                hdr += ret.objc_decl + ")";
-                if (m->params.empty()) {
-                    hdr += m->name + ";\n";
-                } else {
-                    for (std::size_t i = 0; i < m->params.size(); ++i) {
-                        const auto& p = m->params[i];
-                        const BridgedType pt = map_swift_type_to_bridged(p.type.get());
-                        const std::string lbl = p.label.empty() ? p.name : p.label;
-                        if (i == 0) {
-                            if (lbl == "_") {
-                                hdr += m->name + ":(" + pt.objc_decl + ")" + p.name;
-                            } else {
-                                hdr += m->name + "With" + capitalize_first(lbl) + ":(" + pt.objc_decl + ")" + p.name;
-                            }
-                        } else {
-                            hdr += " " + (lbl == "_" ? p.name : lbl) + ":(" + pt.objc_decl + ")" + p.name;
-                        }
-                    }
-                    hdr += ";\n";
-                }
-
-                // Emit C-ABI IMP trampoline
-                const std::string imp_name = "__ftlc_swift_imp_" + d->name + "_" + sanitize_sel_ident(sel);
-                cpp += "extern \"C\" __attribute__((noinline)) " + ret.objc_abi + " " + imp_name + "(::ftlc_objc::id, ::ftlc_objc::SEL";
-                std::string dummy_args = "reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
-                for (std::size_t i = 0; i < m->params.size(); ++i) {
-                    const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get());
-                    cpp += ", " + pt.objc_abi + " _p" + std::to_string(i);
-                    if (pt.objc_abi == "::ftlc_objc::id" || pt.objc_abi.ends_with("*")) {
-                        dummy_args += ", reinterpret_cast<" + pt.objc_abi + ">(_v)";
-                    } else {
-                        dummy_args += ", static_cast<" + pt.objc_abi + ">(_v)";
-                    }
-                }
-                cpp += ") {\n";
-
-                std::string args_str;
-                for (std::size_t i = 0; i < m->params.size(); ++i) {
-                    if (i > 0) args_str += ", ";
-                    const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get());
-                    args_str += "::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(_p" + std::to_string(i) + ")";
-                }
-
-                std::string call;
-                if (is_static) {
-                    call = d->name + "::" + m->name + "(" + args_str + ")";
-                } else {
-                    cpp += "    " + d->name + " _inst{};\n";
-                    call = "_inst." + m->name + "(" + args_str + ")";
-                }
-
-                if (ret.is_void) {
-                    cpp += "    " + call + ";\n";
-                } else {
-                    cpp += "    auto _res = " + call + ";\n";
-                    cpp += "    return ::ftlc_bridge::to_objc(_res);\n";
-                }
-                cpp += "}\n";
-                cpp += (ret.is_void ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_") +
-                       imp_name + ", " + imp_name + "(" + dummy_args + "))\n";
-
-                regs.push_back(RegEntry{is_static, sel, imp_name});
-            }
-
-            hdr += "@end\n\n";
-
-            cpp += "static const int __ftlc_swift_reg_" + d->name + "_init = []() -> int {\n";
-            cpp += "    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + d->name + "\", \"NSObject\");\n";
-            for (const auto& r : regs) {
-                cpp += r.is_class ? "    ::ftlc_objc::add_class_method(_c, \""
-                                  : "    ::ftlc_objc::add_method(_c, \"";
-                cpp += r.sel + "\", __ftlc_np_" + r.imp_name + "());\n";
-            }
-            cpp += "    ::ftlc_objc::register_class(_c);\n";
-            cpp += "    return 1;\n}();\n\n";
+            process_decl(process_decl, d.get());
         }
     }
 
     if (res.has_exports) {
         res.cpp_registration = "#include \"ftlc_bridge.hpp\"\n\n" + cpp;
-        res.objc_header = hdr;
+        std::string hdr_top = "#pragma once\n#import <Foundation/Foundation.h>\n";
+        std::vector<std::string> sorted_hdrs(used_headers.begin(), used_headers.end());
+        std::sort(sorted_hdrs.begin(), sorted_hdrs.end());
+        for (const auto& h : sorted_hdrs) {
+            hdr_top += "#import \"" + h + "\"\n";
+        }
+        if (extra_header_decls && !extra_header_decls->empty()) {
+            hdr_top += *extra_header_decls;
+        }
+        std::vector<std::string> fwd_swift_cls;
+        for (const auto& sc : swift_objc_classes) {
+            if (auto it = swift_class_objc_names.find(sc); it != swift_class_objc_names.end()) {
+                fwd_swift_cls.push_back(it->second);
+            }
+        }
+        std::sort(fwd_swift_cls.begin(), fwd_swift_cls.end());
+        fwd_swift_cls.erase(std::unique(fwd_swift_cls.begin(), fwd_swift_cls.end()), fwd_swift_cls.end());
+        for (const auto& cn : fwd_swift_cls) {
+            hdr_top += "@class " + cn + ";\n";
+        }
+        hdr_top += "\n";
+        res.objc_header = hdr_top + hdr_body;
     }
     return res;
 }

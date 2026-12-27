@@ -3,6 +3,8 @@
 #include "ast.hpp"
 
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace swift2ftlc {
@@ -42,6 +44,10 @@ struct SwiftObjCExport {
     bool has_exports = false;
 };
 
-SwiftObjCExport emit_swift_objc_exports(const std::vector<SourceFile>& files);
+SwiftObjCExport emit_swift_objc_exports(
+    const std::vector<SourceFile>& files,
+    const std::unordered_map<std::string, std::string>* objc_value_types = nullptr,
+    const std::string* extra_header_decls = nullptr,
+    const std::unordered_set<std::string>* objc_known_classes = nullptr);
 
 }  // namespace swift2ftlc
