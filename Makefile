@@ -6,9 +6,9 @@ SWIFTC ?= swiftc
 SWIFTFLAGS ?= -O -module-cache-path $(BUILD)/module-cache
 BUILD ?= build
 
-.PHONY: all swift2ftlc ftlc-bind container test bench clean
+.PHONY: all swift2ftlc objc2ftlc ftlc-bind container test test-objc bench clean
 
-all: $(BUILD)/swift2ftlc $(BUILD)/ftlc-bind
+all: $(BUILD)/swift2ftlc $(BUILD)/objc2ftlc $(BUILD)/ftlc-bind
 
 CONTAINER_SRC ?= $(HOME)/src/container
 CONTAINER_REL ?= 1.0.0-4-gc8b4fd7
@@ -48,6 +48,31 @@ $(BUILD)/swift2ftlc: $(SWIFT2FTLC_OBJS)
 	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $(SWIFT2FTLC_OBJS) -o $@
 
 swift2ftlc: $(BUILD)/swift2ftlc
+
+$(BUILD)/objc2ftlc: src/objc2ftlc.cpp | $(BUILD)
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@
+
+objc2ftlc: $(BUILD)/objc2ftlc
+
+$(BUILD)/hello_objc: examples/objc/hello_objc.cpp include/ftlc_objc.hpp include/ftlc_bind.hpp $(BUILD)/ftlc-bind | $(BUILD)
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@
+	$(FTLC_BIND) $@
+
+$(BUILD)/hello_m: examples/objc/hello.m $(BUILD)/objc2ftlc $(BUILD)/ftlc-bind include/ftlc_objc.hpp include/ftlc_bind.hpp | $(BUILD)
+	$(BUILD)/objc2ftlc -o $(BUILD)/hello_m.cpp $<
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $(BUILD)/hello_m.cpp -o $@
+	$(FTLC_BIND) $@
+
+$(BUILD)/mkfont: examples/objc/mkfont.cpp include/ftlc_bind.hpp $(BUILD)/ftlc-bind | $(BUILD)
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@
+	$(FTLC_BIND) $@
+
+test-objc: $(BUILD)/hello_objc $(BUILD)/hello_m $(BUILD)/mkfont
+	codesign -v --strict $(BUILD)/hello_objc
+	codesign -v --strict $(BUILD)/hello_m
+	codesign -v --strict $(BUILD)/mkfont
+	$(BUILD)/hello_objc
+	$(BUILD)/hello_m
 
 $(BUILD)/libswiftbridge.dylib: swift/bridge.swift include/swift_bridge.h | $(BUILD)
 	$(SWIFTC) $(SWIFTFLAGS) -emit-library \
