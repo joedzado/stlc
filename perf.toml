@@ -1,0 +1,18 @@
+build    = "make -j build/swift2ftlc build/container"
+parity   = "bash bench/parity.sh"
+runs     = 7
+warmup   = 1
+noise    = 0.05
+target   = 10
+rounds   = 10
+frozen   = ["bench/parity.sh"]
+snapshot = ["build/swift2ftlc", "build/container"]
+
+[bench.transpile_296]
+cmd = "sh -c 'for i in 1 2 3 4 5; do rm -rf /tmp/ftlc_b && mkdir -p /tmp/ftlc_b && ./build/swift2ftlc --batch-dir /Users/joedzado/src/container/Sources --out-dir /tmp/ftlc_b; done'"
+
+[bench.parse_395]
+cmd = "sh -c 'files=$(fd -e swift . /Users/joedzado/src/container/Sources /Users/joedzado/src/container/Tests); for i in 1 2 3 4 5; do ./build/swift2ftlc --parse-only $files >/dev/null; done'"
+
+[bench.cold_container]
+cmd = "sh -c 'for i in 1 2; do FTLC_CACHE=0 ftlc -Os -Iinclude -Ibuild/mods -I/Users/joedzado/ftlc-objc/include -I/Users/joedzado/src/container/Sources/CVersion/include src/container_main.cpp build/CVersion.o -o /tmp/ftlc_b_container 2>/dev/null && /Users/joedzado/ftlc-objc/build/ftlc-bind /tmp/ftlc_b_container --entitlements /Users/joedzado/src/container/signing/container-runtime-linux.entitlements; done'"
