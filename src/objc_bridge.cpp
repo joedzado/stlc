@@ -69,7 +69,8 @@ BridgedType map_objc_to_bridged(const std::string& raw_in) {
     if (compact == "NSString*" || compact == "NSMutableString*") {
         return {"std::string", "::ftlc_objc::id", "NSString *", false};
     }
-    if (compact == "NSArray*" || compact == "NSMutableArray*") {
+    if (compact == "NSArray*" || compact == "NSMutableArray*" ||
+        compact.starts_with("NSArray<") || compact.starts_with("NSMutableArray<")) {
         return {"::swiftrt::Array<std::string>", "::ftlc_objc::id", "NSArray *", false};
     }
     if (compact == "NSInteger" || compact == "long" || compact == "int64_t" || compact == "int") {
@@ -87,17 +88,28 @@ BridgedType map_objc_to_bridged(const std::string& raw_in) {
     if (compact == "float") {
         return {"float", "float", "float", false};
     }
+    if (!compact.contains('*') && compact != "id" && compact != "instancetype" && compact != "Class" && compact != "SEL") {
+        return {"int64_t", "long", "NSInteger", false};
+    }
     return {"::ftlc_objc::id", "::ftlc_objc::id", "id", false};
 }
 
 BridgedType map_swift_type_to_bridged(const TypeRef* tr) {
     if (!tr) return {"void", "void", "void", true};
+    if (tr->kind == TypeRef::Kind::Optional && tr->inner) {
+        BridgedType inner = map_swift_type_to_bridged(tr->inner.get());
+        return {"std::optional<" + inner.swift_cpp + ">", "::ftlc_objc::id", "id", false};
+    }
     if (tr->kind == TypeRef::Kind::Array) {
         return {"::swiftrt::Array<std::string>", "::ftlc_objc::id", "NSArray *", false};
+    }
+    if (tr->kind == TypeRef::Kind::Dict) {
+        return {"::swiftrt::Dict<std::string, std::string>", "::ftlc_objc::id", "NSDictionary *", false};
     }
     if (tr->kind == TypeRef::Kind::Named) {
         if (tr->name == "Void") return {"void", "void", "void", true};
         if (tr->name == "String") return {"std::string", "::ftlc_objc::id", "NSString *", false};
+        if (tr->name == "Data") return {"::swiftrt::Data", "::ftlc_objc::id", "NSData *", false};
         if (tr->name == "Int" || tr->name == "Int64" || tr->name == "Int32") {
             return {"int64_t", "long", "NSInteger", false};
         }
@@ -107,6 +119,7 @@ BridgedType map_swift_type_to_bridged(const TypeRef* tr) {
         if (tr->name == "Bool") return {"bool", "signed char", "BOOL", false};
         if (tr->name == "Double") return {"double", "double", "double", false};
         if (tr->name == "Float") return {"float", "float", "float", false};
+        return {tr->name, "::ftlc_objc::id", "id", false};
     }
     return {"::ftlc_objc::id", "::ftlc_objc::id", "id", false};
 }
@@ -213,10 +226,53 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
             }
         }
 
-        // Parse `- (Ret)...;` and `+ (Ret)...;` methods
+        // Parse `@property (...) Type name;`, `- (Ret)...;`, and `+ (Ret)...;`
         while (p < end_pos) {
             while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
             if (p >= end_pos) break;
+            if (src.compare(p, 9, "@property") == 0) {
+                p += 9;
+                while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+                if (p < end_pos && src[p] == '(') {
+                    int depth = 1;
+                    ++p;
+                    while (p < end_pos && depth > 0) {
+                        if (src[p] == '(') ++depth;
+                        else if (src[p] == ')') --depth;
+                        ++p;
+                    }
+                }
+                const std::size_t semi = src.find(';', p);
+                if (semi == std::string::npos || semi > end_pos) break;
+                std::string decl = trim(std::string_view(src).substr(p, semi - p));
+                // Strip trailing macros like GPB_DEPRECATED_MSG(...), NS_SWIFT_NAME(...), __attribute__((...))
+                if (const std::size_t lp = decl.find('('); lp != std::string::npos) {
+                    std::size_t cut = lp;
+                    while (cut > 0 && std::isspace(static_cast<unsigned char>(decl[cut - 1]))) --cut;
+                    while (cut > 0 && (std::isalnum(static_cast<unsigned char>(decl[cut - 1])) || decl[cut - 1] == '_')) --cut;
+                    decl = trim(std::string_view(decl).substr(0, cut));
+                }
+                // Extract last identifier as property name
+                std::size_t end_id = decl.size();
+                while (end_id > 0 && std::isspace(static_cast<unsigned char>(decl[end_id - 1]))) --end_id;
+                std::size_t start_id = end_id;
+                while (start_id > 0 && (std::isalnum(static_cast<unsigned char>(decl[start_id - 1])) || decl[start_id - 1] == '_')) {
+                    --start_id;
+                }
+                if (start_id < end_id) {
+                    std::string pname = decl.substr(start_id, end_id - start_id);
+                    std::string ptype = trim(std::string_view(decl).substr(0, start_id));
+                    bool dup = false;
+                    for (const auto& ep : iface.properties) {
+                        if (ep.name == pname) { dup = true; break; }
+                    }
+                    if (!dup && pname != "raw") {
+                        iface.properties.push_back(ObjCProperty{std::move(ptype), std::move(pname)});
+                    }
+                }
+                p = semi + 1;
+                continue;
+            }
             if (src[p] != '-' && src[p] != '+') {
                 while (p < end_pos && src[p] != '\n') ++p;
                 continue;
@@ -303,7 +359,73 @@ std::string emit_objc_bridging_proxies(const std::vector<ObjCInterface>& ifaces)
     std::string out;
     out += "#include \"ftlc_bridge.hpp\"\n\n";
 
+    std::vector<std::string> known_names;
+    known_names.reserve(ifaces.size());
     for (const auto& iface : ifaces) {
+        known_names.push_back(iface.name);
+        out += "struct " + iface.name + ";\n";
+    }
+    out += "\n";
+
+    auto is_known = [&](std::string_view n) {
+        for (const auto& k : known_names) {
+            if (k == n) return true;
+        }
+        return false;
+    };
+
+    auto extract_prop_iface = [&](const std::string& raw_type) -> std::string {
+        std::string c = strip_spaces(strip_objc_qualifiers(raw_type));
+        if (!c.empty() && c.back() == '*') {
+            std::string base = c.substr(0, c.size() - 1);
+            if (is_known(base)) return base;
+        }
+        return {};
+    };
+
+    auto extract_prop_array_elem = [&](const std::string& raw_type) -> std::string {
+        const std::size_t lt = raw_type.find('<');
+        const std::size_t gt = raw_type.find('>');
+        if (lt != std::string::npos && gt != std::string::npos && gt > lt + 1) {
+            std::string inner = strip_spaces(strip_objc_qualifiers(std::string_view(raw_type).substr(lt + 1, gt - lt - 1)));
+            if (!inner.empty() && inner.back() == '*') inner.pop_back();
+            if (is_known(inner)) return inner;
+        }
+        return {};
+    };
+
+    // Emit leaf interfaces before composite ones so typed Obj-C object properties resolve cleanly
+    std::vector<std::size_t> order;
+    std::vector<bool> emitted(ifaces.size(), false);
+    bool progress = true;
+    while (progress && order.size() < ifaces.size()) {
+        progress = false;
+        for (std::size_t idx = 0; idx < ifaces.size(); ++idx) {
+            if (emitted[idx]) continue;
+            bool ready = true;
+            for (const auto& prop : ifaces[idx].properties) {
+                const std::string dep = extract_prop_iface(prop.raw_type);
+                if (!dep.empty() && dep != ifaces[idx].name) {
+                    for (std::size_t j = 0; j < ifaces.size(); ++j) {
+                        if (ifaces[j].name == dep && !emitted[j]) { ready = false; break; }
+                    }
+                    if (!ready) break;
+                }
+            }
+            if (ready) {
+                emitted[idx] = true;
+                order.push_back(idx);
+                progress = true;
+            }
+        }
+    }
+    for (std::size_t idx = 0; idx < ifaces.size(); ++idx) {
+        if (!emitted[idx]) order.push_back(idx);
+    }
+
+    std::vector<bool> emitted_so_far(ifaces.size(), false);
+    for (std::size_t idx : order) {
+        const auto& iface = ifaces[idx];
         out += "struct " + iface.name + " : ::ftlc_bridge::ObjCObject {\n";
         out += "    " + iface.name + "() {\n";
         out += "        ::ftlc_objc::Class _c = ::ftlc_objc::get_class(\"" + iface.name + "\");\n";
@@ -311,6 +433,26 @@ std::string emit_objc_bridging_proxies(const std::vector<ObjCInterface>& ifaces)
         out += "        raw = ::ftlc_objc::msg_send<::ftlc_objc::id>(_a, FTLC_SEL(\"init\"));\n";
         out += "    }\n";
         out += "    explicit " + iface.name + "(::ftlc_objc::id r) : ::ftlc_bridge::ObjCObject(r) {}\n";
+
+        for (const auto& prop : iface.properties) {
+            const std::string arr_elem = extract_prop_array_elem(prop.raw_type);
+            if (!arr_elem.empty()) {
+                out += "    mutable ::swiftrt::Array<" + arr_elem + "> " + prop.name + "{};\n";
+                continue;
+            }
+            const std::string dep = extract_prop_iface(prop.raw_type);
+            bool dep_ready = false;
+            if (!dep.empty() && dep != iface.name) {
+                for (std::size_t j = 0; j < ifaces.size(); ++j) {
+                    if (ifaces[j].name == dep && emitted_so_far[j]) { dep_ready = true; break; }
+                }
+            }
+            if (dep_ready) {
+                out += "    mutable " + dep + " " + prop.name + "{};\n";
+            } else {
+                out += "    mutable ::swiftrt::Any " + prop.name + "{};\n";
+            }
+        }
 
         for (const auto& m : iface.methods) {
             const BridgedType ret = map_objc_to_bridged(m.ret_type);
@@ -349,6 +491,7 @@ std::string emit_objc_bridging_proxies(const std::vector<ObjCInterface>& ifaces)
             out += "    }\n";
         }
         out += "};\n\n";
+        emitted_so_far[idx] = true;
     }
     return out;
 }

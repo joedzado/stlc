@@ -1363,9 +1363,18 @@ struct Parser {
             } else if (match_kw("case")) {
                 while (!at_end() && peek().kind != TokenKind::Colon) {
                     const std::size_t before = pos;
-                    if (peek().is_kw("let") || peek().is_kw("var")) advance();
-                    auto pat = parse_expr(false);
-                    if (pat) sc.patterns.push_back(std::move(pat));
+                    if (match_kw("is")) {
+                        auto ty = parse_type();
+                        auto e = std::make_unique<Expr>();
+                        e->kind = Expr::Kind::Cast;
+                        e->text = "is";
+                        e->type_ref = std::move(ty);
+                        sc.patterns.push_back(std::move(e));
+                    } else {
+                        if (peek().is_kw("let") || peek().is_kw("var")) advance();
+                        auto pat = parse_expr(false);
+                        if (pat) sc.patterns.push_back(std::move(pat));
+                    }
                     if (match_kw("where")) {
                         sc.where_expr = parse_expr(true);
                     }
@@ -1385,7 +1394,8 @@ struct Parser {
                    !(peek().kind == TokenKind::At && peek(1).is_kw("unknown"))) {
                 if (peek().is_pound("#if") || peek().is_pound("#else") ||
                     peek().is_pound("#elseif") || peek().is_pound("#endif")) {
-                    break;
+                    parse_line_condition();
+                    continue;
                 }
                 skip_semicolons();
                 if (peek().kind == TokenKind::RBrace || peek().is_kw("case") ||
@@ -1856,10 +1866,13 @@ struct Parser {
                 peek(1).kind == TokenKind::Colon) {
                 arg.label = advance().text;
                 advance();  // ':'
-                // Unapplied selector reference e.g. `Index.init(first:)` or `foo(a:b:)`
-                if (peek().kind == TokenKind::RParen || peek().kind == TokenKind::Comma) {
+                // Unapplied selector reference e.g. `Index.init(first:)` or `#selector(foo(_:bar:))`
+                if (peek().kind == TokenKind::RParen || peek().kind == TokenKind::Comma ||
+                    ((peek().kind == TokenKind::Ident || peek().kind == TokenKind::BacktickIdent ||
+                      peek().kind == TokenKind::Underscore) &&
+                     peek(1).kind == TokenKind::Colon)) {
                     args.push_back(std::move(arg));
-                    if (!match(TokenKind::Comma)) break;
+                    match(TokenKind::Comma);
                     continue;
                 }
             }
@@ -2235,6 +2248,22 @@ struct Parser {
                 }
             }
             expect(TokenKind::RParen, "')'");
+            // Function-type expression inside `[Int: () -> Void]()` or `[(String, (T) -> ())]()`.
+            if (peek().kind == TokenKind::Arrow ||
+                ((peek().is_kw("async") || peek().is_kw("throws")) &&
+                 (peek(1).kind == TokenKind::Arrow || peek(1).is_kw("throws")))) {
+                if (peek().is_kw("async")) advance();
+                if (peek().is_kw("throws")) advance();
+                if (match(TokenKind::Arrow)) {
+                    auto ret_ty = parse_type();
+                    auto e = std::make_unique<Expr>();
+                    e->kind = Expr::Kind::Ident;
+                    e->text = "Function";
+                    e->line = ln;
+                    e->type_ref = std::move(ret_ty);
+                    return e;
+                }
+            }
             if (elems.size() == 1 && elems[0].label.empty()) {
                 return std::move(elems[0].value);
             }

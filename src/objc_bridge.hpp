@@ -21,9 +21,15 @@ struct ObjCMethod {
     std::vector<ObjCParam> params;
 };
 
+struct ObjCProperty {
+    std::string raw_type;
+    std::string name;
+};
+
 struct ObjCInterface {
     std::string name;
     std::string super_name = "NSObject";
+    std::vector<ObjCProperty> properties;
     std::vector<ObjCMethod> methods;
 };
 

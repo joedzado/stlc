@@ -594,6 +594,7 @@ struct Transpiler {
     };
     std::vector<std::string> include_dirs;
     std::unordered_set<std::string>* imported_headers = nullptr;
+    std::unordered_set<std::string> objc_id_vars;
 
     std::string normalize_objc_type(const std::string& raw) const {
         std::string s;
@@ -1631,6 +1632,7 @@ struct Transpiler {
                     }
                     std::string fn_name = (cls_name.empty() ? std::string("ObjC") : cls_name) + "_" +
                                           (m_sel.empty() ? std::string("method") : m_sel);
+                    auto saved_id_vars = objc_id_vars;
                     if (!parse_only) {
                         needs_runtime = true;
                         out += "\nextern \"C\" __attribute__((noinline)) ";
@@ -1643,10 +1645,12 @@ struct Transpiler {
                             out += pt;
                             out += ' ';
                             out += pn;
+                            if (pt == "::ftlc_objc::id") objc_id_vars.insert(pn);
                         }
                         out += ") {";
                     }
                     lower_range(m + 1, body_close, out, true);
+                    objc_id_vars = std::move(saved_id_vars);
                     if (!parse_only) {
                         out += trivia(body_close);
                         out += "}\n";
@@ -2082,8 +2086,31 @@ struct Transpiler {
             k == TokKind::AtLBracket || k == TokKind::AtLBrace || k == TokKind::AtIdent) {
             return lower_at(i, limit, out);
         }
+        if (!parse_only && k == TokKind::Caret && i + 1 < limit && toks[i + 1].kind == TokKind::LBrace) {
+            std::size_t close = find_matching(i + 1);
+            if (close < limit) {
+                out += "[&]() {";
+                lower_range(i + 2, close, out, true);
+                out += trivia(close);
+                out += '}';
+                return close + 1;
+            }
+        }
         if (k == TokKind::Ident) {
             std::string_view s = text(i);
+            if (!parse_only && objc_id_vars.contains(std::string(s)) &&
+                i + 2 < limit && toks[i + 1].kind == TokKind::Dot && toks[i + 2].kind == TokKind::Ident) {
+                std::string prop(text(i + 2));
+                needs_runtime = true;
+                out += "::ftlc_objc::msg_send<";
+                out += lookup_sel_ret(prop);
+                out += ">(";
+                out += s;
+                out += ", FTLC_SEL(\"";
+                out += prop;
+                out += "\"))";
+                return i + 3;
+            }
             if (s == "CFSTR" && i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
                 return lower_cfstr(i, limit, out);
             }

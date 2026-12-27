@@ -6,6 +6,25 @@
 #include <cstddef>
 #include <cstdint>
 
+#ifndef NS_ASSUME_NONNULL_BEGIN
+#define NS_ASSUME_NONNULL_BEGIN
+#define NS_ASSUME_NONNULL_END
+#endif
+#ifndef NS_ENUM
+#define NS_ENUM(_type, _name) enum _name : _type _name; enum _name : _type
+#endif
+#ifndef NS_OPTIONS
+#define NS_OPTIONS(_type, _name) enum _name : _type _name; enum _name : _type
+#endif
+using dispatch_once_t = long;
+template <typename F>
+inline void dispatch_once(dispatch_once_t* pred, F&& block) {
+    if (pred && *pred == 0) {
+        *pred = 1;
+        block();
+    }
+}
+
 using BOOL = bool;
 using NSInteger = long;
 using NSUInteger = unsigned long;

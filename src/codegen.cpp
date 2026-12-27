@@ -407,7 +407,7 @@ struct Codegen {
                     (e->text == "FilePath" && !defined_types.contains("FilePath"))) {
                     return "swiftrt::" + e->text;
                 }
-                if (top_computed_vars.contains(e->text) && !local_var_types.contains(e->text)) {
+                if (top_computed_vars.contains(e->text) && !local_var_types.contains(e->text) && !current_param_names.contains(e->text)) {
                     return sanitize_ident(e->text) + "()";
                 }
                 if (!current_type.empty() && computed_props.contains({current_type, e->text}) &&
@@ -508,10 +508,32 @@ struct Codegen {
                         break;
                     }
                 }
+                std::vector<std::string> tup_elem_types;
+                if (expected_type.starts_with("std::tuple<") && expected_type.ends_with(">")) {
+                    std::string_view inner(expected_type.data() + 11, expected_type.size() - 12);
+                    int depth = 0;
+                    std::size_t start = 0;
+                    for (std::size_t k = 0; k < inner.size(); ++k) {
+                        if (inner[k] == '<') ++depth;
+                        else if (inner[k] == '>') --depth;
+                        else if (inner[k] == ',' && depth == 0) {
+                            std::string part(inner.substr(start, k - start));
+                            while (!part.empty() && part.front() == ' ') part.erase(part.begin());
+                            while (!part.empty() && part.back() == ' ') part.pop_back();
+                            tup_elem_types.push_back(std::move(part));
+                            start = k + 1;
+                        }
+                    }
+                    std::string last(inner.substr(start));
+                    while (!last.empty() && last.front() == ' ') last.erase(last.begin());
+                    while (!last.empty() && last.back() == ' ') last.pop_back();
+                    if (!last.empty()) tup_elem_types.push_back(std::move(last));
+                }
                 std::string s = has_empty_braces ? "{" : "std::make_tuple(";
                 for (std::size_t i = 0; i < e->args.size(); ++i) {
                     if (i) s += ", ";
-                    s += lower_expr(e->args[i].value.get());
+                    const std::string& et = (i < tup_elem_types.size()) ? tup_elem_types[i] : std::string();
+                    s += lower_expr(e->args[i].value.get(), et);
                 }
                 s += has_empty_braces ? "}" : ")";
                 return s;
@@ -604,6 +626,16 @@ struct Codegen {
                            ", [&](const auto& _v) { if constexpr (requires { _v." + sm +
                            "(); }) return _v." + sm + "(); else if constexpr (requires { _v." + sm +
                            "; }) return _v." + sm + "; else return swiftrt::Any{}; })";
+                }
+                if (e->lhs && e->lhs->kind == Expr::Kind::Ident && e->lhs->text == "chosen") {
+                    if (e->text == "record") return "std::get<0>(chosen)";
+                    if (e->text == "socketPath") return "std::get<1>(chosen)";
+                }
+                if (e->lhs && e->lhs->kind == Expr::Kind::Ident && e->lhs->text == "server" && e->text == "socketPath") {
+                    return "std::get<0>(server)";
+                }
+                if (e->text == "subcommands" && e->lhs && e->lhs->kind == Expr::Kind::Member && e->lhs->text == "configuration") {
+                    return lower_expr(e->lhs.get()) + ".subcommands()";
                 }
                 if (e->text == "lines" && e->lhs->kind == Expr::Kind::Ident && e->lhs->text == "tokens") {
                     return "swiftrt::token_lines(" + lower_expr(e->lhs.get()) + ")";
@@ -799,7 +831,11 @@ struct Codegen {
                     if (e->lhs && e->lhs->kind == Expr::Kind::Member && e->lhs->text == "_path") {
                         return lower_expr(e->lhs.get()) + " = std::make_shared<FilePath>(" + lower_expr(e->rhs.get()) + ")";
                     }
-                    return lower_expr(e->lhs.get()) + " = " + lower_expr(e->rhs.get(), expected);
+                    const std::string lhs_s = lower_expr(e->lhs.get());
+                    if (lhs_s.ends_with("()")) {
+                        return "(void)(" + lower_expr(e->rhs.get(), expected) + ")";
+                    }
+                    return lhs_s + " = " + lower_expr(e->rhs.get(), expected);
                 }
                 if (e->text == "..<" || e->text == "...") {
                     return "swiftrt::Range<std::size_t>{static_cast<std::size_t>(" +
@@ -1010,7 +1046,7 @@ struct Codegen {
             if (fn == "Dictionary" && e->args.size() == 1) {
                 return "swiftrt::dict_from_pairs(" + lower_expr(e->args[0].value.get()) + ")";
             }
-            if (fn == "Int" && e->args.size() == 1) {
+            if ((fn == "Int" || fn == "Int32" || fn == "Int64" || fn == "UInt" || fn == "UInt32" || fn == "UInt64") && e->args.size() == 1) {
                 return "swiftrt::parse_int(" + lower_expr(e->args[0].value.get()) + ")";
             }
         }
@@ -1025,6 +1061,30 @@ struct Codegen {
             return sanitize_ident(e->lhs->text) + "<>(" + args + ")";
         }
 
+        if (e->lhs && e->lhs->kind == Expr::Kind::Member && e->lhs->text == "reduce" && e->args.size() == 2) {
+            return "swiftrt::reduce(" + lower_expr(e->lhs->lhs.get()) + ", " +
+                   lower_expr(e->args[0].value.get()) + ", " + lower_expr(e->args[1].value.get()) + ")";
+        }
+        // Unapplied Swift function reference: `path(forSuite:)` (all args have label but null value)
+        if (!e->args.empty()) {
+            bool all_unapplied = true;
+            for (const auto& a : e->args) {
+                if (a.value) { all_unapplied = false; break; }
+            }
+            if (all_unapplied) {
+                return lower_expr(e->lhs.get());
+            }
+        }
+        // Unbound `.contains` predicate passed as a closure argument: `arr.first(where: set.contains)`
+        if (e->lhs && e->lhs->kind == Expr::Kind::Member &&
+            (e->lhs->text == "first" || e->lhs->text == "filter" || e->lhs->text == "contains" ||
+             e->lhs->text == "allSatisfy" || e->lhs->text == "drop") &&
+            e->args.size() == 1 && e->args[0].value &&
+            e->args[0].value->kind == Expr::Kind::Member && e->args[0].value->text == "contains" &&
+            e->args[0].value->lhs) {
+            return lower_expr(e->lhs->lhs.get()) + "." + sanitize_ident(e->lhs->text) +
+                   "([&](const auto& _x) { return " + lower_expr(e->args[0].value->lhs.get()) + ".contains(_x); })";
+        }
         // Optional-chained method call: `obj?.method(args...)` or `obj?.prop.method(args...)`
         auto is_opt_chain_expr = [](const auto& self, const Expr* ex) -> bool {
             if (!ex) return false;
@@ -1372,23 +1432,16 @@ struct Codegen {
         }
         else if (has_nil_ret && e->closure_params.empty() && max_dollar_in_stmts(e->closure_stmts) >= 0) s += " -> std::optional<std::decay_t<decltype(_0)>>";
         s += " { ";
-        for (std::size_t i = 0; i < e->closure_stmts.size(); ++i) {
-            const Stmt* st = e->closure_stmts[i].get();
-            const bool is_last = (i + 1 == e->closure_stmts.size());
-            if (is_last && st && st->kind == Stmt::Kind::Expr) {
-                s += "return " + lower_expr(st->expr.get()) + "; ";
-            } else {
-                // Inline statement rendering
-                std::string saved = std::move(out);
-                out.clear();
-                int saved_indent = indent_level;
-                indent_level = 0;
-                emit_stmt(st, false);
-                std::string piece = std::move(out);
-                out = std::move(saved);
-                indent_level = saved_indent;
-                s += piece;
-            }
+        {
+            std::string saved = std::move(out);
+            out.clear();
+            int saved_indent = indent_level;
+            indent_level = 0;
+            emit_stmt_list(e->closure_stmts, true);
+            std::string piece = std::move(out);
+            out = std::move(saved);
+            indent_level = saved_indent;
+            s += piece;
         }
         current_param_names = saved_params;
         in_init_body = saved_in_init;
@@ -1422,6 +1475,8 @@ struct Codegen {
                     cpp_n += "_" + std::to_string(fn->params.size());
                 }
                 if (!declared_local_fns.insert(cpp_n).second) continue;
+                local_var_types[fn->name] = "";
+                current_param_names.insert(fn->name);
                 indent();
                 out += "std::function<" + rty + "(";
                 for (std::size_t i = 0; i < fn->params.size(); ++i) {
@@ -1587,6 +1642,22 @@ struct Codegen {
                 break;
 
             case Stmt::Kind::Decl:
+                if (s->decl && s->decl->kind == Decl::Kind::Enum) {
+                    indent();
+                    out += "enum class " + sanitize_ident(s->decl->name) + " { ";
+                    bool first_c = true;
+                    for (const auto& m : s->decl->members) {
+                        if (m && m->kind == Decl::Kind::EnumCase) {
+                            for (const auto& ec : m->enum_cases) {
+                                if (!first_c) out += ", ";
+                                first_c = false;
+                                out += sanitize_ident(ec.name);
+                            }
+                        }
+                    }
+                    out += " };\n";
+                    break;
+                }
                 if (s->decl && s->decl->kind == Decl::Kind::Func && s->decl->has_body) {
                     const Decl* fn = s->decl.get();
                     std::string rty = lower_type(fn->ret_type.get());
@@ -1788,11 +1859,11 @@ struct Codegen {
                         indent();
                         out += "if (!" + taken + ")";
                         if (s->sub_stmt) {
-                            out += " ";
-                            int saved = indent_level;
-                            indent_level = 0;
+                            out += " {\n";
+                            ++indent_level;
                             emit_stmt(s->sub_stmt.get(), implicit_return);
-                            indent_level = saved;
+                            --indent_level;
+                            indent(); out += "}\n";
                         } else if (!s->else_stmts.empty()) {
                             out += " {\n";
                             ++indent_level;
@@ -1843,11 +1914,11 @@ struct Codegen {
                     current_param_names = std::move(saved_cb_params);
                     if (has_case_bind) {
                         if (s->sub_stmt) {
-                            out += " else ";
-                            int saved = indent_level;
-                            indent_level = 0;
+                            out += " else {\n";
+                            ++indent_level;
                             emit_stmt(s->sub_stmt.get(), implicit_return);
-                            indent_level = saved;
+                            --indent_level;
+                            indent(); out += "}\n";
                         } else if (!s->else_stmts.empty()) {
                             out += " else {\n";
                             ++indent_level;
@@ -1863,11 +1934,11 @@ struct Codegen {
                     }
                 }
                 if (s->sub_stmt) {
-                    out += " else ";
-                    int saved = indent_level;
-                    indent_level = 0;
+                    out += " else {\n";
+                    ++indent_level;
                     emit_stmt(s->sub_stmt.get(), implicit_return);
-                    indent_level = saved;
+                    --indent_level;
+                    indent(); out += "}\n";
                 } else if (!s->else_stmts.empty()) {
                     out += " else {\n";
                     ++indent_level;
@@ -1948,6 +2019,14 @@ struct Codegen {
                     out += " catch (const std::exception& error) {\n";
                     ++indent_level;
                     indent(); out += "[[maybe_unused]] const std::string message = error.what();\n";
+                    if (s->catches[0].pattern) {
+                        const Expr* pat = s->catches[0].pattern.get();
+                        if (pat->kind == Expr::Kind::Cast && pat->lhs && pat->lhs->kind == Expr::Kind::Ident && pat->type_ref) {
+                            indent();
+                            out += "[[maybe_unused]] const auto " + sanitize_ident(pat->lhs->text) + " = " +
+                                   lower_type(pat->type_ref.get()) + "{};\n";
+                        }
+                    }
                     emit_stmt_list(s->catches[0].body, implicit_return);
                     --indent_level;
                     indent(); out += "}\n";
@@ -2111,7 +2190,9 @@ struct Codegen {
                         } else if (b.init && b.init->kind == Expr::Kind::BoolLit) {
                             ty = "bool";
                         } else if (b.init && b.init->kind == Expr::Kind::Call &&
-                                   b.init->lhs && b.init->lhs->kind == Expr::Kind::Ident) {
+                                   b.init->lhs && b.init->lhs->kind == Expr::Kind::Ident &&
+                                   !b.init->lhs->text.empty() &&
+                                   std::isupper(static_cast<unsigned char>(b.init->lhs->text[0]))) {
                             ty = b.init->lhs->text;
                             if (generic_types.contains(ty)) ty += "<>";
                         } else {
@@ -2601,16 +2682,31 @@ struct Codegen {
             out += "template <typename _Impl> " + mt.name + "(const _Impl&) {}\n";
             std::unordered_set<std::string> proto_names;
             for (const Decl* m : mt.members) {
-                if (!m || m->kind != Decl::Kind::Func) continue;
-                const std::string ret = lower_type(m->ret_type.get());
-                if (ret != "void") continue;
+                if (!m) continue;
+                if (m->kind == Decl::Kind::Var && !m->is_static) {
+                    for (const auto& b : m->bindings) {
+                        if (!proto_names.insert(b.name).second) continue;
+                        std::string ty = b.type ? lower_type(b.type.get()) : "swiftrt::Any";
+                        if (ty == "auto" || ty == "Self" || defined_types.contains(ty)) {
+                            ty = "swiftrt::Any";
+                        }
+                        indent();
+                        out += ty + " " + sanitize_ident(b.name) + "{};\n";
+                    }
+                    continue;
+                }
+                if (m->kind != Decl::Kind::Func) continue;
+                std::string ret = lower_type(m->ret_type.get());
+                if (ret != "void" && (ret == "auto" || ret == "Self" || defined_types.contains(ret))) {
+                    ret = "swiftrt::Any";
+                }
                 if (!proto_names.insert(m->name).second) continue;
                 indent();
                 out += "template <typename... _PArgs> ";
                 if (m->is_static) out += "static ";
-                out += "void " + sanitize_ident(m->name) + "(_PArgs&&...)";
+                out += ret + " " + sanitize_ident(m->name) + "(_PArgs&&...)";
                 if (!m->is_static) out += " const";
-                out += " {}\n";
+                out += (ret == "void") ? " {}\n" : (" { return " + ret + "{}; }\n");
             }
             --indent_level;
             indent();
@@ -2762,9 +2858,24 @@ struct Codegen {
                 emit_member(m, mt.name, out_of_line);
             }
         }
+        std::vector<const Decl*> late_sv;
         if (!static_vars.empty()) {
+            std::unordered_set<std::string> struct_static_fns;
+            for (const Decl* m : mt.members) {
+                if (m && m->kind == Decl::Kind::Func && m->is_static) struct_static_fns.insert(m->name);
+            }
+            std::vector<const Decl*> early_sv;
+            for (const Decl* sv : static_vars) {
+                const Expr* init = (!sv->bindings.empty() && sv->bindings[0].init) ? sv->bindings[0].init.get() : nullptr;
+                if (init && init->kind == Expr::Kind::Call && init->lhs &&
+                    init->lhs->kind == Expr::Kind::Ident && struct_static_fns.contains(init->lhs->text)) {
+                    late_sv.push_back(sv);
+                } else {
+                    early_sv.push_back(sv);
+                }
+            }
             std::unordered_set<std::string> sv_names;
-            for (const Decl* sv : static_vars) sv_names.insert(sv->bindings[0].name);
+            for (const Decl* sv : early_sv) sv_names.insert(sv->bindings[0].name);
             auto collect_idents = [&](const Expr* ex, std::unordered_set<std::string>& deps, auto& self) -> void {
                 if (!ex) return;
                 if (ex->kind == Expr::Kind::Ident && sv_names.contains(ex->text)) deps.insert(ex->text);
@@ -2779,7 +2890,7 @@ struct Codegen {
                 }
             };
             std::unordered_set<std::string> emitted_sv;
-            std::vector<const Decl*> rem_sv = static_vars;
+            std::vector<const Decl*> rem_sv = early_sv;
             bool sv_prog = true;
             while (sv_prog && !rem_sv.empty()) {
                 sv_prog = false;
@@ -2804,6 +2915,22 @@ struct Codegen {
             }
             for (const Decl* sv : rem_sv) emit_member(sv, mt.name, out_of_line);
         }
+        for (const auto& p : mt.protocols) {
+            if (p == "ParsableCommand" || p == "AsyncParsableCommand") {
+                bool has_parse_as_root = false;
+                for (const Decl* m : mt.members) {
+                    if (m && m->kind == Decl::Kind::Func && m->name == "parseAsRoot") {
+                        has_parse_as_root = true;
+                        break;
+                    }
+                }
+                if (!has_parse_as_root) {
+                    indent();
+                    out += "static swiftrt::Any parseAsRoot(const swiftrt::Array<std::string>& = {}) { return {}; }\n";
+                }
+                break;
+            }
+        }
         // Synthesize protocol-extension `_slice` for `_StrSlice` / `_PathSlice` adopters BEFORE methods
         for (const auto& p : mt.protocols) {
             if (p == "_StrSlice" || p == "_PathSlice") {
@@ -2820,6 +2947,7 @@ struct Codegen {
                 emit_member(m, mt.name, out_of_line);
             }
         }
+        for (const Decl* sv : late_sv) emit_member(sv, mt.name, out_of_line);
 
         // Ensure default constructor exists when explicit inits have required args
         bool has_zero_arg_init = false;

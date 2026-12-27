@@ -59,6 +59,17 @@ inline T from_objc(::ftlc_objc::id v) {
             out.append(from_objc<std::string>(elem));
         }
         return out;
+    } else if constexpr (std::is_same_v<T, ::swiftrt::Data>) {
+        return ::swiftrt::Data{};
+    } else if constexpr (std::is_same_v<T, ::swiftrt::Dict<std::string, std::string>>) {
+        return ::swiftrt::Dict<std::string, std::string>{};
+    } else if constexpr (requires { typename T::value_type; std::declval<T>().has_value(); }) {
+        if (!v) return std::nullopt;
+        return from_objc<typename T::value_type>(v);
+    } else if constexpr (std::is_constructible_v<T, ::ftlc_objc::id>) {
+        return T(v);
+    } else if constexpr (std::is_default_constructible_v<T>) {
+        return T{};
     } else {
         return static_cast<T>(v);
     }

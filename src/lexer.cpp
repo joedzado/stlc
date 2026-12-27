@@ -564,7 +564,10 @@ struct Lexer {
                 continue;
             }
             if (c == '<') {
-                if (peek(1) == '=') {
+                if (peek(1) == '<' && peek(2) == '=') {
+                    advance(); advance(); advance();
+                    emit(TokenKind::Operator, "<<=", tl, tc, nl, sb);
+                } else if (peek(1) == '=') {
                     advance(); advance();
                     emit(TokenKind::Operator, "<=", tl, tc, nl, sb);
                 } else {
@@ -574,7 +577,10 @@ struct Lexer {
                 continue;
             }
             if (c == '>') {
-                if (peek(1) == '=') {
+                if (peek(1) == '>' && peek(2) == '=') {
+                    advance(); advance(); advance();
+                    emit(TokenKind::Operator, ">>=", tl, tc, nl, sb);
+                } else if (peek(1) == '=') {
                     advance(); advance();
                     emit(TokenKind::Operator, ">=", tl, tc, nl, sb);
                 } else {

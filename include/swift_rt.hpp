@@ -102,8 +102,10 @@ struct Array {
         if constexpr (std::is_convertible_v<std::decay_t<U>, T> || requires(const T& x) { x == v; }) {
             for (const auto& x : items) if (x == v) return true;
             return false;
-        } else {
+        } else if constexpr (requires(const T& x) { v(x); }) {
             for (const auto& x : items) if (v(x)) return true;
+            return false;
+        } else {
             return false;
         }
     }
@@ -124,6 +126,10 @@ struct Array {
             if (!arr || arr->items.empty()) return std::nullopt;
             return arr->items.front();
         }
+        bool operator==(const T& v) const {
+            return arr && !arr->items.empty() && arr->items.front() == v;
+        }
+        bool operator!=(const T& v) const { return !(*this == v); }
         T operator*() const { return arr->items.front(); }
         operator T() const { return (arr && !arr->items.empty()) ? arr->items.front() : T{}; }
         bool starts_with(const std::string& pfx) const requires std::is_same_v<T, std::string> {
@@ -133,7 +139,7 @@ struct Array {
         template <typename Pred>
         std::optional<T> operator()(Pred&& p) const {
             if (!arr) return std::nullopt;
-            for (const auto& x : arr->items) if (p(x)) return x;
+            for (const auto& x : arr->items) if (p(x)) return std::optional<T>(x);
             return std::nullopt;
         }
     };
@@ -395,7 +401,7 @@ struct Dict {
     std::optional<V> lookup(const K& key) const {
         auto it = items.find(key);
         if (it == items.end()) return std::nullopt;
-        return it->second;
+        return std::optional<V>(it->second);
     }
 
     struct Entry {
@@ -421,6 +427,15 @@ struct Dict {
         Iter begin() const { return Iter{d->items.begin()}; }
         Iter end() const { return Iter{d->items.end()}; }
         bool contains(const K& k) const { return d && d->items.find(k) != d->items.end(); }
+        template <typename Pred>
+        Array<K> sorted(Pred&& p) const {
+            Array<K> out;
+            if (d) {
+                for (const auto& [k, _] : d->items) out.append(k);
+                std::sort(out.items.begin(), out.items.end(), std::forward<Pred>(p));
+            }
+            return out;
+        }
         operator Array<V>() const {
             Array<V> out;
             if (d) for (const auto& [k, v] : d->items) out.items.push_back(v);
@@ -443,6 +458,15 @@ struct Dict {
         Iter begin() const { return Iter{d->items.begin()}; }
         Iter end() const { return Iter{d->items.end()}; }
         bool contains(const K& k) const { return d && d->items.find(k) != d->items.end(); }
+        template <typename Pred>
+        Array<K> sorted(Pred&& p) const {
+            Array<K> out;
+            if (d) {
+                for (const auto& [k, _] : d->items) out.append(k);
+                std::sort(out.items.begin(), out.items.end(), std::forward<Pred>(p));
+            }
+            return out;
+        }
         operator Array<K>() const {
             Array<K> out;
             if (d) for (const auto& [k, v] : d->items) out.items.push_back(k);
@@ -600,6 +624,18 @@ inline std::int64_t count(const Dict<K, V>& d) {
 }
 
 inline bool is_empty(const std::string& s) { return s.empty(); }
+template <typename T> requires requires(const T& x) { x.empty(); }
+inline bool is_empty(const T& x) { return x.empty(); }
+template <typename Acc, typename F>
+inline Acc reduce(const std::string& s, Acc acc, F&& f) {
+    for (unsigned char c : s) acc = f(acc, c);
+    return acc;
+}
+template <typename T, typename Acc, typename F>
+inline Acc reduce(const Array<T>& a, Acc acc, F&& f) {
+    for (const auto& x : a.items) acc = f(acc, x);
+    return acc;
+}
 template <typename T>
 inline bool is_empty(const Array<T>& a) { return a.empty(); }
 template <typename K, typename V>
@@ -656,6 +692,14 @@ auto map(const Dict<K, V>& dict, F&& fn) {
     }
 }
 
+template <typename A, typename B, typename F>
+auto map(const std::vector<std::pair<A, B>>& v, F&& fn) {
+    using R = decltype(fn(std::declval<const A&>(), std::declval<const B&>()));
+    Array<R> out;
+    out.items.reserve(v.size());
+    for (const auto& [a, b] : v) out.items.push_back(fn(a, b));
+    return out;
+}
 template <typename C, typename F>
     requires requires(const C& c) { c.items; }
 auto map(const C& arr, F&& fn) {
@@ -982,6 +1026,7 @@ struct Bundle {
 
 // Swift.CommandLine
 struct CommandLine {
+    inline static Array<std::string> arguments{};
     struct ExecutablePathProp {
         FilePath to_fp() const {
             std::uint32_t sz = 0;
@@ -1036,9 +1081,14 @@ struct Data {
     Data() = default;
     explicit Data(std::vector<std::uint8_t> b) : bytes(std::move(b)) {}
     explicit Data(const std::string& s) : bytes(s.begin(), s.end()) {}
+    explicit Data(std::size_t cap) { bytes.reserve(cap); }
     template <typename U>
     explicit Data(const U&) requires requires(U u) { u.path; } {}
     std::size_t count() const { return bytes.size(); }
+    bool empty() const { return bytes.empty(); }
+    void append(int b) { bytes.push_back(static_cast<std::uint8_t>(b)); }
+    Data& operator=(const Data&) = default;
+    const Data& operator=(const Data& o) const { const_cast<Data*>(this)->bytes = o.bytes; return *this; }
     bool isEmpty() const { return bytes.empty(); }
     bool operator==(const Data& o) const { return bytes == o.bytes; }
     bool operator!=(const Data& o) const { return bytes != o.bytes; }
@@ -1046,6 +1096,7 @@ struct Data {
 inline std::optional<std::string> string_from_data(const Data& d) {
     return std::string(d.bytes.begin(), d.bytes.end());
 }
+inline std::optional<std::string> string_from_data(const std::string& s) { return s; }
 
 struct Date {
     double timeIntervalSince1970 = 0.0;
@@ -1187,6 +1238,7 @@ struct FileManager {
     }
     template <typename O = int>
     Array<URL> contentsOfDirectory(const URL&, const Array<URLResourceKey>& = {}, const O& = 0) const { return {}; }
+    Array<std::string> contentsOfDirectory(const std::string&) const { return {}; }
     static FileManager default_;
 };
 inline FileManager FileManager::default_{};
@@ -1208,6 +1260,13 @@ struct Any {
     template <typename... Args> bool contains(Args&&...) const { return false; }
     template <typename U> void append(U&&) const {}
     };
+    struct ConfigView {
+        std::optional<std::string> commandName{};
+        Array<Any> subcommands() const { return {}; }
+    };
+    ConfigView configuration{};
+    std::optional<std::string> tmux{};
+    std::optional<std::string> tmuxPane{};
     FirstHelper first{};
     Any() = default;
     template <typename T> Any(const T&) {}
@@ -1221,10 +1280,15 @@ struct Any {
     template <typename U> void append(U&&) const {}
     const Any* begin() const { return nullptr; }
     const Any* end() const { return nullptr; }
+    template <typename T> void add(const T&) const {}
     bool operator==(const Any&) const { return true; }
     bool operator!=(const Any&) const { return false; }
     bool operator==(bool) const { return false; }
     bool operator!=(bool) const { return true; }
+    bool operator==(int) const { return false; }
+    bool operator!=(int) const { return true; }
+    bool operator==(long) const { return false; }
+    bool operator!=(long) const { return true; }
     template <typename T> bool operator<(const T&) const { return false; }
     template <typename T> bool operator<=(const T&) const { return true; }
     template <typename T> bool operator>(const T&) const { return false; }
@@ -1261,6 +1325,7 @@ inline const FileHandle FileHandle::nullDevice{-1};
 struct NSLock {
     void lock() const {}
     void unlock() const {}
+    template <typename F> auto withLock(F&& f) const { return f(); }
 };
 struct CharacterSet {
     int kind = 0;
@@ -1435,10 +1500,12 @@ struct JSONEncoder {
         constexpr OutputFormatting() = default;
         constexpr OutputFormatting(int v) : rawValue(v) {}
         OutputFormatting(const Array<OutputFormatting>&) : rawValue(0) {}
+        void insert(const OutputFormatting& o) { rawValue |= o.rawValue; }
         static const OutputFormatting prettyPrinted;
         static const OutputFormatting sortedKeys;
         static const OutputFormatting withoutEscapingSlashes;
     };
+    mutable OutputFormatting outputFormatting{};
     enum class DateEncodingStrategy { deferredToDate, secondsSince1970, millisecondsSince1970, iso8601 };
     template <typename T> Data encode(const T&) const { return Data{}; }
 };
@@ -2202,11 +2269,22 @@ struct OpRange {};
 inline constexpr OpRange op_range{};
 struct NSString {
     std::string s{};
-    NSString() = default;
-    NSString(std::string v) : s(std::move(v)) {}
-    operator std::string() const { return s; }
     std::string expandingTildeInPath{};
+    std::string deletingLastPathComponent{};
     bool isAbsolutePath = false;
+    NSString() = default;
+    NSString(std::string v) : s(std::move(v)), expandingTildeInPath(s), isAbsolutePath(!s.empty() && s[0] == '/') {
+        const std::size_t slash = s.find_last_of('/');
+        if (slash == std::string::npos) deletingLastPathComponent = "";
+        else if (slash == 0) deletingLastPathComponent = "/";
+        else deletingLastPathComponent = s.substr(0, slash);
+    }
+    operator std::string() const { return s; }
+    std::string appendingPathComponent(const std::string& comp) const {
+        if (s.empty()) return comp;
+        if (s.back() == '/') return s + comp;
+        return s + "/" + comp;
+    }
 };
 struct NSRegularExpression : Regex {
     using Regex::Regex;
@@ -2468,8 +2546,10 @@ struct Set {
         if constexpr (std::is_convertible_v<std::decay_t<U>, T> || requires(const T& x) { x == v; }) {
             for (const auto& x : items) if (x == v) return true;
             return false;
-        } else {
+        } else if constexpr (requires(const T& x) { v(x); }) {
             for (const auto& x : items) if (v(x)) return true;
+            return false;
+        } else {
             return false;
         }
     }
@@ -2561,6 +2641,9 @@ inline std::int64_t random_int(const Range<std::int64_t>& r) {
 }
 inline Array<char> unicode_scalars(const std::string& s) {
     return Array<char>(s);
+}
+inline std::string string_from_bytes(const Data& d) {
+    return std::string(d.bytes.begin(), d.bytes.end());
 }
 template <typename T>
 inline std::string string_from_bytes(const Array<T>& a) {
@@ -2970,3 +3053,29 @@ using swiftrt::milliseconds;
 using swiftrt::seconds;
 using swiftrt::id;
 #endif  // SWIFTRT_PURE_STDLIB
+using swiftrt::prettyPrinted;
+using swiftrt::sortedKeys;
+using swiftrt::withoutEscapingSlashes;
+using Substring = std::string;
+#ifdef SWIFTRT_PURE_STDLIB
+struct Pipe {
+    swiftrt::FileHandle fileHandleForReading{};
+    swiftrt::FileHandle fileHandleForWriting{};
+};
+struct Process {
+    mutable swiftrt::URL executableURL{};
+    mutable swiftrt::Array<std::string> arguments{};
+    mutable swiftrt::Any standardOutput{};
+    mutable swiftrt::Any standardError{};
+    mutable swiftrt::Any standardInput{};
+    mutable std::int32_t terminationStatus = 0;
+    void run() const {}
+    void waitUntilExit() const {}
+    void terminate() const {}
+};
+struct DispatchSemaphore {
+    explicit DispatchSemaphore(std::int64_t = 0) {}
+    void signal() const {}
+    int wait(swiftrt::Any = {}) const { return 0; }
+};
+#endif
