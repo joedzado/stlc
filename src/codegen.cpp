@@ -3204,6 +3204,9 @@ struct Codegen {
         out += "#ifndef " + guard + "\n";
         out += "#define " + guard + "\n\n";
         out += "#include \"swift_rt.hpp\"\n\n";
+        if (!opts.objc_bridging_proxies.empty()) {
+            out += opts.objc_bridging_proxies;
+        }
 
         if (!c_imports.empty()) {
             // Auto-include transpiled sibling Swift modules if present.
@@ -3634,6 +3637,10 @@ struct Codegen {
                 std::vector<std::string> unused;
                 emit_member(fn, "", unused);
             }
+        }
+
+        if (!opts.objc_swift_exports.empty()) {
+            out += "\n" + opts.objc_swift_exports;
         }
 
         out += "\n#endif  // " + guard + "\n";

@@ -1,4 +1,6 @@
 #pragma once
+#ifndef FTLC_OBJC_HPP
+#define FTLC_OBJC_HPP
 
 #include "ftlc_bind.hpp"
 
@@ -30,6 +32,10 @@ inline FTLC_IMPORT_SLOT(slot_pool_pop, "/usr/lib/libobjc.A.dylib", "_objc_autore
 inline FTLC_IMPORT_SLOT(slot_objc_retain, "/usr/lib/libobjc.A.dylib", "_objc_retain");
 inline FTLC_IMPORT_SLOT(slot_objc_release, "/usr/lib/libobjc.A.dylib", "_objc_release");
 inline FTLC_IMPORT_SLOT(slot_objc_autorelease, "/usr/lib/libobjc.A.dylib", "_objc_autorelease");
+inline FTLC_IMPORT_SLOT(slot_objc_allocateClassPair, "/usr/lib/libobjc.A.dylib", "_objc_allocateClassPair");
+inline FTLC_IMPORT_SLOT(slot_objc_registerClassPair, "/usr/lib/libobjc.A.dylib", "_objc_registerClassPair");
+inline FTLC_IMPORT_SLOT(slot_class_addMethod, "/usr/lib/libobjc.A.dylib", "_class_addMethod");
+inline FTLC_IMPORT_SLOT(slot_object_getClass, "/usr/lib/libobjc.A.dylib", "_object_getClass");
 inline FTLC_IMPORT_SLOT(slot_cfstr_create,
                         "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
                         "_CFStringCreateWithCString");
@@ -86,6 +92,26 @@ inline Ret msg_send(id receiver, SEL selector, Args... args) {
     return fn(receiver, selector, args...);
 }
 
+inline std::uint64_t va_slot(id v) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(v)); }
+inline std::uint64_t va_slot(const char* v) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(v)); }
+inline std::uint64_t va_slot(long v) { return static_cast<std::uint64_t>(v); }
+inline std::uint64_t va_slot(unsigned long v) { return static_cast<std::uint64_t>(v); }
+inline std::uint64_t va_slot(int v) { return static_cast<std::uint64_t>(static_cast<long>(v)); }
+inline std::uint64_t va_slot(unsigned int v) { return static_cast<std::uint64_t>(v); }
+inline std::uint64_t va_slot(double v) {
+    std::uint64_t bits = 0;
+    __builtin_memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+template <typename Ret = id, typename Fixed, typename... Args>
+inline Ret msg_send_varargs(id receiver, SEL selector, Fixed fixed, Args... args) {
+    (void)selector;
+    std::uint64_t slots[sizeof...(Args) > 0 ? sizeof...(Args) : 1] = { va_slot(args)... };
+    id alloced = msg_send<id>(receiver, sel("alloc"));
+    return msg_send<Ret>(alloced, sel("initWithFormat:arguments:"), fixed, reinterpret_cast<char*>(slots));
+}
+
 inline id _objc_retain(id obj) {
     auto fn = reinterpret_cast<id (*)(id)>(static_cast<std::uintptr_t>(detail::slot_objc_retain.target));
     return fn(obj);
@@ -99,6 +125,40 @@ inline void _objc_release(id obj) {
 inline id _objc_autorelease(id obj) {
     auto fn = reinterpret_cast<id (*)(id)>(static_cast<std::uintptr_t>(detail::slot_objc_autorelease.target));
     return fn(obj);
+}
+
+inline Class allocate_class(const char* name, const char* super_name = "NSObject") {
+    if (get_class(name)) return nullptr;
+    Class super_cls = get_class(super_name);
+    auto fn = reinterpret_cast<Class (*)(Class, const char*, std::size_t)>(
+        static_cast<std::uintptr_t>(detail::slot_objc_allocateClassPair.target));
+    return fn(super_cls, name, 0);
+}
+
+inline void register_class(Class cls) {
+    if (!cls) return;
+    auto fn = reinterpret_cast<void (*)(Class)>(
+        static_cast<std::uintptr_t>(detail::slot_objc_registerClassPair.target));
+    fn(cls);
+}
+
+inline Class object_get_class(id obj) {
+    auto fn = reinterpret_cast<Class (*)(id)>(
+        static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+    return fn(obj);
+}
+
+inline bool add_method(Class cls, const char* sel_name, void* imp, const char* types = "@@:") {
+    if (!cls || !imp) return false;
+    auto fn = reinterpret_cast<signed char (*)(Class, SEL, void*, const char*)>(
+        static_cast<std::uintptr_t>(detail::slot_class_addMethod.target));
+    return fn(cls, sel(sel_name), imp, types) != 0;
+}
+
+inline bool add_class_method(Class cls, const char* sel_name, void* imp, const char* types = "@@:") {
+    if (!cls || !imp) return false;
+    Class meta = object_get_class(cls);
+    return add_method(meta, sel_name, imp, types);
 }
 
 template <typename T, typename U>
@@ -260,3 +320,5 @@ inline id ns_dict(Args... args) {
             ::ftlc_objc::sel(name_literal);                      \
         return cached;                                           \
     }())
+
+#endif  // FTLC_OBJC_HPP

@@ -6,7 +6,7 @@ SWIFTC ?= swiftc
 SWIFTFLAGS ?= -O -module-cache-path $(BUILD)/module-cache
 BUILD ?= build
 
-.PHONY: all swift2ftlc objc2ftlc ftlc-bind container test test-objc bench clean
+.PHONY: all swift2ftlc objc2ftlc ftlc-bind container test test-objc test-mixed bench clean
 
 all: $(BUILD)/swift2ftlc $(BUILD)/objc2ftlc $(BUILD)/ftlc-bind
 
@@ -39,9 +39,9 @@ $(BUILD)/ftlc-bind: src/ftlc_bind.cpp include/ftlc_bind.hpp | $(BUILD)
 
 ftlc-bind: $(BUILD)/ftlc-bind
 
-SWIFT2FTLC_OBJS := $(BUILD)/lexer.o $(BUILD)/parser.o $(BUILD)/codegen.o $(BUILD)/swift2ftlc.o
+SWIFT2FTLC_OBJS := $(BUILD)/lexer.o $(BUILD)/parser.o $(BUILD)/codegen.o $(BUILD)/objc_bridge.o $(BUILD)/swift2ftlc.o
 
-$(BUILD)/%.o: src/%.cpp src/ast.hpp src/lexer.hpp src/parser.hpp src/codegen.hpp | $(BUILD)
+$(BUILD)/%.o: src/%.cpp src/ast.hpp src/lexer.hpp src/parser.hpp src/codegen.hpp src/objc_bridge.hpp | $(BUILD)
 	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) -c $< -o $@
 
 $(BUILD)/swift2ftlc: $(SWIFT2FTLC_OBJS)
@@ -73,6 +73,19 @@ test-objc: $(BUILD)/hello_objc $(BUILD)/hello_m $(BUILD)/mkfont
 	codesign -v --strict $(BUILD)/mkfont
 	$(BUILD)/hello_objc
 	$(BUILD)/hello_m
+
+$(BUILD)/mixed_demo: examples/mixed/App.swift examples/mixed/ObjCGreeter.h examples/mixed/ObjCGreeter.m examples/mixed/main.cpp $(BUILD)/swift2ftlc $(BUILD)/objc2ftlc $(BUILD)/ftlc-bind include/ftlc_bridge.hpp include/ftlc_objc.hpp include/swift_rt.hpp | $(BUILD)
+	mkdir -p $(BUILD)/mixed
+	./$(BUILD)/swift2ftlc --bridging-header examples/mixed/ObjCGreeter.h --emit-objc-header $(BUILD)/mixed/Mixed-Swift.h -o $(BUILD)/mixed/MixedApp.hpp examples/mixed/App.swift
+	./$(BUILD)/objc2ftlc -I examples/mixed -I $(BUILD)/mixed -o $(BUILD)/mixed/ObjCGreeter.cpp examples/mixed/ObjCGreeter.m
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) -std=c++23 -Os -DSWIFTRT_PURE_STDLIB -Iinclude -I$(BUILD)/mixed -c examples/mixed/main.cpp -o $(BUILD)/mixed/main.o
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) -std=c++23 -Os -Iinclude -I$(BUILD)/mixed -c $(BUILD)/mixed/ObjCGreeter.cpp -o $(BUILD)/mixed/ObjCGreeter.o
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) -std=c++23 -Os $(BUILD)/mixed/main.o $(BUILD)/mixed/ObjCGreeter.o -o $@
+	$(FTLC_BIND) $@
+
+test-mixed: $(BUILD)/mixed_demo
+	codesign -v --strict $(BUILD)/mixed_demo
+	$(BUILD)/mixed_demo
 
 $(BUILD)/libswiftbridge.dylib: swift/bridge.swift include/swift_bridge.h | $(BUILD)
 	$(SWIFTC) $(SWIFTFLAGS) -emit-library \

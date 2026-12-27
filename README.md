@@ -61,10 +61,19 @@ ftlc -Os -Iinclude build/app.cpp -o build/app
 ./build/ftlc-bind build/app
 ```
 
-Or run the bundled Obj-C E2E checks:
+Or run the bundled Obj-C and bidirectional mixed Swift↔Obj-C E2E checks:
 
 ```sh
-make -j test-objc
+make -j test-objc test-mixed
+```
+
+### Mixed Swift ↔ Objective-C bridging
+
+`swift2ftlc` ingests Obj-C bridging headers (`--bridging-header`) to generate typed Swift proxies (`String`↔`NSString`, `Array`↔`NSArray`, selector mapping) and exports `@objc` Swift classes into `libobjc` (`objc_allocateClassPair` + `class_addMethod`) plus a generated `*-Swift.h` (`--emit-objc-header`) that `objc2ftlc` imports directly:
+
+```sh
+./build/swift2ftlc --bridging-header ObjCGreeter.h --emit-objc-header Mixed-Swift.h -o MixedApp.hpp App.swift
+./build/objc2ftlc -I . -o ObjCGreeter.cpp ObjCGreeter.m
 ```
 
 ### Build `apple/container`

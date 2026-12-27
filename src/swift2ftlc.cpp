@@ -2,6 +2,7 @@
 // + generic C++23 lowerer (compiled with FTLC, zero swiftc).
 
 #include "codegen.hpp"
+#include "objc_bridge.hpp"
 #include "parser.hpp"
 
 #include <algorithm>
@@ -99,7 +100,7 @@ void print_usage() {
     std::fprintf(stderr,
                  "usage:\n"
                  "  swift2ftlc --parse-only <files.swift>...\n"
-                 "  swift2ftlc -o <out.hpp> [--debug] <files.swift>...\n"
+                 "  swift2ftlc -o <out.hpp> [--debug] [--bridging-header <H.h>]... [--emit-objc-header <Mod-Swift.h>] <files.swift>...\n"
                  "  swift2ftlc --batch-dir <SourcesDir> --out-dir <ModsDir> [--debug]\n");
 }
 
@@ -116,6 +117,8 @@ int main(int argc, char** argv) {
     const char* out_path = nullptr;
     const char* batch_dir = nullptr;
     const char* out_dir = nullptr;
+    const char* emit_objc_header = nullptr;
+    std::vector<const char*> bridging_headers;
     std::vector<const char*> inputs;
 
     for (int i = 1; i < argc; ++i) {
@@ -129,6 +132,10 @@ int main(int argc, char** argv) {
             batch_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) {
             out_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--bridging-header") == 0 && i + 1 < argc) {
+            bridging_headers.push_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--emit-objc-header") == 0 && i + 1 < argc) {
+            emit_objc_header = argv[++i];
         } else {
             inputs.push_back(argv[i]);
         }
@@ -360,6 +367,32 @@ int main(int argc, char** argv) {
 
     swift2ftlc::CodegenOptions opts;
     opts.debug_build = debug_build;
+    if (!bridging_headers.empty()) {
+        std::vector<swift2ftlc::ObjCInterface> ifaces;
+        for (const char* bh : bridging_headers) {
+            std::string hsrc;
+            if (!read_file(bh, hsrc)) {
+                std::fprintf(stderr, "swift2ftlc: cannot read bridging header %s\n", bh);
+                return 1;
+            }
+            auto parsed = swift2ftlc::parse_objc_bridging_header(hsrc);
+            for (auto& iface : parsed) ifaces.push_back(std::move(iface));
+        }
+        opts.objc_bridging_proxies = swift2ftlc::emit_objc_bridging_proxies(ifaces);
+    }
+    const auto objc_exports = swift2ftlc::emit_swift_objc_exports(parsed_files);
+    if (objc_exports.has_exports) {
+        opts.objc_swift_exports = objc_exports.cpp_registration;
+    }
+    if (emit_objc_header) {
+        const std::string hdr = objc_exports.has_exports
+                                    ? objc_exports.objc_header
+                                    : std::string("#pragma once\n#import <Foundation/Foundation.h>\n");
+        if (!write_file_if_changed(emit_objc_header, hdr)) {
+            std::fprintf(stderr, "swift2ftlc: cannot write %s\n", emit_objc_header);
+            return 1;
+        }
+    }
     const std::string cpp = swift2ftlc::lower_to_cpp23(parsed_files, opts);
     if (!write_file(out_path, cpp)) {
         std::fprintf(stderr, "swift2ftlc: cannot write %s\n", out_path);

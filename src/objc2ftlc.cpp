@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -569,6 +570,8 @@ bool is_non_receiver_keyword(std::string_view s) {
            s == "not_eq" || s == "co_await" || s == "co_return" || s == "co_yield";
 }
 
+bool read_file_all(const std::string& path, std::string& out);
+
 struct Transpiler {
     std::string_view src;
     const std::vector<Token>& toks;
@@ -580,6 +583,45 @@ struct Transpiler {
     bool parse_only = false;
     bool has_err = false;
     bool needs_runtime = false;
+    std::unordered_map<std::string, std::string> selector_ret_types = {
+        {"UTF8String", "const char*"},
+        {"count", "unsigned long"},
+        {"length", "unsigned long"},
+        {"intValue", "int"},
+        {"integerValue", "long"},
+        {"doubleValue", "double"},
+        {"boolValue", "signed char"},
+    };
+    std::vector<std::string> include_dirs;
+    std::unordered_set<std::string>* imported_headers = nullptr;
+
+    std::string normalize_objc_type(const std::string& raw) const {
+        std::string s;
+        for (char c : raw) {
+            if (c != ' ' && c != '\t') s += c;
+        }
+        if (s.empty() || s == "void") return "void";
+        if (s == "id" || s == "instancetype" || s == "::ftlc_objc::id") return "::ftlc_objc::id";
+        if (s == "NSInteger") return "long";
+        if (s == "NSUInteger") return "unsigned long";
+        if (s == "BOOL") return "signed char";
+        if (s == "CGFloat") return "double";
+        if (s == "constchar*" || s == "char*") return raw;
+        if (!s.empty() && s.back() == '*') {
+            std::string base = s.substr(0, s.size() - 1);
+            if (base.starts_with("NS") || base.starts_with("UI") || base.starts_with("VZ") ||
+                declared_classes.contains(base)) {
+                return "::ftlc_objc::id";
+            }
+        }
+        return raw;
+    }
+
+    std::string lookup_sel_ret(const std::string& sel) const {
+        auto it = selector_ret_types.find(sel);
+        if (it != selector_ret_types.end()) return it->second;
+        return "::ftlc_objc::id";
+    }
 
     std::string_view text(std::size_t i) const {
         return src.substr(toks[i].offset, toks[i].length);
@@ -838,6 +880,48 @@ struct Transpiler {
                 }
             } else if (p < raw.size() && raw[p] == '"') {
                 if (!parse_only) {
+                    std::size_t qend = raw.find('"', p + 1);
+                    if (qend != std::string_view::npos) {
+                        std::string rel(raw.substr(p + 1, qend - (p + 1)));
+                        std::string hdr_src;
+                        std::string resolved;
+                        for (const auto& dir : include_dirs) {
+                            std::string cand = dir.empty() ? rel : (dir + "/" + rel);
+                            if (read_file_all(cand, hdr_src)) {
+                                resolved = cand;
+                                break;
+                            }
+                        }
+                        if (!resolved.empty() &&
+                            (hdr_src.contains("@interface") ||
+                             hdr_src.contains("@protocol") ||
+                             hdr_src.contains("@property") ||
+                             hdr_src.contains("@class"))) {
+                            if (!imported_headers || imported_headers->insert(resolved).second) {
+                                Lexer hlex{hdr_src};
+                                std::vector<Token> htoks;
+                                if (hlex.tokenize(htoks)) {
+                                    Transpiler htp{hdr_src, htoks, {}, emitted_fw_headers, required_frameworks,
+                                                   required_fw_set, declared_classes, false, false, needs_runtime,
+                                                   selector_ret_types, include_dirs, imported_headers};
+                                    std::string hbody;
+                                    htp.lower_range(0, htoks.size(), hbody, false);
+                                    if (!htp.has_err) {
+                                        emitted_fw_headers = std::move(htp.emitted_fw_headers);
+                                        required_frameworks = std::move(htp.required_frameworks);
+                                        required_fw_set = std::move(htp.required_fw_set);
+                                        declared_classes = std::move(htp.declared_classes);
+                                        selector_ret_types = std::move(htp.selector_ret_types);
+                                        needs_runtime = needs_runtime || htp.needs_runtime;
+                                        out += hbody;
+                                        return;
+                                    }
+                                }
+                            } else {
+                                return;
+                            }
+                        }
+                    }
                     out += "#include ";
                     out += raw.substr(p);
                 }
@@ -1019,7 +1103,10 @@ struct Transpiler {
         if (!ma.has_keywords) {
             std::string_view sel_name = text(ma.recv_end);
             if (!parse_only) {
-                out += "::ftlc_objc::msg_send<::ftlc_objc::id>(";
+                std::string ret_ty = lookup_sel_ret(std::string(sel_name));
+                out += "::ftlc_objc::msg_send<";
+                out += ret_ty;
+                out += ">(";
                 out += recv_str;
                 out += ", FTLC_SEL(\"";
                 out += sel_name;
@@ -1121,7 +1208,14 @@ struct Transpiler {
         }
 
         if (!parse_only) {
-            out += "::ftlc_objc::msg_send<::ftlc_objc::id>(";
+            std::string ret_ty = lookup_sel_ret(selector);
+            const bool is_varargs = (selector == "stringWithFormat:" ||
+                                     selector == "localizedStringWithFormat:" ||
+                                     selector == "initWithFormat:" ||
+                                     selector == "appendFormat:");
+            out += is_varargs ? "::ftlc_objc::msg_send_varargs<" : "::ftlc_objc::msg_send<";
+            out += ret_ty;
+            out += ">(";
             out += recv_str;
             out += ", FTLC_SEL(\"";
             out += selector;
@@ -1323,14 +1417,18 @@ struct Transpiler {
             }
         }
 
-        // Capture class/protocol name
+        // Capture class/protocol name and optional superclass
         std::string cls_name;
+        std::string super_name = "NSObject";
         if (i < limit && toks[i].kind == TokKind::Ident) {
             cls_name = std::string(text(i));
             if (kind == "@interface" || kind == "@implementation") {
                 declared_classes.insert(cls_name);
             }
             ++i;
+            if (i + 1 < limit && toks[i].kind == TokKind::Colon && toks[i + 1].kind == TokKind::Ident) {
+                super_name = std::string(text(i + 1));
+            }
         }
 
         // Skip header up to body (superclass, category, generics, protocol list, optional ivar `{ ... }`)
@@ -1376,6 +1474,15 @@ struct Transpiler {
             out += cls_name;
             out += " = void;\n";
         }
+
+        struct ImplMethod {
+            bool is_class = false;
+            bool is_void = false;
+            std::string sel;
+            std::string fn_name;
+            std::vector<std::string> param_types;
+        };
+        std::vector<ImplMethod> impl_methods;
 
         // Parse body until `@end`
         bool found_end = false;
@@ -1433,6 +1540,7 @@ struct Transpiler {
             // Objective-C method declaration or definition: `- (Ret)sel...` or `+ (Ret)sel...`
             if ((k == TokKind::Minus || k == TokKind::Plus) &&
                 i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
+                const bool is_class_method = (k == TokKind::Plus);
                 std::size_t ret_open = i + 1;
                 std::size_t ret_close = find_matching(ret_open);
                 if (ret_close >= limit) {
@@ -1448,9 +1556,11 @@ struct Transpiler {
                     ret_type += tt;
                 }
                 if (ret_type.empty()) ret_type = "void";
+                ret_type = normalize_objc_type(ret_type);
 
                 std::size_t m = ret_close + 1;
                 std::string m_sel;
+                std::string m_sel_real;
                 std::vector<std::pair<std::string, std::string>> m_params;
                 while (m < limit && toks[m].kind != TokKind::Semi && toks[m].kind != TokKind::LBrace) {
                     if (toks[m].kind == TokKind::Ident) {
@@ -1458,6 +1568,8 @@ struct Transpiler {
                         if (m + 1 < limit && toks[m + 1].kind == TokKind::Colon) {
                             m_sel += part;
                             m_sel += '_';
+                            m_sel_real += part;
+                            m_sel_real += ':';
                             m += 2;
                             std::string ptype = "::ftlc_objc::id";
                             if (m < limit && toks[m].kind == TokKind::LParen) {
@@ -1471,6 +1583,7 @@ struct Transpiler {
                                     if (!ptype.empty()) ptype += ' ';
                                     ptype += tt;
                                 }
+                                ptype = normalize_objc_type(ptype);
                                 m = pc + 1;
                             }
                             std::string pname = "_arg";
@@ -1481,6 +1594,7 @@ struct Transpiler {
                             m_params.emplace_back(std::move(ptype), std::move(pname));
                         } else if (m_sel.empty()) {
                             m_sel = std::string(part);
+                            m_sel_real = std::string(part);
                             ++m;
                         } else {
                             // Attributes like NS_AVAILABLE(...) or __attribute__((...))
@@ -1492,6 +1606,7 @@ struct Transpiler {
                         m = pc + 1;
                     } else if (toks[m].kind == TokKind::Colon) {
                         m_sel += '_';
+                        m_sel_real += ':';
                         ++m;
                         if (m < limit && toks[m].kind == TokKind::LParen) {
                             std::size_t pc = find_matching(m);
@@ -1504,20 +1619,24 @@ struct Transpiler {
                     }
                 }
 
+                if (!m_sel_real.empty()) {
+                    selector_ret_types[m_sel_real] = ret_type;
+                }
+
                 if (m < limit && toks[m].kind == TokKind::LBrace) {
                     std::size_t body_close = find_matching(m);
                     if (body_close >= limit) {
                         fail(m, "unmatched '{' in method body");
                         return limit;
                     }
+                    std::string fn_name = (cls_name.empty() ? std::string("ObjC") : cls_name) + "_" +
+                                          (m_sel.empty() ? std::string("method") : m_sel);
                     if (!parse_only) {
                         needs_runtime = true;
-                        out += "\nstatic ";
+                        out += "\nextern \"C\" __attribute__((noinline)) ";
                         out += ret_type;
                         out += ' ';
-                        out += cls_name.empty() ? "ObjC" : cls_name;
-                        out += '_';
-                        out += m_sel.empty() ? "method" : m_sel;
+                        out += fn_name;
                         out += "(::ftlc_objc::id self, ::ftlc_objc::SEL _cmd";
                         for (const auto& [pt, pn] : m_params) {
                             out += ", ";
@@ -1531,6 +1650,11 @@ struct Transpiler {
                     if (!parse_only) {
                         out += trivia(body_close);
                         out += "}\n";
+                        if (kind == "@implementation" && !cls_name.empty() && !m_sel_real.empty()) {
+                            std::vector<std::string> pts;
+                            for (const auto& [pt, pn] : m_params) pts.push_back(pt);
+                            impl_methods.push_back(ImplMethod{is_class_method, ret_type == "void", m_sel_real, fn_name, std::move(pts)});
+                        }
                     }
                     i = body_close + 1;
                     continue;
@@ -1549,6 +1673,44 @@ struct Transpiler {
 
         if (!found_end && !has_err) {
             fail(start, "missing @end for " + std::string(kind));
+        }
+        if (!parse_only && !has_err && kind == "@implementation" && !cls_name.empty()) {
+            needs_runtime = true;
+            for (const auto& im : impl_methods) {
+                out += im.is_void ? "\nFTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "\nFTLC_NATIVE_PTR_CALL(__ftlc_np_";
+                out += im.fn_name;
+                out += ", ";
+                out += im.fn_name;
+                out += "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
+                for (const auto& pt : im.param_types) {
+                    if (pt == "::ftlc_objc::id" || pt.ends_with("*")) {
+                        out += ", reinterpret_cast<";
+                        out += pt;
+                        out += ">(_v)";
+                    } else {
+                        out += ", static_cast<";
+                        out += pt;
+                        out += ">(_v)";
+                    }
+                }
+                out += "))\n";
+            }
+            out += "\nstatic const int __ftlc_objc_reg_";
+            out += cls_name;
+            out += "_init = []() -> int {\n    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"";
+            out += cls_name;
+            out += "\", \"";
+            out += super_name;
+            out += "\");\n";
+            for (const auto& im : impl_methods) {
+                out += im.is_class ? "    ::ftlc_objc::add_class_method(_c, \""
+                                   : "    ::ftlc_objc::add_method(_c, \"";
+                out += im.sel;
+                out += "\", __ftlc_np_";
+                out += im.fn_name;
+                out += "());\n";
+            }
+            out += "    ::ftlc_objc::register_class(_c);\n    return 1;\n}();\n";
         }
         return i;
     }
@@ -2041,6 +2203,7 @@ int main(int argc, char** argv) {
     bool parse_only = false;
     bool quiet = false;
     std::string out_path;
+    std::vector<std::string> include_dirs;
     std::vector<std::string> inputs;
 
     for (int i = 1; i < argc; ++i) {
@@ -2051,8 +2214,12 @@ int main(int argc, char** argv) {
             quiet = true;
         } else if (arg == "-o" && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (arg == "-I" && i + 1 < argc) {
+            include_dirs.emplace_back(argv[++i]);
+        } else if (arg.size() > 2 && arg.starts_with("-I")) {
+            include_dirs.emplace_back(arg.substr(2));
         } else if (arg == "-h" || arg == "--help") {
-            std::fprintf(stderr, "Usage: objc2ftlc [--parse-only] [-q] [-o out.cpp] <input.m|.mm> ...\n");
+            std::fprintf(stderr, "Usage: objc2ftlc [--parse-only] [-q] [-I dir] [-o out.cpp] <input.m|.mm> ...\n");
             return 0;
         } else {
             inputs.emplace_back(arg);
@@ -2116,7 +2283,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::vector<std::string> dirs = include_dirs;
+    const std::size_t slash = inputs[0].find_last_of('/');
+    dirs.insert(dirs.begin(), slash == std::string::npos ? std::string(".") : inputs[0].substr(0, slash));
+    std::unordered_set<std::string> imported;
+
     Transpiler tp{src, toks, {}, {}, {}, {}, {}, false, false, false};
+    tp.include_dirs = std::move(dirs);
+    tp.imported_headers = &imported;
     std::string output;
     if (!tp.run(output)) {
         std::fprintf(stderr, "%s:%u:%u: error: %s\n",

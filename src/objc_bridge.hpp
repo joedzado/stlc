@@ -1,0 +1,41 @@
+#pragma once
+
+#include "ast.hpp"
+
+#include <string>
+#include <vector>
+
+namespace swift2ftlc {
+
+struct ObjCParam {
+    std::string sel_part;
+    std::string raw_type;
+    std::string name;
+};
+
+struct ObjCMethod {
+    bool is_class = false;
+    std::string ret_type;
+    std::string selector;      // e.g. "greetWithName:" or "version"
+    std::string swift_name;    // e.g. "greet" or "version"
+    std::vector<ObjCParam> params;
+};
+
+struct ObjCInterface {
+    std::string name;
+    std::string super_name = "NSObject";
+    std::vector<ObjCMethod> methods;
+};
+
+std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& src);
+std::string emit_objc_bridging_proxies(const std::vector<ObjCInterface>& ifaces);
+
+struct SwiftObjCExport {
+    std::string cpp_registration;  // IMP trampolines + [[gnu::constructor]] libobjc registration
+    std::string objc_header;       // Generated *-Swift.h content
+    bool has_exports = false;
+};
+
+SwiftObjCExport emit_swift_objc_exports(const std::vector<SourceFile>& files);
+
+}  // namespace swift2ftlc
