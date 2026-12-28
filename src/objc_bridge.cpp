@@ -1401,10 +1401,9 @@ SwiftObjCExport emit_swift_objc_exports(
             }
 
             if (ret.is_void) {
-                cpp += "    " + call + ";\n";
+                cpp += "    try { " + call + "; } catch (...) {}\n";
             } else {
-                cpp += "    auto _res = " + call + ";\n";
-                cpp += "    return ::ftlc_bridge::to_objc(_res);\n";
+                cpp += "    try { auto _res = " + call + "; return ::ftlc_bridge::to_objc(_res); } catch (...) { return " + ret.objc_abi + "{}; }\n";
             }
             cpp += "}\n";
             cpp += (ret.is_void ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_") +

@@ -62,6 +62,7 @@ inline FTLC_IMPORT_SLOT(slot_class_addIvar, "/usr/lib/libobjc.A.dylib", "_class_
 inline FTLC_IMPORT_SLOT(slot_class_getInstanceVariable, "/usr/lib/libobjc.A.dylib", "_class_getInstanceVariable");
 inline FTLC_IMPORT_SLOT(slot_ivar_getOffset, "/usr/lib/libobjc.A.dylib", "_ivar_getOffset");
 inline FTLC_IMPORT_SLOT(slot_object_getClass, "/usr/lib/libobjc.A.dylib", "_object_getClass");
+inline FTLC_IMPORT_SLOT(slot_class_isMetaClass, "/usr/lib/libobjc.A.dylib", "_class_isMetaClass");
 inline FTLC_IMPORT_SLOT(slot_objc_msgSendSuper2, "/usr/lib/libobjc.A.dylib", "_objc_msgSendSuper2");
 inline FTLC_IMPORT_SLOT(slot_objc_setAssociatedObject, "/usr/lib/libobjc.A.dylib", "_objc_setAssociatedObject");
 inline FTLC_IMPORT_SLOT(slot_objc_getAssociatedObject, "/usr/lib/libobjc.A.dylib", "_objc_getAssociatedObject");
@@ -150,6 +151,13 @@ struct objc_super {
 
 template <typename Ret = id, typename... Args>
 inline Ret msg_send_super(id receiver, Class current_cls, SEL selector, Args... args) {
+    if (receiver && current_cls) {
+        auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+        auto is_meta = reinterpret_cast<bool (*)(Class)>(static_cast<std::uintptr_t>(detail::slot_class_isMetaClass.target));
+        if (is_meta(ogc(receiver))) {
+            current_cls = ogc(reinterpret_cast<id>(current_cls));
+        }
+    }
     objc_super sup{receiver, current_cls};
     auto fn = reinterpret_cast<Ret (*)(objc_super*, SEL, Args...)>(
         static_cast<std::uintptr_t>(detail::slot_objc_msgSendSuper2.target));
@@ -330,6 +338,15 @@ inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
             }
         }
     }
+    if constexpr (std::is_void_v<Ret> && sizeof...(Args) == 1) {
+        static SEL s_add = sel("addObject:");
+        if (selector == s_add) {
+            auto a0 = std::get<0>(std::tuple<Args...>(args...));
+            if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
+                if (!a0) return;
+            }
+        }
+    }
     if constexpr (!std::is_void_v<Ret>) {
         if constexpr (sizeof(Ret) > 16) {
             if (!receiver) return Ret{};
@@ -392,10 +409,24 @@ struct Block<R(Args...)> {
 
     Block() = default;
     Block(std::nullptr_t) : fn(nullptr) {}
-    Block(const Block&) = default;
-    Block(Block&&) = default;
-    Block& operator=(const Block&) = default;
-    Block& operator=(Block&&) = default;
+    Block(const Block& o) {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
+        if (p) fn = o.fn;
+    }
+    Block(Block&& o) noexcept {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
+        if (p) fn = std::move(o.fn);
+    }
+    Block& operator=(const Block& o) {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
+        if (p) fn = o.fn; else fn = nullptr;
+        return *this;
+    }
+    Block& operator=(Block&& o) noexcept {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
+        if (p) fn = std::move(o.fn); else fn = nullptr;
+        return *this;
+    }
     Block& operator=(std::nullptr_t) { fn = nullptr; return *this; }
 
     Block(id raw) {
@@ -436,19 +467,30 @@ struct Block<R(Args...)> {
     }
 
     operator id() const {
-        if (!fn) return nullptr;
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
+        if (!p || !fn) return nullptr;
         return ns_value_ptr(new std::function<R(Args...)>(fn));
     }
 
-    explicit operator bool() const { return static_cast<bool>(fn); }
-    bool operator==(std::nullptr_t) const { return !fn; }
-    bool operator!=(std::nullptr_t) const { return static_cast<bool>(fn); }
+    explicit operator bool() const {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
+        return p && static_cast<bool>(fn);
+    }
+    bool operator==(std::nullptr_t) const {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
+        return !p || !fn;
+    }
+    bool operator!=(std::nullptr_t) const {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
+        return p && static_cast<bool>(fn);
+    }
 
     R operator()(Args... args) const {
+        volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
         if constexpr (std::is_same_v<R, void>) {
-            if (fn) fn(args...);
+            if (p && fn) fn(args...);
         } else {
-            return fn ? fn(args...) : R{};
+            return (p && fn) ? fn(args...) : R{};
         }
     }
     template <typename... UArgs>

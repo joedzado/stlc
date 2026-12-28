@@ -301,6 +301,7 @@ struct Codegen {
     // Set of (TypeName, prop_name) that are emitted as C++ 0-arg getter methods
     std::set<std::pair<std::string, std::string>> computed_props;
     std::unordered_set<std::string> static_computed_prop_names;
+    std::unordered_set<const void*> lazy_static_lets;
     std::set<std::pair<std::string, std::string>> stored_fields;
     std::set<std::pair<std::string, std::string>> dict_fields;
     std::set<std::pair<std::string, std::string>> instance_stored_fields;
@@ -1688,11 +1689,14 @@ struct Codegen {
                     }
                     if (!opts.swift_c_decls_include.empty() && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
                         e->lhs->text == "Self" && !current_type.empty() && !generic_types.contains(current_type)) {
-                        return current_type + "{}";
+                        return "swiftrt::Any{}";
                     }
                     if (!opts.swift_c_decls_include.empty() && e->lhs && is_type_chain(e->lhs.get())) {
                         std::string qbase = qualify_type_chain(e->lhs.get());
                         const std::string& leaf = e->lhs->text;
+                        if (qbase == current_type || leaf == current_type) {
+                            return "swiftrt::Any{}";
+                        }
                         if (!qbase.empty() && !qbase.starts_with("std::") && !qbase.starts_with("swiftrt::") &&
                             !qbase.contains('<') && !generic_types.contains(qbase) && !generic_types.contains(leaf)) {
                             auto tit = all_types_map.find(qbase);
@@ -6888,20 +6892,24 @@ struct Codegen {
                         }
                     }
                     auto saved_cb_params = current_param_names;
+                    std::vector<std::string> res_checks;
+                    std::vector<std::string> res_binds;
                     if (has_case_bind) {
                         indent(); out += "{\n";
                         ++indent_level;
                         for (const auto& ci : s->conditions) {
                             if (ci.kind == ConditionItem::Kind::CaseBinding) {
-                                if (ci.case_name == "success" && ci.case_bindings.size() == 1 && ci.expr) {
+                                if ((ci.case_name == "success" || ci.case_name == "failure") && ci.case_bindings.size() == 1 && ci.expr) {
+                                    std::string rtmp = "_res_" + std::to_string(++temp_counter);
                                     indent();
-                                    out += "auto " + sanitize_ident(ci.case_bindings[0]) + " = swiftrt::result_value(" + lower_expr(ci.expr.get()) + ");\n";
-                                    current_param_names.insert(sanitize_ident(ci.case_bindings[0]));
-                                    continue;
-                                }
-                                if (ci.case_name == "failure" && ci.case_bindings.size() == 1 && ci.expr) {
-                                    indent();
-                                    out += "auto " + sanitize_ident(ci.case_bindings[0]) + " = swiftrt::result_error(" + lower_expr(ci.expr.get()) + ");\n";
+                                    out += "const auto& " + rtmp + " = " + lower_expr(ci.expr.get()) + ";\n";
+                                    if (ci.case_name == "success") {
+                                        res_checks.push_back("swiftrt::result_is_success(" + rtmp + ")");
+                                        res_binds.push_back("auto " + sanitize_ident(ci.case_bindings[0]) + " = swiftrt::result_value(" + rtmp + ");\n");
+                                    } else {
+                                        res_checks.push_back("!swiftrt::result_is_success(" + rtmp + ")");
+                                        res_binds.push_back("auto " + sanitize_ident(ci.case_bindings[0]) + " = swiftrt::result_error(" + rtmp + ");\n");
+                                    }
                                     current_param_names.insert(sanitize_ident(ci.case_bindings[0]));
                                     continue;
                                 }
@@ -6920,16 +6928,26 @@ struct Codegen {
                     }
                     indent();
                     out += "if (";
+                    std::size_t rc_idx = 0;
                     for (std::size_t i = 0; i < s->conditions.size(); ++i) {
                         if (i) out += " && ";
                         if (s->conditions[i].kind == ConditionItem::Kind::Expr) {
                             out += lower_expr(s->conditions[i].expr.get());
+                        } else if (s->conditions[i].kind == ConditionItem::Kind::CaseBinding &&
+                                   (s->conditions[i].case_name == "success" || s->conditions[i].case_name == "failure") &&
+                                   s->conditions[i].case_bindings.size() == 1 && s->conditions[i].expr &&
+                                   rc_idx < res_checks.size()) {
+                            out += res_checks[rc_idx++];
                         } else {
                             out += "true";
                         }
                     }
                     out += ") {\n";
                     ++indent_level;
+                    for (const auto& rb : res_binds) {
+                        indent();
+                        out += rb;
+                    }
                     emit_stmt_list(s->stmts, implicit_return);
                     --indent_level;
                     indent(); out += "}";
@@ -7700,21 +7718,36 @@ struct Codegen {
                         if (split_units && !struct_name.empty() && !any_enclosing_generic(struct_name)) {
                             const std::string decl_ty = (ty == "auto" || ty == "void") ? "swiftrt::Any" : ty;
                             const std::string fq_s = qualified_current_struct(struct_name);
+                            const std::string fq_decl = (!fq_s.contains("::") && c_func_names_set.contains(fq_s))
+                                                            ? ("swiftrt::tag_t<struct " + fq_s + ">")
+                                                            : fq_s;
+                            bool is_task_local = false;
+                            for (const auto& at : d->attrs) if (at.name == "TaskLocal") is_task_local = true;
+                            if (lazy_static_lets.contains(&b) && !is_task_local && b.init) {
+                                indent();
+                                out += "static " + decl_ty + "& " + sv_name + "();\n";
+                                bool prev_svi = in_static_var_init;
+                                in_static_var_init = true;
+                                std::string rhs = lower_expr(b.init.get(), ty == "auto" ? "" : ty);
+                                in_static_var_init = prev_svi;
+                                std::string val_ty = "std::remove_reference_t<decltype(" + fq_decl + "::" + sv_name + "())>";
+                                std::string def = "decltype(" + fq_decl + "::" + sv_name + "()) " + fq_s + "::" + sv_name + "() {\n"
+                                                  "    static auto _v = []() -> " + val_ty + " { return swiftrt::static_eval<" + val_ty + ">([&]() { return " + rhs + "; }); }();\n"
+                                                  "    return _v;\n"
+                                                  "}\n";
+                                unit_bodies[file_idx_of(d)] += def;
+                                continue;
+                            }
                             indent();
                             out += "static " + decl_ty + " " + sv_name + ";\n";
                             if (b.init) {
                                 indent();
                                 out += "static __attribute__((noinline)) int __ftlc_sinit_" + sv_name + "();\n";
                             }
-                            bool is_task_local = false;
-                            for (const auto& at : d->attrs) if (at.name == "TaskLocal") is_task_local = true;
                             if (is_task_local) {
                                 indent();
                                 out += "inline static swiftrt::TaskLocal<" + decl_ty + "> _" + sv_name + "{};\n";
                             }
-                            const std::string fq_decl = (!fq_s.contains("::") && c_func_names_set.contains(fq_s))
-                                                            ? ("swiftrt::tag_t<struct " + fq_s + ">")
-                                                            : fq_s;
                             std::string def;
                             if (b.init) {
                                 bool prev_svi = in_static_var_init;
@@ -7726,7 +7759,7 @@ struct Codegen {
                                 }
                                 static std::size_t sreg_seq = 0;
                                 def = "decltype(" + fq_decl + "::" + sv_name + ") " + fq_s + "::" + sv_name + "{};\n"
-                                      "int " + fq_s + "::__ftlc_sinit_" + sv_name + "() { auto _v = [&]() -> decltype(" + fq_decl + "::" + sv_name + ") { return " + rhs + "; }(); " + sv_name + " = std::move(_v); return 1; }\n"
+                                      "int " + fq_s + "::__ftlc_sinit_" + sv_name + "() { try { auto _v = [&]() -> decltype(" + fq_decl + "::" + sv_name + ") { return " + rhs + "; }(); " + sv_name + " = std::move(_v); } catch (...) {} return 1; }\n"
                                       "static const int __ftlc_sreg_" + std::to_string(++sreg_seq) + " = " + fq_s + "::__ftlc_sinit_" + sv_name + "();\n";
                             } else {
                                 def = "decltype(" + fq_decl + "::" + sv_name + ") " + fq_s + "::" + sv_name + "{};\n";
@@ -12271,11 +12304,19 @@ struct Codegen {
                         dict_fields.insert({tname, b.name});
                     }
                 }
+                bool is_tl = false;
+                for (const auto& at : m->attrs) if (at.name == "TaskLocal") is_tl = true;
                 if (b.has_getter) {
                     computed_props.insert({tname, b.name});
                     if (m->is_static || m->is_class_member) static_computed_prop_names.insert(b.name);
-                }
-                else {
+                } else if (split_units && !tname.empty() && !is_tl &&
+                           !generic_types.contains(tname) && (parent_tname.empty() || !generic_types.contains(parent_tname)) &&
+                           (m->is_static || m->is_class_member) && m->is_let &&
+                           b.init && (b.init->kind == Expr::Kind::Call || b.init->kind == Expr::Kind::Try)) {
+                    lazy_static_lets.insert(&b);
+                    computed_props.insert({tname, b.name});
+                    static_computed_prop_names.insert(b.name);
+                } else {
                     stored_field_names.insert(b.name);
                     if (!tname.empty()) {
                         stored_fields.insert({tname, b.name});
@@ -14085,7 +14126,7 @@ struct Codegen {
                                "  template <typename _T> requires requires { _T::_static_" + dn + "(); } operator _T() const { return _T::_static_" + dn + "(); }\n"
                                "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && requires { _T::_static_" + dn + "; }) operator _T() const { return _T::_static_" + dn + "; }\n"
                                "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_ok + ") operator _T() const { return _T::" + dn + "; }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_fn + ") operator _T() const { return _T::" + dn + "(); }\n"
+                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_fn + ") operator _T() const { static thread_local bool _in = false; if (_in) return _T{}; _in = true; auto _r = _T::" + dn + "(); _in = false; return _r; }\n"
                                "  template <typename _T> requires requires { _T::_static_" + dn + "(); } operator std::optional<_T>() const { return _T::_static_" + dn + "(); }\n"
                                "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && requires { _T::_static_" + dn + "; }) operator std::optional<_T>() const { return _T::_static_" + dn + "; }\n"
                                "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_ok + ") operator std::optional<_T>() const { return _T::" + dn + "; }\n"

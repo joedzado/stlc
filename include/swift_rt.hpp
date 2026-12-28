@@ -1258,7 +1258,7 @@ Array<T> make_array(std::initializer_list<T> init) {
 Array(const std::string&) -> Array<char>;
 
 template <typename Ret = void, typename F>
-inline auto static_eval(F&& f) noexcept {
+inline auto static_eval(F&& f) {
     if constexpr (std::is_void_v<Ret>) {
         try {
             return f();
@@ -1906,6 +1906,8 @@ struct Fn<Ret(Args...)> {
                     return Ret{};
                 }
             };
+        } else if constexpr (sizeof...(Args) == 0 && !std::is_void_v<Ret> && std::is_convertible_v<F, Ret>) {
+            fn = [val = static_cast<Ret>(std::forward<F>(f))]() -> Ret { return val; };
         }
     }
     Ret operator()(Args... a) const {
@@ -2032,6 +2034,9 @@ inline bool set_contains(const C& c, const V& v) {
         else return false;
     } else if constexpr (requires { c.contains(v); }) {
         return c.contains(v);
+    } else if constexpr (requires { c.lowerBound; c.upperBound; }) {
+        return static_cast<decltype(c.lowerBound)>(v) >= c.lowerBound &&
+               static_cast<decltype(c.upperBound)>(v) <= c.upperBound;
     } else {
         return false;
     }
@@ -5123,7 +5128,9 @@ inline void assign_subscript(D& d, const K& k, const std::optional<V>& v) {
 }
 template <typename D, typename K, typename V>
 inline void assign_subscript(D& d, const K& k, const V& v) {
-    d[k] = v;
+    if constexpr (requires { d[k] = v; }) d[k] = v;
+    else if constexpr (std::is_const_v<D> && requires { const_cast<std::remove_const_t<D>&>(d)[k] = v; })
+        const_cast<std::remove_const_t<D>&>(d)[k] = v;
 }
 inline Array<std::size_t> drop_last(const IndicesProp& p, std::size_t k = 1) {
     Array<std::size_t> out;
@@ -7351,42 +7358,63 @@ inline auto void_safe_eval(F&& fn) {
 }
 template <typename S = Any, typename F = Any>
 struct Result {
-    S value{};
-    F error{};
-    bool ok = true;
-    bool isSuccess = true;
+    std::optional<S> _val{};
+    std::optional<F> _err{};
+    bool ok = false;
+    bool isSuccess = false;
     Result() = default;
     template <typename _S = S> requires std::is_copy_constructible_v<_S>
-    Result(const _S& v) : value(v), ok(true), isSuccess(true) {}
-    Result(S&& v) : value(std::move(v)), ok(true), isSuccess(true) {}
+    Result(const _S& v) : _val(std::in_place, v), ok(true), isSuccess(true) {}
+    Result(S&& v) : _val(std::in_place, std::move(v)), ok(true), isSuccess(true) {}
     template <typename F2>
     requires (!std::is_same_v<F2, F> && std::is_convertible_v<F2, F>)
-    Result(const Result<S, F2>& r) : value(r.value), error(r.error), ok(r.ok), isSuccess(r.isSuccess) {}
-    S get() const { return value; }
+    Result(const Result<S, F2>& r) : _val(r._val), ok(r.ok), isSuccess(r.isSuccess) {
+        if (r._err.has_value()) _err.emplace(static_cast<F>(*r._err));
+    }
+    S get() const { return _val.has_value() ? *_val : S{}; }
     std::optional<S> successValue() const {
-        if constexpr (std::is_copy_constructible_v<S>) return ok ? std::optional<S>(value) : std::nullopt;
+        if constexpr (std::is_copy_constructible_v<S>) return (ok && _val.has_value()) ? _val : std::nullopt;
         else return std::nullopt;
     }
-    std::optional<F> failureValue() const { return ok ? std::nullopt : std::optional<F>(error); }
+    std::optional<F> failureValue() const {
+        return ok ? std::nullopt : (_err.has_value() ? _err : std::optional<F>(std::in_place, F{}));
+    }
     template <typename SFn, typename FFn>
     auto handle(SFn&& s_fn, FFn&& f_fn) const {
-        using SR = std::decay_t<decltype(s_fn(value))>;
-        using FR = std::decay_t<decltype(f_fn(error))>;
+        using SR = std::decay_t<decltype(s_fn(*_val))>;
+        using FR = std::decay_t<decltype(f_fn(*_err))>;
         if constexpr (std::is_void_v<SR> && std::is_void_v<FR>) {
-            if (ok) s_fn(value); else f_fn(error);
+            if (ok && _val.has_value()) s_fn(*_val);
+            else if (_err.has_value()) f_fn(*_err);
+            else f_fn(F{});
         } else if constexpr (std::is_same_v<SR, FR>) {
-            return ok ? s_fn(value) : f_fn(error);
+            return (ok && _val.has_value()) ? s_fn(*_val) : (_err.has_value() ? f_fn(*_err) : f_fn(F{}));
         } else if constexpr (std::is_convertible_v<FR, SR>) {
-            return ok ? s_fn(value) : static_cast<SR>(f_fn(error));
+            return (ok && _val.has_value()) ? s_fn(*_val) : static_cast<SR>(_err.has_value() ? f_fn(*_err) : f_fn(F{}));
         } else if constexpr (std::is_convertible_v<SR, FR>) {
-            return ok ? static_cast<FR>(s_fn(value)) : f_fn(error);
+            return (ok && _val.has_value()) ? static_cast<FR>(s_fn(*_val)) : (_err.has_value() ? f_fn(*_err) : f_fn(F{}));
         } else {
-            return ok ? Any(s_fn(value)) : Any(f_fn(error));
+            return (ok && _val.has_value()) ? Any(s_fn(*_val)) : Any(_err.has_value() ? f_fn(*_err) : f_fn(F{}));
         }
     }
-    static Result success(const S& v) { Result r; r.value = v; r.ok = true; r.isSuccess = true; return r; }
-    static Result failure(const F& e) { Result r; r.error = e; r.ok = false; r.isSuccess = false; return r; }
-    template <typename U> static Result failure(const U&) { Result r; r.ok = false; r.isSuccess = false; return r; }
+    template <typename U = S>
+    static Result success(U&& v) {
+        Result r;
+        if constexpr (std::is_constructible_v<S, U&&>) {
+            r._val.emplace(std::forward<U>(v));
+            r.ok = true;
+            r.isSuccess = true;
+        }
+        return r;
+    }
+    template <typename U = F>
+    static Result failure(U&& e) {
+        Result r;
+        if constexpr (std::is_constructible_v<F, U&&>) r._err.emplace(std::forward<U>(e));
+        r.ok = false;
+        r.isSuccess = false;
+        return r;
+    }
 };
 template <typename F>
 struct Result<void, F> {
@@ -7454,24 +7482,47 @@ inline _R result_success_eval(F&& fn) {
     }
 }
 template <typename S, typename F>
+inline bool result_is_success(const Result<S, F>& r) {
+    if constexpr (std::is_void_v<S>) return r.ok;
+    else return r.ok && r._val.has_value();
+}
+template <typename S, typename F>
+inline bool result_is_success(const std::optional<Result<S, F>>& r) {
+    return r.has_value() && result_is_success(*r);
+}
+template <typename T>
+inline bool result_is_success(const T&) { return false; }
+template <typename S, typename F>
 inline auto result_value(const Result<S, F>& r) {
     if constexpr (std::is_void_v<S>) return Any{};
-    else return r.value;
+    else return r.get();
+}
+template <typename S, typename F>
+inline auto result_value(const std::optional<Result<S, F>>& r) {
+    if constexpr (std::is_void_v<S>) return Any{};
+    else return r.has_value() ? r->get() : S{};
 }
 template <typename T>
 inline Any result_value(const T&) { return Any{}; }
 template <typename S, typename F>
-inline F result_error(const Result<S, F>& r) { return r.error; }
+inline F result_error(const Result<S, F>& r) {
+    if constexpr (std::is_void_v<S>) return r.error;
+    else return r._err.has_value() ? *r._err : F{};
+}
+template <typename S, typename F>
+inline F result_error(const std::optional<Result<S, F>>& r) {
+    return r.has_value() ? result_error(*r) : F{};
+}
 template <typename T>
 inline AnyError result_error(const T&) { return AnyError{}; }
 template <typename S, typename F, typename Fn>
 inline auto map(const Result<S, F>& r, Fn&& fn) {
     if constexpr (std::is_void_v<S>) {
         using R = std::decay_t<decltype(fn())>;
-        return Result<R, F>{fn()};
+        return r.ok ? Result<R, F>::success(fn()) : Result<R, F>::failure(result_error(r));
     } else {
-        using R = std::decay_t<decltype(fn(r.value))>;
-        return Result<R, F>{fn(r.value)};
+        using R = std::decay_t<decltype(fn(*r._val))>;
+        return (r.ok && r._val.has_value()) ? Result<R, F>::success(fn(*r._val)) : Result<R, F>::failure(result_error(r));
     }
 }
 namespace CInterop {

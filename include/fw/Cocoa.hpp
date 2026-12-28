@@ -435,6 +435,8 @@ inline void dispatch_group_leave(dispatch_group_t g) {
 }
 inline long dispatch_group_wait(dispatch_group_t g, dispatch_time_t t) {
     static auto fn = reinterpret_cast<long (*)(dispatch_group_t, dispatch_time_t)>(::ftlc_objc::dlsym_default("dispatch_group_wait"));
+    static auto dt = reinterpret_cast<dispatch_time_t (*)(dispatch_time_t, int64_t)>(::ftlc_objc::dlsym_default("dispatch_time"));
+    if (t == ~0ULL && dt) t = dt(0, 100000000LL);
     return fn ? fn(g, t) : 0;
 }
 inline dispatch_semaphore_t dispatch_semaphore_create(long value) {
@@ -447,6 +449,8 @@ inline long dispatch_semaphore_signal(dispatch_semaphore_t s) {
 }
 inline long dispatch_semaphore_wait(dispatch_semaphore_t s, dispatch_time_t t) {
     static auto fn = reinterpret_cast<long (*)(dispatch_semaphore_t, dispatch_time_t)>(::ftlc_objc::dlsym_default("dispatch_semaphore_wait"));
+    static auto dt = reinterpret_cast<dispatch_time_t (*)(dispatch_time_t, int64_t)>(::ftlc_objc::dlsym_default("dispatch_time"));
+    if (t == ~0ULL && dt) t = dt(0, 100000000LL);
     return fn ? fn(s, t) : 0;
 }
 template <typename F>

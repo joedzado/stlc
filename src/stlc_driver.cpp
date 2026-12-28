@@ -982,18 +982,61 @@ int main(int argc, char** argv) {
     fs::create_directories(macos_dir);
     fs::create_directories(res_dir);
     const fs::path bin_path = macos_dir / mf.product_name;
+    {
+        std::error_code ec;
+        fs::remove(bin_path, ec);
+    }
 
     // Link order guarantees static constructors run in dependency order:
     // 1. macos_dylib_shims.o (dlopen system + embedded frameworks)
-    // 2. Non-category Obj-C/C .o files (register all Obj-C classes)
+    // 2. Non-category Obj-C/C .o files, topologically sorted so every superclass registers before its subclasses
     // 3. Category Obj-C .o files (*+*.o, attach categories to registered classes)
     // 4. Swift shard .o files (register Swift @objc classes & methods)
     std::vector<std::string> link_args = {"ftlc", "-std=c++23", opt_flag};
     link_args.push_back(shims_o.string());
+    std::vector<const CompileJob*> non_cat;
     for (const auto& j : objc_jobs) {
         if (j.obj != shims_o && !j.obj.filename().string().contains('+')) {
-            link_args.push_back(j.obj.string());
+            non_cat.push_back(&j);
         }
+    }
+    {
+        std::unordered_map<std::string, std::size_t> cls_owner;
+        std::vector<std::vector<std::string>> super_deps(non_cat.size());
+        const std::string needle = "::ftlc_objc::allocate_class(\"";
+        for (std::size_t i = 0; i < non_cat.size(); ++i) {
+            if (non_cat[i]->src.extension() != ".cpp") continue;
+            std::string txt = read_all(non_cat[i]->src);
+            std::size_t pos = 0;
+            while ((pos = txt.find(needle, pos)) != std::string::npos) {
+                pos += needle.size();
+                std::size_t q1 = txt.find('"', pos);
+                if (q1 == std::string::npos) break;
+                std::string cls = txt.substr(pos, q1 - pos);
+                cls_owner[cls] = i;
+                std::size_t q2 = txt.find('"', q1 + 1);
+                if (q2 != std::string::npos) {
+                    std::size_t q3 = txt.find('"', q2 + 1);
+                    if (q3 != std::string::npos) {
+                        std::string sup = txt.substr(q2 + 1, q3 - q2 - 1);
+                        if (!sup.empty() && sup != cls) super_deps[i].push_back(std::move(sup));
+                    }
+                }
+                pos = q1 + 1;
+            }
+        }
+        std::vector<uint8_t> vis(non_cat.size(), 0);
+        auto visit = [&](auto& self, std::size_t i) -> void {
+            if (vis[i]) return;
+            vis[i] = 1;
+            for (const auto& sup : super_deps[i]) {
+                auto it = cls_owner.find(sup);
+                if (it != cls_owner.end() && it->second != i) self(self, it->second);
+            }
+            vis[i] = 2;
+            link_args.push_back(non_cat[i]->obj.string());
+        };
+        for (std::size_t i = 0; i < non_cat.size(); ++i) visit(visit, i);
     }
     for (const auto& j : objc_jobs) {
         if (j.obj != shims_o && j.obj.filename().string().contains('+')) {
