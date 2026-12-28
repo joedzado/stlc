@@ -1240,6 +1240,76 @@ SwiftObjCExport emit_swift_objc_exports(
         }
 
         std::vector<RegEntry> regs;
+        std::unordered_set<std::string> reg_sels;
+
+        // Register `@objc` property getters and setters using shared ABI-typed IMPs.
+        if (emit_units_mode) {
+            auto prop_imp_kind = [](const std::string& pdecl) -> std::string {
+                if (pdecl == "BOOL") return "i8";
+                if (pdecl == "NSInteger" || pdecl == "NSUInteger" || pdecl == "int" || pdecl == "uint32_t" ||
+                    pdecl == "short" || pdecl == "unichar" || pdecl == "int8_t" || pdecl == "uint8_t") return "i64";
+                if (pdecl == "double") return "f64";
+                if (pdecl == "float") return "f32";
+                if (pdecl == "CGRect" || pdecl == "CGSize" || pdecl == "CGPoint" || pdecl == "NSRange") return pdecl;
+                return "id";
+            };
+            for (const auto& m : d->members) {
+                if (!m || m->kind != Decl::Kind::Var) continue;
+                if (!is_objc_decl && !has_attr(*m, "objc")) continue;
+                const std::string exp = get_objc_explicit(*m);
+                const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
+                for (const auto& b : m->bindings) {
+                    if (b.name.empty()) continue;
+                    std::string pdecl = "id";
+                    if (b.type) {
+                        pdecl = map_swift_type_to_bridged(b.type.get(), &objc_enums, objc_value_types, nullptr, objc_known_classes, &swift_class_objc_names).objc_decl;
+                    } else if (b.init) {
+                        if (b.init->kind == Expr::Kind::BoolLit) pdecl = "BOOL";
+                        else if (b.init->kind == Expr::Kind::IntLit) pdecl = "NSInteger";
+                        else if (b.init->kind == Expr::Kind::FloatLit) pdecl = "double";
+                    }
+                    if (pdecl == "void") continue;
+                    const std::string pname = exp.empty() ? b.name : exp;
+                    if (pname.contains(':')) continue;
+                    const std::string kind = prop_imp_kind(pdecl);
+                    if (reg_sels.insert((is_static ? "+" : "-") + pname).second) {
+                        regs.push_back(RegEntry{is_static, pname, "__ftlc_sw_pget_" + kind});
+                    }
+                    if (!m->is_let) {
+                        const std::string ssel = "set" + capitalize_first(pname) + ":";
+                        if (reg_sels.insert((is_static ? "+" : "-") + ssel).second) {
+                            regs.push_back(RegEntry{is_static, ssel, "__ftlc_sw_pset_" + kind});
+                        }
+                    }
+                }
+            }
+            // Register `@objc` init selectors (`initWith...:`)
+            for (const auto& m : d->members) {
+                if (!m || m->kind != Decl::Kind::Init) continue;
+                if (!is_objc_decl && !has_attr(*m, "objc")) continue;
+                std::string isel = get_objc_explicit(*m);
+                if (isel.empty()) {
+                    if (m->params.empty()) {
+                        isel = "init";
+                    } else {
+                        for (std::size_t i = 0; i < m->params.size(); ++i) {
+                            const auto& p = m->params[i];
+                            const std::string lbl = p.label.empty() ? p.name : p.label;
+                            if (i == 0) {
+                                if (lbl == "_") isel += "init:";
+                                else if (starts_with_objc_preposition(lbl)) isel += "init" + capitalize_first(lbl) + ":";
+                                else isel += "initWith" + capitalize_first(lbl) + ":";
+                            } else {
+                                isel += ((lbl == "_") ? p.name : lbl) + ":";
+                            }
+                        }
+                    }
+                }
+                if (isel != "init" && reg_sels.insert("-" + isel).second) {
+                    regs.push_back(RegEntry{false, isel, "__ftlc_sw_init_self"});
+                }
+            }
+        }
 
         const bool can_emit_imps =
             !emit_units_mode ||
@@ -1261,22 +1331,42 @@ SwiftObjCExport emit_swift_objc_exports(
             std::string sel;
             emit_method_header(m, is_static, ret, sel);
 
-            if (!can_emit_imps) continue;
+            if (!can_emit_imps) {
+                if (emit_units_mode && reg_sels.insert((is_static ? "+" : "-") + sel).second) {
+                    std::string fb = ret.is_void ? "__ftlc_sw_noop_void"
+                                   : (ret.objc_abi == "double" ? "__ftlc_sw_noop_f64"
+                                   : (ret.objc_abi == "float" ? "__ftlc_sw_noop_f32"
+                                   : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64")));
+                    regs.push_back(RegEntry{is_static, sel, fb});
+                }
+                continue;
+            }
             if (emit_units_mode) {
+                bool skip_real = false;
                 if (m->is_async || m->is_throws || !m->generic_params.empty() ||
                     has_mod(*m, "private") || has_mod(*m, "fileprivate") ||
                     m->name.empty() || method_name_counts[m->name] > 1) {
-                    continue;
+                    skip_real = true;
                 }
-                if (!is_simple_bridge_type(m->ret_type.get())) continue;
-                bool ok_params = true;
-                for (const auto& p : m->params) {
-                    if (p.is_inout || p.is_variadic || !is_simple_bridge_type(p.type.get())) {
-                        ok_params = false;
-                        break;
+                if (!skip_real && !is_simple_bridge_type(m->ret_type.get())) skip_real = true;
+                if (!skip_real) {
+                    for (const auto& p : m->params) {
+                        if (p.is_inout || p.is_variadic || !is_simple_bridge_type(p.type.get())) {
+                            skip_real = true;
+                            break;
+                        }
                     }
                 }
-                if (!ok_params) continue;
+                if (skip_real) {
+                    if (reg_sels.insert((is_static ? "+" : "-") + sel).second) {
+                        std::string fb = ret.is_void ? "__ftlc_sw_noop_void"
+                                       : (ret.objc_abi == "double" ? "__ftlc_sw_noop_f64"
+                                       : (ret.objc_abi == "float" ? "__ftlc_sw_noop_f32"
+                                       : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64")));
+                        regs.push_back(RegEntry{is_static, sel, fb});
+                    }
+                    continue;
+                }
             }
 
             // Emit C-ABI IMP trampoline
@@ -1382,8 +1472,81 @@ SwiftObjCExport emit_swift_objc_exports(
     }
 
     if (res.has_exports) {
+        std::string shared_imps;
+        if (emit_units_mode) {
+            shared_imps = R"(
+#include <unordered_map>
+#include <cctype>
+#include <cstring>
+
+namespace {
+inline ::ftlc_objc::SEL __ftlc_sw_norm_prop_sel(::ftlc_objc::SEL cmd) {
+    static std::unordered_map<void*, ::ftlc_objc::SEL> cache;
+    auto it = cache.find(cmd);
+    if (it != cache.end()) return it->second;
+    const char* nm = ::ftlc_objc::sel_name(cmd);
+    ::ftlc_objc::SEL out = cmd;
+    if (nm && std::strncmp(nm, "set", 3) == 0 && nm[3] != '\0') {
+        std::size_t len = std::strlen(nm);
+        if (len > 4 && nm[len - 1] == ':') {
+            std::string prop(nm + 3, len - 4);
+            prop[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(prop[0])));
+            out = ::ftlc_objc::sel(prop.c_str());
+        }
+    }
+    cache[cmd] = out;
+    return out;
+}
+inline std::uint64_t __ftlc_sw_pkey(void* self, ::ftlc_objc::SEL cmd) {
+    ::ftlc_objc::SEL n = __ftlc_sw_norm_prop_sel(cmd);
+    return reinterpret_cast<std::uintptr_t>(self) ^ (reinterpret_cast<std::uintptr_t>(n) * 0x9e3779b97f4a7c15ULL);
+}
+template <typename T>
+inline std::unordered_map<std::uint64_t, T>& __ftlc_sw_pmap() {
+    static std::unordered_map<std::uint64_t, T> m;
+    return m;
+}
+}  // namespace
+
+extern "C" __attribute__((noinline)) ::ftlc_objc::id __ftlc_sw_init_self(::ftlc_objc::id _self, ::ftlc_objc::SEL) { return _self; }
+FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_init_self, __ftlc_sw_init_self(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+
+extern "C" __attribute__((noinline)) void __ftlc_sw_noop_void(::ftlc_objc::id, ::ftlc_objc::SEL) {}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np___ftlc_sw_noop_void, __ftlc_sw_noop_void(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+extern "C" __attribute__((noinline)) ::ftlc_objc::id __ftlc_sw_noop_id(::ftlc_objc::id, ::ftlc_objc::SEL) { return nullptr; }
+FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_noop_id, __ftlc_sw_noop_id(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+extern "C" __attribute__((noinline)) long __ftlc_sw_noop_i64(::ftlc_objc::id, ::ftlc_objc::SEL) { return 0; }
+FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_noop_i64, __ftlc_sw_noop_i64(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+extern "C" __attribute__((noinline)) double __ftlc_sw_noop_f64(::ftlc_objc::id, ::ftlc_objc::SEL) { return 0.0; }
+FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_noop_f64, __ftlc_sw_noop_f64(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+extern "C" __attribute__((noinline)) float __ftlc_sw_noop_f32(::ftlc_objc::id, ::ftlc_objc::SEL) { return 0.0f; }
+FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_noop_f32, __ftlc_sw_noop_f32(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+
+#define FTLC_SW_PROP_PAIR(TAG, TY, DUMMY) \
+extern "C" __attribute__((noinline)) TY __ftlc_sw_pget_##TAG(::ftlc_objc::id _s, ::ftlc_objc::SEL _c) { \
+    auto& m = __ftlc_sw_pmap<TY>(); auto it = m.find(__ftlc_sw_pkey(_s, _c)); return it == m.end() ? TY{} : it->second; \
+} \
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np___ftlc_sw_pget_##TAG, (void)__ftlc_sw_pget_##TAG(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v))) \
+extern "C" __attribute__((noinline)) void __ftlc_sw_pset_##TAG(::ftlc_objc::id _s, ::ftlc_objc::SEL _c, TY _val) { \
+    __ftlc_sw_pmap<TY>()[__ftlc_sw_pkey(_s, _c)] = _val; \
+} \
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np___ftlc_sw_pset_##TAG, __ftlc_sw_pset_##TAG(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), DUMMY))
+
+FTLC_SW_PROP_PAIR(id, ::ftlc_objc::id, reinterpret_cast<::ftlc_objc::id>(_v))
+FTLC_SW_PROP_PAIR(i64, long, static_cast<long>(_v))
+FTLC_SW_PROP_PAIR(i8, signed char, static_cast<signed char>(_v))
+FTLC_SW_PROP_PAIR(f64, double, static_cast<double>(_v))
+FTLC_SW_PROP_PAIR(f32, float, static_cast<float>(_v))
+FTLC_SW_PROP_PAIR(CGRect, CGRect, CGRect{})
+FTLC_SW_PROP_PAIR(CGSize, CGSize, CGSize{})
+FTLC_SW_PROP_PAIR(CGPoint, CGPoint, CGPoint{})
+FTLC_SW_PROP_PAIR(NSRange, NSRange, NSRange{})
+#undef FTLC_SW_PROP_PAIR
+
+)";
+        }
         const std::string inc_hdr = emit_units_mode
-            ? "#include \"swift_decls.hpp\"\n#include \"ftlc_bridge.hpp\"\n\n"
+            ? "#include \"swift_decls.hpp\"\n#include \"ftlc_bridge.hpp\"\n" + shared_imps
             : "#include \"ftlc_bridge.hpp\"\n\n";
         res.cpp_registration = inc_hdr + cpp;
         std::string hdr_top = "#pragma once\n#import <Foundation/Foundation.h>\n";

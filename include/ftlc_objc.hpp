@@ -116,7 +116,16 @@ inline Class get_class(const char* name) {
 
 inline Protocol get_protocol(const char* name) {
     auto fn = reinterpret_cast<Protocol (*)(const char*)>(static_cast<std::uintptr_t>(detail::slot_objc_getProtocol.target));
-    return fn(name);
+    Protocol p = fn(name);
+    if (!p && name) {
+        static auto alloc_p = reinterpret_cast<Protocol (*)(const char*)>(dlsym_default("objc_allocateProtocol"));
+        static auto reg_p = reinterpret_cast<void (*)(Protocol)>(dlsym_default("objc_registerProtocol"));
+        if (alloc_p && reg_p) {
+            p = alloc_p(name);
+            if (p) reg_p(p);
+        }
+    }
+    return p;
 }
 
 inline SEL sel(const char* name) {
@@ -126,6 +135,12 @@ inline SEL sel(const char* name) {
 
 inline SEL register_sel(const char* name) {
     return sel(name);
+}
+
+inline const char* sel_name(SEL s) {
+    if (!s) return "";
+    static auto fn = reinterpret_cast<const char* (*)(SEL)>(dlsym_default("sel_getName"));
+    return fn ? fn(s) : "";
 }
 
 struct objc_super {
@@ -194,15 +209,177 @@ inline id make_objc_block(void* native_invoke_ptr, Fn&& fn) {
     return block_copy(&stack_blk);
 }
 
+extern "C" __attribute__((noinline)) inline void __ftlc_apple_blk_noop(void*) {}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_apple_blk_noop, __ftlc_apple_blk_noop(reinterpret_cast<void*>(_v)))
+
+inline void* make_apple_noop_block() {
+    static const BlockDescriptor desc{0, sizeof(BlockHeader)};
+    static void* cached = []() -> void* {
+        BlockHeader hdr{block_isa_stack(), 0, 0, __ftlc_np_apple_blk_noop(), &desc};
+        return block_copy(&hdr);
+    }();
+    return cached;
+}
+
+inline bool is_local_imp(void* imp) {
+    if (!imp) return false;
+    struct DlInfoLocal {
+        const char* dli_fname;
+        void* dli_fbase;
+        const char* dli_sname;
+        void* dli_saddr;
+    };
+    static auto dladdr_fn = reinterpret_cast<int (*)(const void*, DlInfoLocal*)>(dlsym_default("dladdr"));
+    if (!dladdr_fn) return false;
+    static void* self_base = []() -> void* {
+        DlInfoLocal info{};
+        if (dladdr_fn(reinterpret_cast<const void*>(&detail::slot_objc_msgSend), &info)) return info.dli_fbase;
+        return nullptr;
+    }();
+    if (!self_base) return false;
+    DlInfoLocal info{};
+    return dladdr_fn(imp, &info) != 0 && info.dli_fbase == self_base;
+}
+
+inline void* lookup_imp(id receiver, SEL selector) {
+    if (!receiver || !selector) return nullptr;
+    static auto get_cls = reinterpret_cast<Class (*)(id)>(
+        static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+    static auto get_imp = reinterpret_cast<void* (*)(Class, SEL)>(dlsym_default("class_getMethodImplementation"));
+    if (!get_imp) return nullptr;
+    Class cls = get_cls(receiver);
+    return cls ? get_imp(cls, selector) : nullptr;
+}
+
+template <typename Sig>
+struct Block;
+
+template <typename T>
+struct is_ftlc_block : std::false_type {};
+template <typename Sig>
+struct is_ftlc_block<Block<Sig>> : std::true_type {};
+
+template <typename M>
+struct lambda_sig;
+template <typename C, typename R, typename... P>
+struct lambda_sig<R (C::*)(P...) const> { using type = R(P...); };
+template <typename C, typename R, typename... P>
+struct lambda_sig<R (C::*)(P...)> { using type = R(P...); };
+
+template <typename T>
+inline auto wrap_msg_arg(T v) {
+    using D = std::decay_t<T>;
+    if constexpr (!std::is_pointer_v<D> && !std::is_arithmetic_v<D> && !std::is_enum_v<D> &&
+                  !std::is_same_v<D, std::nullptr_t> && !std::is_same_v<D, AnyVoidPtr> &&
+                  !is_ftlc_block<D>::value &&
+                  requires { &D::operator(); }) {
+        using Sig = typename lambda_sig<decltype(&D::operator())>::type;
+        return Block<Sig>(std::move(v));
+    } else {
+        return v;
+    }
+}
+
+template <typename T>
+struct MsgArgHolder {
+    static constexpr bool is_blk = false;
+    T val;
+    T abi_arg(bool) const { return val; }
+};
+
+template <typename Sig>
+struct MsgArgHolder<Block<Sig>> {
+    static constexpr bool is_blk = true;
+    Block<Sig> val;
+    const void* abi_arg(bool is_local) const {
+        if (!val) return nullptr;
+        return is_local ? static_cast<const void*>(&val) : make_apple_noop_block();
+    }
+};
+
+template <typename T>
+inline auto hold_msg_arg(T v) {
+    auto w = wrap_msg_arg(std::move(v));
+    return MsgArgHolder<decltype(w)>{std::move(w)};
+}
+
 template <typename Ret = id, typename... Args>
-inline Ret msg_send(id receiver, SEL selector, Args... args) {
+inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
+    if constexpr (std::is_same_v<Ret, id>) {
+        static SEL s_rop = sel("remoteObjectProxy");
+        static SEL s_rope = sel("remoteObjectProxyWithErrorHandler:");
+        if (receiver && (selector == s_rop || selector == s_rope)) {
+            static Class c_xpc = get_class("NSXPCConnection");
+            static SEL s_kind = sel("isKindOfClass:");
+            static SEL s_iface = sel("remoteObjectInterface");
+            static SEL s_proto = sel("protocol");
+            static auto copy_md = reinterpret_cast<void* (*)(Protocol, signed char, signed char, unsigned int*)>(
+                dlsym_default("protocol_copyMethodDescriptionList"));
+            auto fn_kind = reinterpret_cast<signed char (*)(id, SEL, Class)>(
+                static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
+            auto fn_id = reinterpret_cast<id (*)(id, SEL)>(
+                static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
+            if (c_xpc && copy_md && fn_kind(receiver, s_kind, c_xpc)) {
+                id iface = fn_id(receiver, s_iface);
+                Protocol pr = iface ? fn_id(iface, s_proto) : nullptr;
+                unsigned int cnt = 0;
+                if (pr) {
+                    if (void* lst = copy_md(pr, 1, 1, &cnt)) std::free(lst);
+                }
+                if (cnt == 0) return nullptr;
+            }
+        }
+    }
+    if constexpr (!std::is_void_v<Ret>) {
+        if constexpr (sizeof(Ret) > 16) {
+            if (!receiver) return Ret{};
+            if (void* imp = lookup_imp(receiver, selector); is_local_imp(imp)) {
+                Ret ret{};
+                auto fn = reinterpret_cast<void (*)(Ret*, id, SEL, Args...)>(imp);
+                fn(&ret, receiver, selector, args...);
+                return ret;
+            }
+        }
+    }
     auto fn = reinterpret_cast<Ret (*)(id, SEL, Args...)>(static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
     return fn(receiver, selector, args...);
+}
+
+template <typename Ret = id, typename... Holders>
+inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
+    bool local = true;
+    if constexpr ((Holders::is_blk || ...)) {
+        local = is_local_imp(lookup_imp(receiver, selector));
+    }
+    return msg_send_raw<Ret>(receiver, selector, holders.abi_arg(local)...);
+}
+
+template <typename Ret = id, typename... Args>
+inline Ret msg_send(id receiver, SEL selector, Args... args) {
+    return msg_send_held<Ret>(receiver, selector, hold_msg_arg(std::move(args))...);
 }
 
 template <typename Ret = id, typename... Args>
 inline Ret msg_send(const void* receiver, SEL selector, Args... args) {
     return msg_send<Ret>(const_cast<id>(receiver), selector, args...);
+}
+
+inline id ns_value_ptr(const void* p) {
+    if (!p) return nullptr;
+    static Class cls = get_class("NSValue");
+    static SEL s_fn = sel("valueWithPointer:");
+    return msg_send<id>(cls, s_fn, p);
+}
+
+inline void* unwrap_ns_value_ptr(id obj) {
+    if (!obj) return nullptr;
+    static Class cls = get_class("NSValue");
+    static SEL s_kind = sel("isKindOfClass:");
+    static SEL s_ptr = sel("pointerValue");
+    if (msg_send<signed char>(obj, s_kind, cls)) {
+        return msg_send<void*>(obj, s_ptr);
+    }
+    return nullptr;
 }
 
 // Objective-C Block wrapper bridging C++ lambdas seamlessly to/from Obj-C `id` (NSArray/NSDictionary/userInfo storage)
@@ -222,11 +399,16 @@ struct Block<R(Args...)> {
     Block& operator=(std::nullptr_t) { fn = nullptr; return *this; }
 
     Block(id raw) {
-        if (raw) fn = *reinterpret_cast<std::function<R(Args...)>*>(raw);
+        if (void* p = unwrap_ns_value_ptr(raw)) {
+            fn = *reinterpret_cast<std::function<R(Args...)>*>(p);
+        }
     }
     Block& operator=(id raw) {
-        if (raw) fn = *reinterpret_cast<std::function<R(Args...)>*>(raw);
-        else fn = nullptr;
+        if (void* p = unwrap_ns_value_ptr(raw)) {
+            fn = *reinterpret_cast<std::function<R(Args...)>*>(p);
+        } else {
+            fn = nullptr;
+        }
         return *this;
     }
 
@@ -255,7 +437,7 @@ struct Block<R(Args...)> {
 
     operator id() const {
         if (!fn) return nullptr;
-        return new std::function<R(Args...)>(fn);
+        return ns_value_ptr(new std::function<R(Args...)>(fn));
     }
 
     explicit operator bool() const { return static_cast<bool>(fn); }
@@ -685,12 +867,18 @@ inline id to_id(T&& v) {
     using D = std::decay_t<T>;
     if constexpr (std::is_convertible_v<T, id>) {
         return static_cast<id>(v);
+    } else if constexpr (std::is_same_v<D, std::string>) {
+        return ns_string(v.c_str());
+    } else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) {
+        return v ? ns_string(v) : nullptr;
     } else if constexpr (std::is_pointer_v<D>) {
         return const_cast<void*>(static_cast<const void*>(v));
-    } else if constexpr (std::is_integral_v<D> || std::is_enum_v<D>) {
-        return reinterpret_cast<id>(static_cast<std::intptr_t>(v));
+    } else if constexpr (std::is_enum_v<D>) {
+        return ns_number(static_cast<long>(v));
+    } else if constexpr (std::is_arithmetic_v<D>) {
+        return ns_number(v);
     } else {
-        return static_cast<id>(new D(std::forward<T>(v)));
+        return ns_value_ptr(new D(std::forward<T>(v)));
     }
 }
 
@@ -698,8 +886,13 @@ template <typename... Args>
 inline id ns_array(Args&&... args) {
     static Class cls = get_class("NSArray");
     static SEL s_fn = sel("arrayWithObjects:count:");
-    id objs[] = { to_id(std::forward<Args>(args))... };
-    return msg_send<id>(cls, s_fn, static_cast<const id*>(objs), static_cast<unsigned long>(sizeof...(Args)));
+    id raw[] = { to_id(std::forward<Args>(args))... };
+    id objs[sizeof...(Args)];
+    unsigned long n = 0;
+    for (id o : raw) {
+        if (o) objs[n++] = o;
+    }
+    return msg_send<id>(cls, s_fn, static_cast<const id*>(objs), n);
 }
 
 template <typename V>
@@ -746,11 +939,15 @@ inline id ns_dict(Args&&... args) {
     id flat[] = { to_id(std::forward<Args>(args))... };
     id keys[n];
     id vals[n];
+    unsigned long cnt = 0;
     for (std::size_t i = 0; i < n; ++i) {
-        keys[i] = flat[i * 2];
-        vals[i] = flat[i * 2 + 1];
+        if (flat[i * 2] && flat[i * 2 + 1]) {
+            keys[cnt] = flat[i * 2];
+            vals[cnt] = flat[i * 2 + 1];
+            ++cnt;
+        }
     }
-    return msg_send<id>(cls, s_fn, static_cast<const id*>(vals), static_cast<const id*>(keys), static_cast<unsigned long>(n));
+    return msg_send<id>(cls, s_fn, static_cast<const id*>(vals), static_cast<const id*>(keys), cnt);
 }
 
 }  // namespace ftlc_objc

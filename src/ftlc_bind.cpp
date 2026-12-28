@@ -737,18 +737,26 @@ int main(int argc, char** argv) {
                 }
             }
 
-            std::uint64_t target_vmaddr = 0;
+            std::vector<std::uint64_t> bl_targets;
             for (std::size_t q = p + 16; q + 4 <= t_end && q < p + 16 + 512; q += 4) {
                 std::uint32_t insn = 0;
                 std::memcpy(&insn, buf.data() + q, 4);
+                // Stop at `cmp xN, #2` (start of `if (_v == 2ULL)`) or `ret`
+                if (!bl_targets.empty() &&
+                    ((insn & 0xFFFFFC1FU) == 0xF100081FU || insn == 0xD65F03C0U)) {
+                    break;
+                }
                 if ((insn & 0xFC000000U) == 0x94000000U) {
                     std::int32_t imm26 = static_cast<std::int32_t>(insn & 0x03FFFFFFU);
                     if (imm26 & 0x02000000) imm26 |= static_cast<std::int32_t>(0xFC000000U);
                     const std::uint64_t bl_vmaddr = text_vmaddr + (q - text_fileoff);
-                    target_vmaddr = static_cast<std::uint64_t>(static_cast<std::int64_t>(bl_vmaddr) + (static_cast<std::int64_t>(imm26) << 2));
-                    break;
+                    bl_targets.push_back(static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(bl_vmaddr) + (static_cast<std::int64_t>(imm26) << 2)));
                 }
             }
+            // In `if (_v == 1ULL) { target(tmp1, ..., tmpN); }`, N arg ctors precede `target`
+            // and N arg dtors follow `target`, so `target` is at `bl_targets.size() / 2`.
+            std::uint64_t target_vmaddr = bl_targets.empty() ? 0 : bl_targets[bl_targets.size() / 2];
             if (target_vmaddr == 0) {
                 std::fprintf(stderr, "ftlc-bind: WARN no bl for native-cb at 0x%llx\n",
                              static_cast<unsigned long long>(text_vmaddr + (p - text_fileoff)));

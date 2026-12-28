@@ -3368,6 +3368,11 @@ struct Transpiler {
                     }
                 }
             }
+            if (!is_category && !cls_name.empty() && super_name == "NSObject") {
+                if (auto sit = class_super.find(cls_name); sit != class_super.end() && !sit->second.empty()) {
+                    super_name = sit->second;
+                }
+            }
         }
 
         auto saved_generic_params = current_generic_params;

@@ -983,8 +983,23 @@ int main(int argc, char** argv) {
     fs::create_directories(res_dir);
     const fs::path bin_path = macos_dir / mf.product_name;
 
+    // Link order guarantees static constructors run in dependency order:
+    // 1. macos_dylib_shims.o (dlopen system + embedded frameworks)
+    // 2. Non-category Obj-C/C .o files (register all Obj-C classes)
+    // 3. Category Obj-C .o files (*+*.o, attach categories to registered classes)
+    // 4. Swift shard .o files (register Swift @objc classes & methods)
     std::vector<std::string> link_args = {"ftlc", "-std=c++23", opt_flag};
-    for (const auto& j : objc_jobs) link_args.push_back(j.obj.string());
+    link_args.push_back(shims_o.string());
+    for (const auto& j : objc_jobs) {
+        if (j.obj != shims_o && !j.obj.filename().string().contains('+')) {
+            link_args.push_back(j.obj.string());
+        }
+    }
+    for (const auto& j : objc_jobs) {
+        if (j.obj != shims_o && j.obj.filename().string().contains('+')) {
+            link_args.push_back(j.obj.string());
+        }
+    }
     for (const auto& o : swift_objs) link_args.push_back(o.string());
     link_args.push_back("-o");
     link_args.push_back(bin_path.string());
@@ -1007,8 +1022,18 @@ int main(int argc, char** argv) {
 
     if (!skip_resources) {
         if (!mf.info_plist.empty() && fs::exists(mf.info_plist)) {
-            std::error_code ec;
-            fs::copy_file(mf.info_plist, app_dir / "Contents/Info.plist", fs::copy_options::overwrite_existing, ec);
+            std::string pl = read_all(mf.info_plist);
+            auto replace_all = [&](const std::string& from, const std::string& to) {
+                std::size_t p = 0;
+                while ((p = pl.find(from, p)) != std::string::npos) {
+                    pl.replace(p, from.size(), to);
+                    p += to.size();
+                }
+            };
+            replace_all("$(EXECUTABLE_NAME)", mf.product_name);
+            replace_all("$(PRODUCT_NAME)", mf.product_name);
+            replace_all("$(PRODUCT_BUNDLE_IDENTIFIER)", "com.stlc." + mf.product_name);
+            write_if_changed(app_dir / "Contents/Info.plist", pl);
         }
         if (!mf.embedded_frameworks.empty()) {
             fs::create_directories(fw_dir);
