@@ -792,6 +792,7 @@ struct Codegen {
                     if (c == '.') qual += "::";
                     else qual.push_back(c);
                 }
+                if (split_units && qual.starts_with("::")) qual = "::ftlc_swift" + qual;
                 // Erase Obj-C lightweight generic type arguments (e.g. `Promise<Session>` -> `Promise`)
                 if (!t->args.empty() && (objc_proxy_types.contains(qual) || objc_iface_map.contains(qual))) {
                     return qual;
@@ -1372,6 +1373,16 @@ struct Codegen {
                         }
                         if (!gen_o && q != elem_ty) elem_ty = std::move(q);
                     }
+                    if (e->elements.size() > 16) {
+                        std::string first_e = lower_expr(e->elements[0].get(), elem_ty);
+                        std::string et = elem_ty.empty() ? ("std::decay_t<decltype(" + first_e + ")>") : elem_ty;
+                        std::string s = "([&]() { swiftrt::Array<" + et + "> _a; _a.items.reserve(" + std::to_string(e->elements.size()) + "); ";
+                        for (std::size_t i = 0; i < e->elements.size(); ++i) {
+                            s += "_a.items.push_back(" + (i == 0 ? first_e : lower_expr(e->elements[i].get(), elem_ty)) + "); ";
+                        }
+                        s += "return _a; })()";
+                        return s;
+                    }
                     std::string s = elem_ty.empty()
                                         ? "swiftrt::make_array_v("
                                         : ("swiftrt::make_array_typed<" + elem_ty + ">(");
@@ -1415,6 +1426,20 @@ struct Codegen {
                             break;
                         }
                     }
+                }
+                if (!opts.swift_c_decls_include.empty() && e->dict_entries.size() > 16) {
+                    std::string fk = lower_expr(e->dict_entries[0].first.get(), k_ty);
+                    std::string fv = lower_expr(e->dict_entries[0].second.get(), v_ty);
+                    std::string kt = k_ty.empty() ? ("std::decay_t<decltype(" + fk + ")>") : k_ty;
+                    std::string vt = v_ty.empty() ? ("std::decay_t<decltype(" + fv + ")>") : v_ty;
+                    std::string s = "([&]() { swiftrt::Dict<" + kt + ", " + vt + "> _d; ";
+                    for (std::size_t i = 0; i < e->dict_entries.size(); ++i) {
+                        std::string ki = (i == 0) ? fk : lower_expr(e->dict_entries[i].first.get(), k_ty);
+                        std::string vi = (i == 0) ? fv : lower_expr(e->dict_entries[i].second.get(), v_ty);
+                        s += "_d.items.insert_or_assign(" + ki + ", " + vi + "); ";
+                    }
+                    s += "return _d; })()";
+                    return s;
                 }
                 const bool use_typed_v = !k_ty.empty() && !v_ty.empty() && !opts.swift_c_decls_include.empty();
                 std::string s = (!k_ty.empty() && !v_ty.empty())
@@ -4300,7 +4325,7 @@ struct Codegen {
         // C pointer-type Swift initializer shims (`CGEvent(...)`, `CGImage(...)`)
         if (!opts.swift_c_decls_include.empty() && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
             (e->lhs->text == "CGEvent" || e->lhs->text == "CGImage") && e->args.size() >= 2) {
-            std::string call = (e->lhs->text == "CGEvent") ? "swiftrt::make_cg_event(" : "swiftrt::make_cg_image(";
+            std::string call = (e->lhs->text == "CGEvent") ? "make_cg_event(" : "swiftrt::make_cg_image(";
             for (std::size_t i = 0; i < e->args.size(); ++i) {
                 if (i) call += ", ";
                 call += lower_expr(e->args[i].value.get());
@@ -4390,6 +4415,18 @@ struct Codegen {
             }
         }
         // Check if calling a struct constructor (either explicit init or aggregate)
+        if (e->lhs && e->lhs->kind == Expr::Kind::Ident && !opts.swift_c_decls_include.empty()) {
+            const std::string& gn = e->lhs->text;
+            if (gn == "CGRect" || gn == "NSRect" || gn == "CGPoint" || gn == "NSPoint" ||
+                gn == "CGSize" || gn == "NSSize" || gn == "NSRange") {
+                std::string call = gn + "::make(";
+                for (std::size_t i = 0; i < e->args.size(); ++i) {
+                    if (i) call += ", ";
+                    call += lower_expr(e->args[i].value.get());
+                }
+                return call + ")";
+            }
+        }
         std::string callee_type;
         if (e->lhs && e->lhs->kind == Expr::Kind::Ident &&
             e->lhs->text != "Set" && e->lhs->text != "Array" && e->lhs->text != "Dictionary") {
@@ -7652,10 +7689,14 @@ struct Codegen {
                         }
                         // In split-units mode, move ALL static var initializers (including nested structs) out-of-line to owning .cpp unit
                         if (split_units && !struct_name.empty() && !any_enclosing_generic(struct_name)) {
-                            const std::string decl_ty = (ty == "auto") ? "swiftrt::Any" : ty;
+                            const std::string decl_ty = (ty == "auto" || ty == "void") ? "swiftrt::Any" : ty;
                             const std::string fq_s = qualified_current_struct(struct_name);
                             indent();
-                            out += "static " + decl_ty + std::string(d->is_let ? " const " : " ") + sv_name + ";\n";
+                            out += "static " + decl_ty + " " + sv_name + ";\n";
+                            if (b.init) {
+                                indent();
+                                out += "static __attribute__((noinline)) int __ftlc_sinit_" + sv_name + "();\n";
+                            }
                             bool is_task_local = false;
                             for (const auto& at : d->attrs) if (at.name == "TaskLocal") is_task_local = true;
                             if (is_task_local) {
@@ -7665,7 +7706,7 @@ struct Codegen {
                             const std::string fq_decl = (!fq_s.contains("::") && c_func_names_set.contains(fq_s))
                                                             ? ("swiftrt::tag_t<struct " + fq_s + ">")
                                                             : fq_s;
-                            std::string def = "decltype(" + fq_decl + "::" + sv_name + ") " + fq_s + "::" + sv_name;
+                            std::string def;
                             if (b.init) {
                                 bool prev_svi = in_static_var_init;
                                 in_static_var_init = true;
@@ -7674,11 +7715,13 @@ struct Codegen {
                                 if (b.init->kind == Expr::Kind::Try || b.init->kind == Expr::Kind::Call) {
                                     rhs = "swiftrt::static_eval<decltype(" + fq_decl + "::" + sv_name + ")>([&]() { return " + rhs + "; })";
                                 }
-                                def += " = " + rhs;
+                                static std::size_t sreg_seq = 0;
+                                def = "decltype(" + fq_decl + "::" + sv_name + ") " + fq_s + "::" + sv_name + "{};\n"
+                                      "int " + fq_s + "::__ftlc_sinit_" + sv_name + "() { auto _v = [&]() -> decltype(" + fq_decl + "::" + sv_name + ") { return " + rhs + "; }(); " + sv_name + " = std::move(_v); return 1; }\n"
+                                      "static const int __ftlc_sreg_" + std::to_string(++sreg_seq) + " = " + fq_s + "::__ftlc_sinit_" + sv_name + "();\n";
                             } else {
-                                def += "{}";
+                                def = "decltype(" + fq_decl + "::" + sv_name + ") " + fq_s + "::" + sv_name + "{};\n";
                             }
-                            def += ";\n";
                             unit_bodies[file_idx_of(d)] += def;
                             continue;
                         }
@@ -8197,8 +8240,8 @@ struct Codegen {
                     }
                     if (i == 0 && (pt == struct_name || pt.contains("::Value"))) pt = "const " + pt + "&";
                     if (alias_ext_members.contains(d) && current_type_stack.size() >= 2 && top_level_types.contains(current_type)) {
-                        if (pt == current_type) pt = "::" + current_type;
-                        else if (pt == "const " + current_type + "&") pt = "const ::" + current_type + "&";
+                        if (pt == current_type) pt = (split_units ? "::ftlc_swift::" : "::") + current_type;
+                        else if (pt == "const " + current_type + "&") pt = std::string(split_units ? "const ::ftlc_swift::" : "const ::") + current_type + "&";
                     }
                     // If parameter uses `OtherType::Nested` where OtherType isn't complete yet (mutual cycle),
                     // use C++20 `auto` abbreviated template parameter so both types compile cleanly.
@@ -8511,8 +8554,8 @@ struct Codegen {
                     }
                     if (i == 0 && (pt == struct_name || pt.contains("::Value"))) pt = "const " + pt + "&";
                     if (alias_ext_members.contains(d) && current_type_stack.size() >= 2 && top_level_types.contains(current_type)) {
-                        if (pt == current_type) pt = "::" + current_type;
-                        else if (pt == "const " + current_type + "&") pt = "const ::" + current_type + "&";
+                        if (pt == current_type) pt = (split_units ? "::ftlc_swift::" : "::") + current_type;
+                        else if (pt == "const " + current_type + "&") pt = std::string(split_units ? "const ::ftlc_swift::" : "const ::") + current_type + "&";
                     }
                     // If parameter uses `OtherType::Nested` where OtherType isn't complete yet (mutual cycle),
                     // use C++20 `auto` abbreviated template parameter so both types compile cleanly.
@@ -11867,9 +11910,10 @@ struct Codegen {
                 }
             }
             if (!has_raw) {
-                std::string raw_ty = "std::string";
-                std::string raw_init = "{}";
+                std::string raw_ty = "std::int64_t";
+                std::string raw_init = " = 0";
                 for (const auto& p : mt.protocols) {
+                    if (p == "String" || p == "CodingKey") { raw_ty = "std::string"; raw_init = "{}"; break; }
                     if (p == "Int" || p == "Int64" || p == "NSInteger") { raw_ty = "std::int64_t"; raw_init = " = 0"; break; }
                     if (p == "Int32" || p == "CInt") { raw_ty = "std::int32_t"; raw_init = " = 0"; break; }
                     if (p == "Int16") { raw_ty = "std::int16_t"; raw_init = " = 0"; break; }
@@ -11914,8 +11958,30 @@ struct Codegen {
         }
         const bool is_objc_sub = !class_base.empty() && inherits_objc_object(class_base);
         if (is_equatable && mt.kind != Decl::Kind::Class && !has_explicit_eq && !mt.is_objc_proxy && !is_objc_sub) {
+            bool has_c_struct_field = false;
+            std::vector<std::string> stored_field_names;
+            if (mt.kind == Decl::Kind::Struct) {
+                for (const Decl* m : mt.members) {
+                    if (!m || m->kind != Decl::Kind::Var || m->is_static) continue;
+                    for (const auto& b : m->bindings) {
+                        if (b.has_getter || b.name.empty() || b.name == "_") continue;
+                        stored_field_names.push_back(sanitize_ident(b.name));
+                        if (b.type && c_struct_types_set.contains(b.type->name)) has_c_struct_field = true;
+                    }
+                }
+            }
             indent();
-            out += "bool operator==(const " + mt.name + "&) const = default;\n";
+            if (has_c_struct_field) {
+                out += "bool operator==(const " + mt.name + "& _o) const { return ";
+                for (std::size_t fi = 0; fi < stored_field_names.size(); ++fi) {
+                    if (fi > 0) out += " && ";
+                    out += "swiftrt::field_eq(" + stored_field_names[fi] + ", _o." + stored_field_names[fi] + ")";
+                }
+                if (stored_field_names.empty()) out += "true";
+                out += "; }\n";
+            } else {
+                out += "bool operator==(const " + mt.name + "&) const = default;\n";
+            }
         } else if (mt.kind == Decl::Kind::Class && !has_explicit_eq && !mt.is_objc_proxy && !is_objc_sub) {
             const std::string self_ty = (mt.generic_params.empty() && current_type_stack.size() <= 1 && c_func_names_set.contains(mt.name)) ? ("struct " + mt.name) : mt.name;
             indent();
@@ -13602,7 +13668,7 @@ struct Codegen {
                                             if (generic_types.contains(top_r)) { ok = false; break; }
                                             lt = wrap_pfx + qual_pfx + wrap_suf;
                                         } else if (top_level_types.contains(root) && !generic_types.contains(root)) {
-                                            lt = wrap_pfx + "::" + root + wrap_suf;
+                                            lt = wrap_pfx + (split_units ? "::ftlc_swift::" : "::") + root + wrap_suf;
                                         } else if (!top_level_types.contains(root) && !nested_type_ambig.contains(root) && nested_type_owner.contains(root)) {
                                             std::string q = root;
                                             std::string cur = root;
@@ -13816,8 +13882,14 @@ struct Codegen {
             out += "#include \"swift_rt.hpp\"\n";
             out += "#include \"ftlc_bridge.hpp\"\n";
             out += "#include \"fw/Cocoa.hpp\"\n";
-            out += "#include \"AppleSDK_gen.hpp\"\n";
+            out += "#include <zlib.h>\n";
             out += "#include \"" + opts.swift_c_decls_include + "\"\n";
+            if (split_units) {
+                out += "namespace ftlc_swift {\n";
+                out += "#include \"AppleSDK_swift_gen.hpp\"\n";
+            } else {
+                out += "#include \"AppleSDK_gen.hpp\"\n";
+            }
             // Guard overlay names that are explicitly defined by user Swift types in this module
             for (const auto& tn : type_order) {
                 if (!types[tn].is_objc_proxy) {
@@ -13988,7 +14060,7 @@ struct Codegen {
                                "    std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...> a;\n"
                                "    explicit operator bool() const { return true; }\n"
                                + (dn == "init"
-                                      ? std::string("    template <typename _T> requires (!requires { typename _T::_is_swiftrt_fn; } && !swiftrt::is_optional_v<_T> && (requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T(x...); } || requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T{x...}; }))\n"
+                                      ? std::string("    template <typename _T> requires (!requires { typename _T::_is_swiftrt_fn; } && !swiftrt::is_optional_v<_T> && (!requires { typename _T::_is_cg_rect; } || sizeof...(_As) != 1) && (requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T{x...}; } || (!std::is_base_of_v<::ftlc_bridge::ObjCObject, _T> && requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T(x...); })))\n"
                                                     "    operator _T() const { return std::apply([](const auto&... x) { if constexpr (requires { _T(x...); }) return _T(x...); else return _T{x...}; }, a); }\n")
                                       : (dn == "some"
                                              ? std::string("    template <typename _T> requires (sizeof...(_As) == 1 && std::is_convertible_v<std::tuple_element_t<0, std::tuple<std::decay_t<_As>...>>, _T>)\n"
@@ -14872,8 +14944,8 @@ struct Codegen {
                         else if (b.init->lhs->text == "Bundle" && !opts.swift_c_decls_include.empty() && objc_iface_map.contains("NSBundle")) ty = "NSBundle";
                         else ty = sanitize_ident(b.init->lhs->text);
                     }
-                    const std::string decl_ty = (ty == "auto") ? "swiftrt::Any" : ty;
-                    out += "extern " + std::string(tv->is_let ? "const " : "") + decl_ty + " " + sanitize_ident(b.name) + ";\n";
+                    const std::string decl_ty = (ty == "auto" || ty == "void") ? "swiftrt::Any" : ty;
+                    out += "extern " + decl_ty + " " + sanitize_ident(b.name) + ";\n";
                 }
             }
         }
@@ -14974,14 +15046,18 @@ struct Codegen {
                         }
                     }
                     if (split_units) {
-                        const std::string decl_ty = (ty == "auto") ? "swiftrt::Any" : ty;
-                        out += "extern " + std::string(tv->is_let ? "const " : "") + decl_ty + " " +
-                               sanitize_ident(b.name) + ";\n";
-                        std::string def = std::string(tv->is_let ? "const " : "") + decl_ty + " " +
-                                          sanitize_ident(b.name);
-                        if (b.init) def += " = " + lower_expr(b.init.get(), ty == "auto" ? "" : ty);
-                        else def += "{}";
-                        def += ";\n";
+                        const std::string decl_ty = (ty == "auto" || ty == "void") ? "swiftrt::Any" : ty;
+                        const std::string vn = sanitize_ident(b.name);
+                        out += "extern " + decl_ty + " " + vn + ";\n";
+                        std::string def;
+                        if (b.init) {
+                            def = decl_ty + " " + vn + "{};\n"
+                                  "static __attribute__((noinline)) int __ftlc_ginit_" + vn + "() { auto _v = [&]() -> " + decl_ty + " { return " +
+                                  lower_expr(b.init.get(), ty == "auto" ? "" : ty) + "; }(); " + vn + " = std::move(_v); return 1; }\n"
+                                  "static const int __ftlc_greg_" + vn + " = __ftlc_ginit_" + vn + "();\n";
+                        } else {
+                            def = decl_ty + " " + vn + "{};\n";
+                        }
                         unit_bodies[file_idx_of(tv)] += def;
                     } else {
                         out += "inline " + std::string(tv->is_let ? "const " : "") + ty + " " +
@@ -15730,6 +15806,9 @@ struct Codegen {
             out += "\n" + opts.objc_swift_exports;
         }
 
+        if (split_units && !opts.swift_c_decls_include.empty()) {
+            out += "\n}  // namespace ftlc_swift\n";
+        }
         out += "\n#endif  // " + guard + "\n";
         return out;
     }
@@ -15759,7 +15838,9 @@ EmittedUnits lower_to_cpp23_units(const std::vector<SourceFile>& files, const Co
         std::snprintf(pfx, sizeof(pfx), "%04zu_", i);
         std::string fname = std::string(pfx) + stem + ".cpp";
         std::string body = "#include \"swift_decls.hpp\"\n\n";
+        if (!opts.swift_c_decls_include.empty()) body += "namespace ftlc_swift {\n";
         if (i < cg.unit_bodies.size()) body += cg.unit_bodies[i];
+        if (!opts.swift_c_decls_include.empty()) body += "}  // namespace ftlc_swift\n";
         res.unit_cpps.emplace_back(std::move(fname), std::move(body));
     }
     return res;

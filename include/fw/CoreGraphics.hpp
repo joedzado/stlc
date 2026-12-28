@@ -20,6 +20,7 @@ using CGBitmapInfo = std::uint32_t;
 using CGImageAlphaInfo = std::uint32_t;
 using CGInterpolationQuality = int;
 
+#ifndef FTLC_FW_COCOA_HPP
 struct CGPoint {
     CGFloat x;
     CGFloat y;
@@ -33,7 +34,8 @@ struct CGSize {
 struct CGRect {
     CGPoint origin;
     CGSize size;
-#ifdef FTLC_SWIFT_OBJC_CLASSES
+#ifdef __cplusplus
+    using _is_cg_rect = void;
     CGRect integral() const {
         CGFloat x0 = std::floor(origin.x), y0 = std::floor(origin.y);
         CGFloat x1 = std::ceil(origin.x + size.width), y1 = std::ceil(origin.y + size.height);
@@ -41,6 +43,7 @@ struct CGRect {
     }
 #endif
 };
+#endif
 
 struct CGAffineTransform {
     CGFloat a, b, c, d, tx, ty;

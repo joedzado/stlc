@@ -8,7 +8,11 @@ kern_return_t bootstrap_look_up(mach_port_t bp, const char* service_name, mach_p
 kern_return_t bootstrap_check_in(mach_port_t bp, const char* service_name, mach_port_t* sp);
 kern_return_t bootstrap_parent(mach_port_t bp, mach_port_t* parent_port);
 kern_return_t bootstrap_register(mach_port_t bp, name_t service_name, mach_port_t sp);
+#ifdef __cplusplus
+inline mach_port_t bootstrap_port = 0;
+#else
 extern mach_port_t bootstrap_port;
+#endif
 #ifndef MACH_PORT_RIGHT_SEND
 #define MACH_PORT_RIGHT_SEND 0
 #endif

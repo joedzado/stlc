@@ -135,47 +135,7 @@ struct IndexingIterator {
     template <typename T> IndexingIterator(const T&) {}
     std::optional<::swiftrt::Any> next() { return std::nullopt; }
 };
-template <typename T = ::swiftrt::Any>
-struct UnsafeBufferPointer {
-    const T* baseAddress = nullptr;
-    std::int64_t count = 0;
-    UnsafeBufferPointer() = default;
-    UnsafeBufferPointer(const T* p, std::int64_t n = 0) : baseAddress(p), count(n) {}
-    explicit UnsafeBufferPointer(const ::swiftrt::Array<T>& a) : baseAddress(a.items.data()), count(static_cast<std::int64_t>(a.items.size())) {}
-    explicit UnsafeBufferPointer(const std::string& s) requires (std::is_same_v<T, std::uint8_t> || std::is_same_v<T, char>)
-        : baseAddress(reinterpret_cast<const T*>(s.data())), count(static_cast<std::int64_t>(s.size())) {}
-    template <typename _S> requires requires(const _S& s) { s.base; }
-    explicit UnsafeBufferPointer(const _S&) {}
-    const T* begin() const { return baseAddress; }
-    const T* end() const { return baseAddress ? baseAddress + count : nullptr; }
-    const T& operator[](std::size_t i) const { return baseAddress[i]; }
-    template <typename _Seq>
-    std::optional<::swiftrt::Range<std::size_t>> firstRange(const _Seq& needle) const {
-        if (!baseAddress || count <= 0) return std::nullopt;
-        std::vector<T> pat;
-        if constexpr (requires { needle.bytes; }) { for (auto b : needle.bytes) pat.push_back(static_cast<T>(b)); }
-        else if constexpr (requires { needle.items; }) { for (auto b : needle.items) pat.push_back(static_cast<T>(b)); }
-        else if constexpr (requires { needle.begin(); needle.end(); }) { for (auto b : needle) pat.push_back(static_cast<T>(b)); }
-        if (pat.empty()) return ::swiftrt::Range<std::size_t>{0, 0};
-        const std::size_t n = static_cast<std::size_t>(count);
-        if (pat.size() > n) return std::nullopt;
-        for (std::size_t i = 0; i + pat.size() <= n; ++i) {
-            bool ok = true;
-            for (std::size_t j = 0; j < pat.size(); ++j) {
-                if (baseAddress[i + j] != pat[j]) { ok = false; break; }
-            }
-            if (ok) return ::swiftrt::Range<std::size_t>{i, i + pat.size()};
-        }
-        return std::nullopt;
-    }
-    template <typename _Seq, typename _A1, typename... _As>
-    std::optional<::swiftrt::Range<std::size_t>> firstRange(const _Seq& needle, const _A1&, const _As&...) const {
-        return firstRange(needle);
-    }
-};
-template <typename T> UnsafeBufferPointer(const ::swiftrt::Array<T>&) -> UnsafeBufferPointer<T>;
-template <typename C> UnsafeBufferPointer(const ::swiftrt::Slice<C>&) -> UnsafeBufferPointer<std::uint8_t>;
-UnsafeBufferPointer(const std::string&) -> UnsafeBufferPointer<std::uint8_t>;
+using ::swiftrt::UnsafeBufferPointer;
 template <typename T = ::swiftrt::Any>
 struct UnsafeMutableBufferPointer {
     T* baseAddress = nullptr;
@@ -675,9 +635,7 @@ struct CGEvent {
     template <typename... A> void setIntegerValueField(A&&...) const {}
     template <typename... A> void keyboardSetUnicodeString(A&&...) const {}
 };
-namespace swiftrt {
 template <typename... A> inline std::optional<CGEvent> make_cg_event(A&&...) { return std::nullopt; }
-}  // namespace swiftrt
 struct CGEventSource {
     CGEventSourceRef raw = nullptr;
     CGEventSource() = default;
@@ -1556,6 +1514,7 @@ struct DispatchIO : ::ftlc_bridge::ObjCObject {
     template <typename... A> void close(A&&...) const {}
 };
 // POSIX spawn C++ overloads for Swift String & Optional bridging
+using ::free;
 inline void free(const std::optional<char*>& p) { if (p.has_value() && *p) ::free(*p); }
 template <typename _T> inline int posix_spawnattr_init(_T&) { return 0; }
 template <typename _T> inline int posix_spawnattr_destroy(_T&) { return 0; }
@@ -2073,13 +2032,51 @@ struct GenerationOptions { GenerationOptions() = default; template <typename... 
 struct Transcript { Transcript() = default; };
 
 // Swift -> POSIX C-string implicit bridges
+template <typename _OldP, typename _LenP>
+inline int sysctl(int* mib, unsigned int namelen, _OldP oldp, _LenP oldlenp, void* newp, std::size_t newlen) {
+    std::size_t len = oldlenp ? static_cast<std::size_t>(*oldlenp) : 0;
+    int r = ::sysctl(mib, namelen, oldp, oldlenp ? &len : nullptr, newp, newlen);
+    if (oldlenp) {
+        if constexpr (requires { *oldlenp = len; }) *oldlenp = len;
+        else if constexpr (requires { *oldlenp = static_cast<std::decay_t<decltype(*oldlenp)>>(len); }) *oldlenp = static_cast<std::decay_t<decltype(*oldlenp)>>(len);
+    }
+    return r;
+}
+template <typename _OldP, typename _LenP>
+inline int sysctlbyname(const char* name, _OldP oldp, _LenP oldlenp, void* newp, std::size_t newlen) {
+    std::size_t len = oldlenp ? static_cast<std::size_t>(*oldlenp) : 0;
+    int r = ::sysctlbyname(name, oldp, oldlenp ? &len : nullptr, newp, newlen);
+    if (oldlenp) {
+        if constexpr (requires { *oldlenp = len; }) *oldlenp = len;
+        else if constexpr (requires { *oldlenp = static_cast<std::decay_t<decltype(*oldlenp)>>(len); }) *oldlenp = static_cast<std::decay_t<decltype(*oldlenp)>>(len);
+    }
+    return r;
+}
 inline int open(const std::string& p, int flags) { return ::open(p.c_str(), flags); }
+inline std::string NSHomeDirectory() {
+    ::ftlc_objc::id s = ::NSHomeDirectory();
+    if (!s) return "";
+    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
+    return p ? std::string(p) : std::string();
+}
+inline std::string NSTemporaryDirectory() {
+    ::ftlc_objc::id s = ::NSTemporaryDirectory();
+    if (!s) return "/tmp/";
+    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
+    return p ? std::string(p) : std::string("/tmp/");
+}
+inline std::string NSUserName() {
+    ::ftlc_objc::id s = ::NSUserName();
+    if (!s) return "";
+    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
+    return p ? std::string(p) : std::string();
+}
 inline int open(const std::string& p, int flags, mode_t mode) { return ::open(p.c_str(), flags, mode); }
 inline int openat(int fd, const std::string& p, int flags) { return ::openat(fd, p.c_str(), flags); }
 inline int openat(int fd, const std::string& p, int flags, mode_t mode) { return ::openat(fd, p.c_str(), flags, mode); }
 inline int faccessat(int fd, const std::string& p, int m, int fl) { return ::faccessat(fd, p.c_str(), m, fl); }
 inline int unlinkat(int fd, const std::string& p, int fl) { return ::unlinkat(fd, p.c_str(), fl); }
-inline int mkdirat(int fd, const std::string& p, mode_t m) { return ::mkdirat(fd, p.c_str(), m); }
+inline int mkdirat(int fd, const std::string& p, mode_t m) { (void)fd; (void)p; (void)m; return -1; }
 inline int fstatat(int fd, const std::string& p, struct stat* st, int fl) { return ::fstatat(fd, p.c_str(), st, fl); }
 inline FILE* fopen(const std::string& p, const std::string& m) { return ::fopen(p.c_str(), m.c_str()); }
 inline int unlink(const std::string& p) { return ::unlink(p.c_str()); }
@@ -2341,7 +2338,7 @@ inline constexpr double kCLLocationAccuracyReduced = 5000.0;
 #endif
 
 // POSIX / libproc nil-pointer overload
-inline int proc_listallpids(std::nullopt_t, int buffersize) { return ::proc_listallpids(nullptr, buffersize); }
+inline int proc_listallpids(std::nullopt_t, int buffersize) { (void)buffersize; return 0; }
 inline bool operator==(const void* p, std::nullopt_t) { return p == nullptr; }
 inline bool operator!=(const void* p, std::nullopt_t) { return p != nullptr; }
 inline bool operator==(std::nullopt_t, const void* p) { return p == nullptr; }

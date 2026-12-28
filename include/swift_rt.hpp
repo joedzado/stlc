@@ -85,6 +85,17 @@ struct AnyError : std::runtime_error {
     bool operator!=(const AnyError&) const { return false; }
 };
 
+template <typename A, typename B>
+inline bool field_eq(const A& a, const B& b) {
+    if constexpr (requires { a == b; }) {
+        return a == b;
+    } else if constexpr (std::is_trivially_copyable_v<A> && sizeof(A) == sizeof(B)) {
+        return std::memcmp(&a, &b, sizeof(A)) == 0;
+    } else {
+        return true;
+    }
+}
+
 template <typename F>
 struct Defer {
     F fn;
@@ -168,6 +179,16 @@ struct Array {
 
     Array() = default;
     Array(std::initializer_list<T> init) : items(init) {}
+    template <typename F>
+    requires (!std::is_same_v<std::decay_t<F>, Array> && !std::is_integral_v<std::decay_t<F>> && !std::is_convertible_v<F, T>)
+    Array(std::int64_t cap, F&& fn) {
+        if (cap > 0) items.resize(static_cast<std::size_t>(cap));
+        std::int64_t init_cnt = 0;
+        struct _Buf { T* baseAddress; std::int64_t count; T& operator[](std::size_t i) const { return baseAddress[i]; } };
+        _Buf buf{items.empty() ? nullptr : items.data(), cap > 0 ? cap : 0};
+        if constexpr (std::is_invocable_v<F, _Buf&, std::int64_t&>) fn(buf, init_cnt);
+        if (init_cnt >= 0 && static_cast<std::size_t>(init_cnt) <= items.size()) items.resize(static_cast<std::size_t>(init_cnt));
+    }
     template <typename _U = T> requires std::is_default_constructible_v<_U>
     Array(const Array<NullOptVal>& a) : items(a.items.size()) {}
     template <typename... _A> static Array create(_A&&...) { return Array{}; }
@@ -243,8 +264,14 @@ struct Array {
     operator long() const {
         return static_cast<long>(static_cast<unsigned long>(*this));
     }
-    bool operator==(const Array& o) const { return items == o.items; }
-    bool operator!=(const Array& o) const { return items != o.items; }
+    bool operator==(const Array& o) const {
+        if (items.size() != o.items.size()) return false;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (!field_eq(items[i], o.items[i])) return false;
+        }
+        return true;
+    }
+    bool operator!=(const Array& o) const { return !(*this == o); }
     template <typename U>
     bool contains(U&& v) const {
         if constexpr (std::is_convertible_v<std::decay_t<U>, T> || requires(const T& x) { x == v; }) {
@@ -345,7 +372,7 @@ struct Array {
     }
     template <typename U>
     Array(const Array<U>& a) requires (!std::is_same_v<U, T>) {
-        if constexpr (std::is_constructible_v<T, const U&>) {
+        if constexpr (requires(const U& x) { static_cast<T>(x); }) {
             items.reserve(a.items.size());
             for (const auto& x : a.items) items.push_back(static_cast<T>(x));
         }
@@ -2876,9 +2903,9 @@ inline DispatchTimeInterval seconds(std::int64_t s) { return DispatchTimeInterva
 inline DispatchTimeInterval milliseconds(std::int64_t ms) { return DispatchTimeInterval::milliseconds(ms); }
 
 struct ObjCBool {
-    bool boolValue = false;
+    char boolValue = 0;
     ObjCBool() = default;
-    ObjCBool(bool v) : boolValue(v) {}
+    ObjCBool(bool v) : boolValue(v ? 1 : 0) {}
 };
 
 struct UnsafeMutableRawBufferPointer {
@@ -4404,6 +4431,7 @@ struct UnsafeBufferPointer {
 template <typename T> UnsafeBufferPointer(const Array<T>&) -> UnsafeBufferPointer<T>;
 template <typename C> UnsafeBufferPointer(const Slice<C>&) -> UnsafeBufferPointer<std::uint8_t>;
 UnsafeBufferPointer(const std::string&) -> UnsafeBufferPointer<std::uint8_t>;
+UnsafeBufferPointer(const std::string&) -> UnsafeBufferPointer<std::uint8_t>;
 template <typename T = std::uint8_t>
 using UnsafeMutablePointer = T*;
 template <typename T = std::uint8_t>
@@ -4869,6 +4897,7 @@ template <typename T>
 inline auto addr_if_val(T& x) {
     if constexpr (std::is_pointer_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
     else if constexpr (std::is_same_v<std::decay_t<T>, ObjCBool>) return &x.boolValue;
+    else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return x.c_str();
     else if constexpr (requires { x.ptr; }) return x.ptr;
     else if constexpr (requires { x.items.data(); }) return x.items.data();
     else if constexpr (requires { x.bytes.data(); }) return x.bytes.data();
@@ -4878,6 +4907,7 @@ template <typename T>
 inline auto addr_if_val(const T& x) {
     if constexpr (std::is_pointer_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
     else if constexpr (std::is_same_v<std::decay_t<T>, ObjCBool>) return &x.boolValue;
+    else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return x.c_str();
     else if constexpr (requires { x.ptr; }) return x.ptr;
     else if constexpr (requires { x.items.data(); }) return x.items.data();
     else if constexpr (requires { x.bytes.data(); }) return x.bytes.data();
@@ -6083,16 +6113,24 @@ struct Set {
     Set() = default;
     template <typename U>
     Set(const Array<U>& a) {
-        for (const auto& x : a.items) items.push_back(T(x));
+        if constexpr (std::is_constructible_v<T, const U&>) {
+            for (const auto& x : a.items) items.push_back(T(x));
+        }
     }
     template <typename P>
     explicit Set(const P& p) requires requires { p.d->items; } {
-        if (p.d) for (const auto& [k, v] : p.d->items) items.push_back(T(v));
+        if (p.d) for (const auto& [k, v] : p.d->items) {
+            if constexpr (std::is_constructible_v<T, decltype(v)>) items.push_back(T(v));
+        }
     }
     Set(std::initializer_list<T> init) : items(init) {}
     explicit Set(const std::optional<T>& o) { if (o.has_value()) items.push_back(*o); }
     template <typename U>
-    explicit Set(const std::optional<U>& o) { if (o.has_value()) items.push_back(static_cast<T>(*o)); }
+    explicit Set(const std::optional<U>& o) {
+        if constexpr (std::is_constructible_v<T, const U&>) {
+            if (o.has_value()) items.push_back(static_cast<T>(*o));
+        }
+    }
     template <typename U>
     bool contains(U&& v) const {
         if constexpr (std::is_convertible_v<std::decay_t<U>, T> || requires(const T& x) { x == v; }) {
@@ -6831,6 +6869,48 @@ inline std::string string_from_bytes(const UnsafeRawBufferPointer& b) {
     if (!b.baseAddress || b.count <= 0) return {};
     return std::string(static_cast<const char*>(b.baseAddress), static_cast<std::size_t>(b.count));
 }
+template <typename T = Any>
+struct UnsafeBufferPointer {
+    const T* baseAddress = nullptr;
+    std::int64_t count = 0;
+    UnsafeBufferPointer() = default;
+    UnsafeBufferPointer(const T* p, std::int64_t n = 0) : baseAddress(p), count(n) {}
+    explicit UnsafeBufferPointer(const Array<T>& a) : baseAddress(a.items.data()), count(static_cast<std::int64_t>(a.items.size())) {}
+    explicit UnsafeBufferPointer(const std::string& s) requires (std::is_same_v<T, std::uint8_t> || std::is_same_v<T, char>)
+        : baseAddress(reinterpret_cast<const T*>(s.data())), count(static_cast<std::int64_t>(s.size())) {}
+    template <typename _S> requires requires(const _S& s) { s.base; }
+    explicit UnsafeBufferPointer(const _S&) {}
+    const T* begin() const { return baseAddress; }
+    const T* end() const { return baseAddress ? baseAddress + count : nullptr; }
+    const T& operator[](std::size_t i) const { return baseAddress[i]; }
+    template <typename _Seq>
+    std::optional<Range<std::size_t>> firstRange(const _Seq& needle) const {
+        if (!baseAddress || count <= 0) return std::nullopt;
+        std::vector<T> pat;
+        if constexpr (requires { needle.bytes; }) { for (auto b : needle.bytes) pat.push_back(static_cast<T>(b)); }
+        else if constexpr (requires { needle.items; }) { for (auto b : needle.items) pat.push_back(static_cast<T>(b)); }
+        else if constexpr (requires { needle.begin(); needle.end(); }) { for (auto b : needle) pat.push_back(static_cast<T>(b)); }
+        if (pat.empty()) return Range<std::size_t>{0, 0};
+        const std::size_t n = static_cast<std::size_t>(count);
+        if (pat.size() > n) return std::nullopt;
+        for (std::size_t i = 0; i + pat.size() <= n; ++i) {
+            bool ok = true;
+            for (std::size_t j = 0; j < pat.size(); ++j) {
+                if (baseAddress[i + j] != pat[j]) { ok = false; break; }
+            }
+            if (ok) return Range<std::size_t>{i, i + pat.size()};
+        }
+        return std::nullopt;
+    }
+    template <typename _Seq, typename _A1, typename... _As>
+    std::optional<Range<std::size_t>> firstRange(const _Seq& needle, const _A1&, const _As&...) const {
+        return firstRange(needle);
+    }
+};
+template <typename T> UnsafeBufferPointer(const T*, std::int64_t) -> UnsafeBufferPointer<T>;
+template <typename T> UnsafeBufferPointer(const Array<T>&) -> UnsafeBufferPointer<T>;
+template <typename C> UnsafeBufferPointer(const Slice<C>&) -> UnsafeBufferPointer<std::uint8_t>;
+UnsafeBufferPointer(const std::string&) -> UnsafeBufferPointer<std::uint8_t>;
 template <typename T>
 inline std::string string_from_bytes(const UnsafeBufferPointer<T>& b) {
     if (!b.baseAddress || b.count <= 0) return {};
@@ -6957,6 +7037,8 @@ inline auto str_range(const O& o, const std::string& pat) {
         std::size_t length;
         std::size_t lowerBound() const { return location; }
         std::size_t upperBound() const { return location + length; }
+        template <typename _R> requires (!std::is_same_v<std::decay_t<_R>, _NSR> && requires(_R r) { r.location; r.length; })
+        operator _R() const { return _R{location, length}; }
     };
     std::string s = to_string(o);
     auto pos = s.find(pat);

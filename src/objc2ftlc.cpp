@@ -622,6 +622,7 @@ struct Transpiler {
     const std::vector<Token>& toks;
     Error err;
     const std::unordered_set<std::string>* sdk_classes_ptr = nullptr;
+    std::string sdk_dir_str;
     const std::unordered_set<std::string>* project_classes_ptr = nullptr;
     const std::unordered_set<std::string>* project_enum_types_ptr = nullptr;
     const std::unordered_set<std::string>* sdk_extern_ids_ptr = nullptr;
@@ -783,7 +784,9 @@ struct Transpiler {
     };
     std::unordered_map<std::string, std::vector<PropInfo>> class_props;
     std::unordered_set<std::string> impl_defined_instance_sels;
+    struct DirectMethodReg { bool is_class; std::string sel; std::string np_fn; };
     std::string external_mlist_name;
+    std::vector<DirectMethodReg>* external_direct_methods = nullptr;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_prop_ivars;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_prop_ivar_objc_class;
     bool in_method_body = false;
@@ -2127,6 +2130,7 @@ struct Transpiler {
             if (hlex.tokenize(htoks)) {
                 Transpiler htp{hdr_src, htoks};
                 htp.sdk_classes_ptr = sdk_classes_ptr;
+                htp.sdk_dir_str = sdk_dir_str;
                 htp.project_classes_ptr = project_classes_ptr;
                 htp.project_enum_types_ptr = project_enum_types_ptr;
                 htp.sdk_extern_ids_ptr = sdk_extern_ids_ptr;
@@ -2171,7 +2175,16 @@ struct Transpiler {
                 htp.class_prop_ivars = std::move(class_prop_ivars);
                 htp.class_prop_ivar_objc_class = std::move(class_prop_ivar_objc_class);
                 htp.include_dirs = include_dirs;
-                htp.imported_headers = imported_headers;
+                std::unordered_set<std::string> local_imp;
+                std::unordered_set<std::string> saved_ivar_tags;
+                if (!sdk_dir_str.empty() && hdr_src.contains("namespace ")) {
+                    local_imp.insert(resolved);
+                    htp.imported_headers = &local_imp;
+                    saved_ivar_tags = std::move(htp.emitted_ivar_tags);
+                    htp.emitted_ivar_tags.clear();
+                } else {
+                    htp.imported_headers = imported_headers;
+                }
                 htp.needs_runtime = needs_runtime;
                 htp.current_impl_class = current_impl_class;
                 htp.in_method_body = in_method_body;
@@ -2196,6 +2209,7 @@ struct Transpiler {
                 macro_used_idents = std::move(htp.macro_used_idents);
                 emitted_class_aliases = std::move(htp.emitted_class_aliases);
                 emitted_ivar_tags = std::move(htp.emitted_ivar_tags);
+                for (const auto& t : saved_ivar_tags) emitted_ivar_tags.insert(t);
                 typedef_names = std::move(htp.typedef_names);
                 class_super = std::move(htp.class_super);
                 class_protocols = std::move(htp.class_protocols);
@@ -2213,6 +2227,23 @@ struct Transpiler {
                     } else {
                         std::size_t hval = std::hash<std::string>{}(resolved);
                         std::string guard = "__FTLC_INL_" + std::to_string(hval);
+                        if (!sdk_dir_str.empty() && hbody.contains("namespace ")) {
+                            std::string hfname = "_inl_" + std::to_string(hval) + ".hpp";
+                            std::string hfpath = sdk_dir_str + "/" + hfname;
+                            static std::unordered_set<std::string> written_inl;
+                            if (written_inl.insert(hfpath).second) {
+                                std::ofstream hof(hfpath);
+                                if (hof) {
+                                    hof << "#ifndef " << guard << "\n#define " << guard << "\n";
+                                    for (const auto& ca : emitted_class_aliases) {
+                                        hof << "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing " << ca << " = void;\n#endif\n";
+                                    }
+                                    hof << hbody << "\n#endif\n";
+                                }
+                            }
+                            out += "\n#include \"" + hfname + "\"\n";
+                            return true;
+                        }
                         out += "\n#ifndef " + guard + "\n#define " + guard + "\n";
                         out += hbody;
                         out += "\n#endif\n";
@@ -3506,7 +3537,7 @@ struct Transpiler {
         if (!parse_only && !swift_c_decls && (kind == "@interface" || kind == "@protocol") && !cls_name.empty()) {
             const bool in_sdk = (sdk_classes_ptr && sdk_classes_ptr->contains(cls_name));
             if (!in_sdk && emitted_class_aliases.insert(cls_name).second) {
-                out += "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing ";
+                out += "\n#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing ";
                 out += cls_name;
                 out += " = void;\n#endif\n";
             }
@@ -3581,6 +3612,8 @@ struct Transpiler {
         }
 
         // Parse body until `@end`
+        std::vector<DirectMethodReg> impl_direct_methods;
+        int impl_direct_pp_depth = 0;
         bool found_end = false;
         while (i < limit && !has_err) {
             TokKind k = toks[i].kind;
@@ -3590,6 +3623,12 @@ struct Transpiler {
                 break;
             }
             if (k == TokKind::Preproc) {
+                std::string_view pt = text(i);
+                std::size_t q = 0;
+                while (q < pt.size() && (pt[q] == ' ' || pt[q] == '\t' || pt[q] == '#')) ++q;
+                std::string_view dir = pt.substr(q);
+                if (dir.starts_with("if")) ++impl_direct_pp_depth;
+                else if (dir.starts_with("endif") && impl_direct_pp_depth > 0) --impl_direct_pp_depth;
                 if (!parse_only) {
                     body_out += trivia(i);
                     emit_preproc(i, body_out);
@@ -4110,13 +4149,19 @@ struct Transpiler {
                             if (!is_class_method && !m_sel_real.empty()) {
                                 impl_defined_instance_sels.insert(m_sel_real);
                             }
-                            body_out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + mtag + "{" +
-                                        (is_class_method ? "true" : "false") + ", \"" + m_sel_real +
-                                        "\", __ftlc_np_" + mtag + "(), nullptr};\n";
-                            const std::string mlist_target = external_mlist_name.empty() ? ("__ftlc_mlist_" + reg_id) : external_mlist_name;
-                            body_out += "static const int __ftlc_mr_" + mtag +
-                                        " = ::ftlc_objc::register_method_node(" + mlist_target +
-                                        ", __ftlc_mn_" + mtag + ");\n";
+                            if (external_direct_methods && impl_direct_pp_depth == 0) {
+                                external_direct_methods->push_back({is_class_method, m_sel_real, "__ftlc_np_" + mtag});
+                            } else if (external_mlist_name.empty() && impl_direct_pp_depth == 0) {
+                                impl_direct_methods.push_back({is_class_method, m_sel_real, "__ftlc_np_" + mtag});
+                            } else {
+                                body_out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + mtag + "{" +
+                                            (is_class_method ? "true" : "false") + ", \"" + m_sel_real +
+                                            "\", __ftlc_np_" + mtag + "(), nullptr};\n";
+                                const std::string mlist_target = external_mlist_name.empty() ? ("__ftlc_mlist_" + reg_id) : external_mlist_name;
+                                body_out += "static const int __ftlc_mr_" + mtag +
+                                            " = ::ftlc_objc::register_method_node(" + mlist_target +
+                                            ", __ftlc_mn_" + mtag + ");\n";
+                            }
                         }
                     }
                     i = body_close + 1;
@@ -4312,6 +4357,9 @@ struct Transpiler {
                             mtp.struct_objc_fields = struct_objc_fields;
                             mtp.objc_ret_funcs = objc_ret_funcs;
                             mtp.external_mlist_name = external_mlist_name.empty() ? ("__ftlc_mlist_" + reg_id) : external_mlist_name;
+                            if (impl_direct_pp_depth == 0) {
+                                mtp.external_direct_methods = external_direct_methods ? external_direct_methods : &impl_direct_methods;
+                            }
                             mtp.impl_serial = ++impl_serial * 1000 + impl_method_idx;
                             std::string mout;
                             mtp.lower_range(0, mtoks.empty() ? 0 : mtoks.size() - 1, mout, false);
@@ -4498,8 +4546,7 @@ struct Transpiler {
                             out += use_void_np ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_";
                             out += gfn + ", " + std::string(use_void_np ? "(void)" : "") + gfn +
                                    "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
-                            out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + gfn + "{false, \"" + pi.getter + "\", __ftlc_np_" + gfn + "(), nullptr};\n";
-                            out += "static const int __ftlc_mr_" + gfn + " = ::ftlc_objc::register_method_node(__ftlc_mlist_" + reg_id + ", __ftlc_mn_" + gfn + ");\n";
+                            impl_direct_methods.push_back({false, pi.getter, "__ftlc_np_" + gfn});
                             impl_defined_instance_sels.insert(pi.getter);
                         }
                         const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty));
@@ -4521,8 +4568,7 @@ struct Transpiler {
                             else dummy_arg = pty + "{}";
                             out += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + sfn + ", (void)" + sfn +
                                    "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + dummy_arg + "))\n";
-                            out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + sfn + "{false, \"" + pi.setter + "\", __ftlc_np_" + sfn + "(), nullptr};\n";
-                            out += "static const int __ftlc_mr_" + sfn + " = ::ftlc_objc::register_method_node(__ftlc_mlist_" + reg_id + ", __ftlc_mn_" + sfn + ");\n";
+                            impl_direct_methods.push_back({false, pi.setter, "__ftlc_np_" + sfn});
                             impl_defined_instance_sels.insert(pi.setter);
                         }
                     }
@@ -4531,19 +4577,31 @@ struct Transpiler {
             if (external_mlist_name.empty()) {
                 impl_defined_instance_sels = std::move(saved_impl_sels);
                 needs_runtime = true;
-                out += "\nstatic const int __ftlc_objc_reg_" + reg_id + "_init = []() -> int {\n";
+                out += "\nstatic __attribute__((noinline)) int __ftlc_objc_reg_" + reg_id + "_fn() {\n";
                 if (is_category) {
                     out += "    ::ftlc_objc::Class _c = ::ftlc_objc::get_class(\"" + cls_name + "\");\n";
                     out += "    for (auto* _n = __ftlc_mlist_" + reg_id + "; _n; _n = _n->next) {\n";
                     out += "        if (_n->is_class) ::ftlc_objc::replace_class_method(_c, _n->sel, _n->imp);\n";
                     out += "        else ::ftlc_objc::replace_method(_c, _n->sel, _n->imp);\n";
-                    out += "    }\n    return 1;\n}();\n";
+                    out += "    }\n";
+                    for (const auto& dm : impl_direct_methods) {
+                        if (dm.is_class) out += "    ::ftlc_objc::replace_class_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
+                        else out += "    ::ftlc_objc::replace_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
+                    }
+                    out += "    return 1;\n}\n";
+                    out += "static const int __ftlc_objc_reg_" + reg_id + "_init = __ftlc_objc_reg_" + reg_id + "_fn();\n";
                 } else {
                     out += "    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + cls_name + "\", \"" + super_name + "\");\n";
                     out += "    for (auto* _n = __ftlc_mlist_" + reg_id + "; _n; _n = _n->next) {\n";
                     out += "        if (_n->is_class) ::ftlc_objc::add_class_method(_c, _n->sel, _n->imp);\n";
                     out += "        else ::ftlc_objc::add_method(_c, _n->sel, _n->imp);\n";
-                    out += "    }\n    ::ftlc_objc::register_class(_c);\n    return 1;\n}();\n";
+                    out += "    }\n";
+                    for (const auto& dm : impl_direct_methods) {
+                        if (dm.is_class) out += "    ::ftlc_objc::add_class_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
+                        else out += "    ::ftlc_objc::add_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
+                    }
+                    out += "    ::ftlc_objc::register_class(_c);\n    return 1;\n}\n";
+                    out += "static const int __ftlc_objc_reg_" + reg_id + "_init = __ftlc_objc_reg_" + reg_id + "_fn();\n#ifdef GPBObjCClassDeclaration\n#ifndef __FTLC_GPB_CLS_DEF\n#define __FTLC_GPB_CLS_DEF\nstruct GPBObjcClass_t { void* isa; };\n#endif\nconst GPBObjcClass_t OBJC_CLASS_$_" + cls_name + " = {};\n#endif\n";
                 }
             }
         }
@@ -5934,6 +5992,20 @@ struct Transpiler {
                     }
                 }
             }
+            // In C/Obj-C, file-scope non-static `NSString *const X = ...;` and `const int X = ...;` have external linkage;
+            // in C++ they default to internal linkage unless marked `extern`.
+            if (!parse_only && !in_method_body && brace_depth == 0) {
+                const bool has_sc = (i > 0 && (text(i - 1) == "static" || text(i - 1) == "extern" || text(i - 1) == "typedef" || text(i - 1) == "inline"));
+                if (!has_sc && s == "NSString" && i + 4 < limit &&
+                    toks[i + 1].kind == TokKind::Star && text(i + 2) == "const" &&
+                    toks[i + 3].kind == TokKind::Ident && toks[i + 4].kind == TokKind::Assign) {
+                    out += "extern ";
+                } else if (!has_sc && s == "const" && i + 3 < limit &&
+                           (text(i + 1) == "int" || text(i + 1) == "NSInteger" || text(i + 1) == "NSUInteger" || text(i + 1) == "CGFloat" || text(i + 1) == "double") &&
+                           toks[i + 2].kind == TokKind::Ident && toks[i + 3].kind == TokKind::Assign) {
+                    out += "extern ";
+                }
+            }
             // In `.m` files, decay C99 VLA function parameters `Type param[sizeParam]` -> `Type *param` for C++23
             if (!parse_only && !is_objcxx && brace_depth == 0 && i + 3 < limit &&
                 toks[i + 1].kind == TokKind::LBracket && toks[i + 2].kind == TokKind::Ident &&
@@ -6787,6 +6859,7 @@ int main(int argc, char** argv) {
                 std::unordered_set<std::string> imported;
                 Transpiler tp{src, toks};
                 tp.sdk_classes_ptr = &sdk_classes;
+    tp.sdk_dir_str = sdk_dir;
                 tp.project_classes_ptr = &project_classes;
                 tp.project_enum_types_ptr = &project_enum_types;
                 tp.sdk_extern_ids_ptr = &sdk_extern_ids;
@@ -6925,6 +6998,7 @@ int main(int argc, char** argv) {
 
     Transpiler tp{src, toks};
     tp.sdk_classes_ptr = &sdk_classes;
+    tp.sdk_dir_str = sdk_dir;
     tp.project_classes_ptr = project_classes.empty() ? nullptr : &project_classes;
     tp.sdk_extern_ids_ptr = &sdk_extern_ids;
     tp.sdk_selectors_ptr = &sdk_selectors;

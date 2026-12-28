@@ -693,19 +693,52 @@ int main(int argc, char** argv) {
             if (i2 != (0xF2C00000U | (0x5441U << 5) | rd)) continue;
             if (i3 != (0xF2E00000U | (0x4243U << 5) | rd)) continue;
 
-            std::size_t entry = p;
-            for (int back = 1; back <= 8 && p >= t_start + static_cast<std::size_t>(back) * 4; ++back) {
+            std::size_t entry = 0;
+            for (int back = 1; back <= 24 && p >= t_start + static_cast<std::size_t>(back) * 4; ++back) {
+                std::size_t cand = p - static_cast<std::size_t>(back) * 4;
                 std::uint32_t prev = 0;
-                std::memcpy(&prev, buf.data() + p - static_cast<std::size_t>(back) * 4, 4);
-                // Function prologue: stp x29, x30, [sp, #-imm]!
-                if ((prev & 0xFFC07FFFU) == 0xA9807BFDU) {
-                    entry = p - static_cast<std::size_t>(back) * 4;
+                std::memcpy(&prev, buf.data() + cand, 4);
+                // Function prologue: stp x29, x30, [sp, #-imm]! OR stp x29, x30, [sp, #imm]
+                if ((prev & 0xFFC07FFFU) == 0xA9807BFDU || (prev & 0xFFC07FFFU) == 0xA9007BFDU) {
+                    entry = cand;
+                    // Check if preceded by `sub sp, sp, #imm` and/or 5-insn stack-probe loop (`mov x16, #N; sub sp, #4096; str xzr, [sp]; subs x16, #1; b.ne -12`)
+                    while (entry >= t_start + 4) {
+                        std::uint32_t prev2 = 0;
+                        std::memcpy(&prev2, buf.data() + entry - 4, 4);
+                        if ((prev2 & 0xFF8003FFU) == 0xD10003FFU) {
+                            entry -= 4;
+                        } else if (prev2 == 0x54FFFFA1U && entry >= t_start + 20) {
+                            entry -= 20;
+                        } else {
+                            break;
+                        }
+                    }
                     break;
+                }
+            }
+            if (entry == 0) {
+                std::fprintf(stderr, "ftlc-bind: WARN no prologue for native-cb at 0x%llx\n",
+                             static_cast<unsigned long long>(text_vmaddr + (p - text_fileoff)));
+                continue;
+            }
+            if (entry >= t_start + 4) {
+                std::uint32_t before = 0;
+                std::memcpy(&before, buf.data() + entry - 4, 4);
+                bool ok_prev = (before == 0xD65F03C0U /* ret */) || (before == 0xD503201FU /* nop */) ||
+                               ((before & 0xFC000000U) == 0x14000000U /* b */) || ((before & 0xFFE0001FU) == 0xD4200000U /* brk */);
+                if (!ok_prev) {
+                    static int bad_cnt = 0;
+                    if (++bad_cnt <= 15) {
+                        std::fprintf(stderr, "ftlc-bind: BAD ENTRY 0x%llx (prev insn=0x%08x, p=0x%llx)\n",
+                                     static_cast<unsigned long long>(text_vmaddr + (entry - text_fileoff)),
+                                     before,
+                                     static_cast<unsigned long long>(text_vmaddr + (p - text_fileoff)));
+                    }
                 }
             }
 
             std::uint64_t target_vmaddr = 0;
-            for (std::size_t q = p + 16; q + 4 <= t_end && q < p + 16 + 128; q += 4) {
+            for (std::size_t q = p + 16; q + 4 <= t_end && q < p + 16 + 512; q += 4) {
                 std::uint32_t insn = 0;
                 std::memcpy(&insn, buf.data() + q, 4);
                 if ((insn & 0xFC000000U) == 0x94000000U) {
@@ -715,6 +748,10 @@ int main(int argc, char** argv) {
                     target_vmaddr = static_cast<std::uint64_t>(static_cast<std::int64_t>(bl_vmaddr) + (static_cast<std::int64_t>(imm26) << 2));
                     break;
                 }
+            }
+            if (target_vmaddr == 0) {
+                std::fprintf(stderr, "ftlc-bind: WARN no bl for native-cb at 0x%llx\n",
+                             static_cast<unsigned long long>(text_vmaddr + (p - text_fileoff)));
             }
             if (target_vmaddr != 0 && entry + 12 <= t_end) {
                 const std::uint64_t entry_vmaddr = text_vmaddr + (entry - text_fileoff);

@@ -37,6 +37,7 @@ struct AnyVoidPtr {
     bool operator!=(std::nullptr_t) const { return ptr != nullptr; }
     AnyVoidPtr operator+(std::ptrdiff_t n) const { return static_cast<char*>(ptr) + n; }
     AnyVoidPtr operator-(std::ptrdiff_t n) const { return static_cast<char*>(ptr) - n; }
+    int operator[](std::ptrdiff_t i) const { return ptr ? static_cast<const int*>(ptr)[i] : 0; }
 };
 
 namespace detail {
@@ -245,8 +246,10 @@ struct Block<R(Args...)> {
                 if constexpr (std::is_pointer_v<decltype(_res)>) return const_cast<R>(_res);
                 else return nullptr;
             };
-        } else {
+        } else if constexpr (std::is_convertible_v<F, std::function<R(Args...)>>) {
             fn = std::forward<F>(f);
+        } else {
+            fn = nullptr;
         }
     }
 
@@ -381,6 +384,7 @@ struct DynamicMsgResult1 {
     operator id() const { return msg_send<id>(recv, s, a0); }
     operator bool() const { return msg_send<signed char>(recv, s, a0) != 0; }
     operator signed char() const { return msg_send<signed char>(recv, s, a0); }
+    operator char() const { return msg_send<char>(recv, s, a0); }
     operator int() const { return msg_send<int>(recv, s, a0); }
     operator unsigned int() const { return msg_send<unsigned int>(recv, s, a0); }
     operator long() const { return msg_send<long>(recv, s, a0); }

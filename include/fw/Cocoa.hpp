@@ -132,14 +132,14 @@ inline constexpr NSUInteger NSUIntegerMax = 0xffffffffffffffffULL;
 #define _Null_unspecified
 #endif
 
-// Geometry structs (exact arm64 macOS ABI layout: 2/4 doubles)
+// Geometry structs (exact arm64 macOS ABI layout: 2/4 doubles; pure aggregates in both Obj-C and Swift)
 struct CGPoint {
     CGFloat x;
     CGFloat y;
-#ifdef FTLC_SWIFT_OBJC_CLASSES
+#ifdef __cplusplus
     static const CGPoint zero;
-    constexpr CGPoint() : x(0), y(0) {}
-    constexpr CGPoint(CGFloat x_, CGFloat y_) : x(x_), y(y_) {}
+    static constexpr CGPoint make() { return CGPoint{0, 0}; }
+    static constexpr CGPoint make(CGFloat x_, CGFloat y_) { return CGPoint{x_, y_}; }
     bool operator==(const CGPoint& o) const { return x == o.x && y == o.y; }
     bool operator!=(const CGPoint& o) const { return !(*this == o); }
 #endif
@@ -147,10 +147,10 @@ struct CGPoint {
 struct CGSize {
     CGFloat width;
     CGFloat height;
-#ifdef FTLC_SWIFT_OBJC_CLASSES
+#ifdef __cplusplus
     static const CGSize zero;
-    constexpr CGSize() : width(0), height(0) {}
-    constexpr CGSize(CGFloat w_, CGFloat h_) : width(w_), height(h_) {}
+    static constexpr CGSize make() { return CGSize{0, 0}; }
+    static constexpr CGSize make(CGFloat w_, CGFloat h_) { return CGSize{w_, h_}; }
     bool operator==(const CGSize& o) const { return width == o.width && height == o.height; }
     bool operator!=(const CGSize& o) const { return !(*this == o); }
 #endif
@@ -158,14 +158,15 @@ struct CGSize {
 struct CGRect {
     CGPoint origin;
     CGSize size;
-#ifdef FTLC_SWIFT_OBJC_CLASSES
+#ifdef __cplusplus
+    using _is_cg_rect = void;
     static const CGRect zero;
     static const CGRect null;
-    constexpr CGRect() : origin(), size() {}
-    constexpr CGRect(CGPoint o, CGSize s) : origin(o), size(s) {}
+    static constexpr CGRect make() { return CGRect{CGPoint{0, 0}, CGSize{0, 0}}; }
+    static constexpr CGRect make(CGPoint o, CGSize s) { return CGRect{o, s}; }
     template <typename _P> requires std::is_same_v<std::decay_t<_P>, CGPoint>
-    constexpr CGRect(CGPoint o, _P s) : origin(o), size(s.x, s.y) {}
-    constexpr CGRect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) : origin(x, y), size(w, h) {}
+    static constexpr CGRect make(CGPoint o, _P s) { return CGRect{o, CGSize{s.x, s.y}}; }
+    static constexpr CGRect make(CGFloat x, CGFloat y, CGFloat w, CGFloat h) { return CGRect{CGPoint{x, y}, CGSize{w, h}}; }
     CGFloat width() const { return size.width; }
     CGFloat height() const { return size.height; }
     CGFloat minX() const { return origin.x; }
@@ -176,8 +177,8 @@ struct CGRect {
     CGFloat maxY() const { return origin.y + size.height; }
     bool isEmpty() const { return size.width <= 0 || size.height <= 0; }
     bool isNull() const { return false; }
-    CGRect offsetBy(CGFloat dx, CGFloat dy) const { return CGRect(origin.x + dx, origin.y + dy, size.width, size.height); }
-    CGRect insetBy(CGFloat dx, CGFloat dy) const { return CGRect(origin.x + dx, origin.y + dy, size.width - 2 * dx, size.height - 2 * dy); }
+    CGRect offsetBy(CGFloat dx, CGFloat dy) const { return CGRect{CGPoint{origin.x + dx, origin.y + dy}, size}; }
+    CGRect insetBy(CGFloat dx, CGFloat dy) const { return CGRect{CGPoint{origin.x + dx, origin.y + dy}, CGSize{size.width - 2 * dx, size.height - 2 * dy}}; }
     bool contains(CGPoint p) const { return p.x >= minX() && p.x <= maxX() && p.y >= minY() && p.y <= maxY(); }
     bool contains(CGRect r) const { return r.minX() >= minX() && r.maxX() <= maxX() && r.minY() >= minY() && r.maxY() <= maxY(); }
     bool intersects(CGRect r) const { return !(r.maxX() <= minX() || r.minX() >= maxX() || r.maxY() <= minY() || r.minY() >= maxY()); }
@@ -185,19 +186,19 @@ struct CGRect {
     CGRect union_(CGRect r) const { return r; }
     std::pair<CGRect, CGRect> divided(CGFloat amount, std::uint32_t edge) const {
         (void)edge;
-        return {CGRect(origin.x, origin.y, amount, size.height), CGRect(origin.x + amount, origin.y, size.width - amount, size.height)};
+        return {CGRect{origin, CGSize{amount, size.height}}, CGRect{CGPoint{origin.x + amount, origin.y}, CGSize{size.width - amount, size.height}}};
     }
     CGRect operator/(const CGSize& s) const {
-        return CGRect(s.width ? origin.x / s.width : 0, s.height ? origin.y / s.height : 0,
-                      s.width ? size.width / s.width : 0, s.height ? size.height / s.height : 0);
+        return CGRect{CGPoint{s.width ? origin.x / s.width : 0, s.height ? origin.y / s.height : 0},
+                      CGSize{s.width ? size.width / s.width : 0, s.height ? size.height / s.height : 0}};
     }
     CGRect operator*(const CGSize& s) const {
-        return CGRect(origin.x * s.width, origin.y * s.height, size.width * s.width, size.height * s.height);
+        return CGRect{CGPoint{origin.x * s.width, origin.y * s.height}, CGSize{size.width * s.width, size.height * s.height}};
     }
     CGRect integral() const {
         CGFloat x0 = std::floor(origin.x), y0 = std::floor(origin.y);
         CGFloat x1 = std::ceil(origin.x + size.width), y1 = std::ceil(origin.y + size.height);
-        return CGRect(x0, y0, x1 - x0, y1 - y0);
+        return CGRect{CGPoint{x0, y0}, CGSize{x1 - x0, y1 - y0}};
     }
     template <typename... A> void fill(A&&...) const {}
     template <typename... A> void frame(A&&...) const {}
@@ -206,11 +207,11 @@ struct CGRect {
     bool operator!=(const CGRect& o) const { return !(*this == o); }
 #endif
 };
-#ifdef FTLC_SWIFT_OBJC_CLASSES
+#ifdef __cplusplus
 inline const CGPoint CGPoint::zero{0, 0};
 inline const CGSize CGSize::zero{0, 0};
-inline const CGRect CGRect::zero{0, 0, 0, 0};
-inline const CGRect CGRect::null{0, 0, 0, 0};
+inline const CGRect CGRect::zero{CGPoint{0, 0}, CGSize{0, 0}};
+inline const CGRect CGRect::null{CGPoint{0, 0}, CGSize{0, 0}};
 #endif
 struct CGVector {
     CGFloat dx;
@@ -1062,29 +1063,6 @@ inline NSRange NSRangeFromString(::ftlc_objc::id s) {
 #ifdef FTLC_SWIFT_OBJC_CLASSES
 inline NSRange NSRangeFromString(const std::string& s) { return NSRangeFromString(::ftlc_bridge::to_objc(s)); }
 #endif
-#ifdef FTLC_SWIFT_OBJC_CLASSES
-inline std::string NSHomeDirectory() {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSHomeDirectory"));
-    ::ftlc_objc::id s = fn ? fn() : nullptr;
-    if (!s) return "";
-    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
-    return p ? std::string(p) : std::string();
-}
-inline std::string NSTemporaryDirectory() {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSTemporaryDirectory"));
-    ::ftlc_objc::id s = fn ? fn() : nullptr;
-    if (!s) return "/tmp/";
-    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
-    return p ? std::string(p) : std::string("/tmp/");
-}
-inline std::string NSUserName() {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSUserName"));
-    ::ftlc_objc::id s = fn ? fn() : nullptr;
-    if (!s) return "";
-    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
-    return p ? std::string(p) : std::string();
-}
-#else
 inline ::ftlc_objc::id NSHomeDirectory() {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSHomeDirectory"));
     return fn ? fn() : nullptr;
@@ -1097,7 +1075,6 @@ inline ::ftlc_objc::id NSUserName() {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSUserName"));
     return fn ? fn() : nullptr;
 }
-#endif
 inline ::ftlc_objc::id NSSearchPathForDirectoriesInDomains(NSUInteger dir, NSUInteger mask, BOOL expand) {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSUInteger, NSUInteger, signed char)>(
         ::ftlc_objc::dlsym_default("NSSearchPathForDirectoriesInDomains"));
@@ -1133,7 +1110,10 @@ inline void NSLog(::ftlc_objc::id fmt, Args... args) {
 }
 
 // Include auto-generated SDK classes, protocols, enums, and extern symbols if on include path
-#if __has_include("AppleSDK_gen.hpp")
+#if __has_include("AppleSDK_c_types.hpp")
+#include "AppleSDK_c_types.hpp"
+#endif
+#if !defined(FTLC_SWIFT_OBJC_CLASSES) && __has_include("AppleSDK_gen.hpp")
 #include "AppleSDK_gen.hpp"
 #endif
 

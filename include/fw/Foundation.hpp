@@ -25,7 +25,7 @@ inline void dispatch_once(dispatch_once_t* pred, F&& block) {
     }
 }
 
-using BOOL = bool;
+using BOOL = char;
 using NSInteger = long;
 using NSUInteger = unsigned long;
 using CGFloat = double;
@@ -89,21 +89,24 @@ using NSUUID = void;
 struct NSRange {
     NSUInteger location;
     NSUInteger length;
-#ifdef FTLC_SWIFT_OBJC_CLASSES
-    constexpr NSRange() : location(0), length(0) {}
-    constexpr NSRange(NSUInteger loc, NSUInteger len) : location(loc), length(len) {}
+#ifdef __cplusplus
+    static constexpr NSRange make() { return NSRange{0, 0}; }
+    static constexpr NSRange make(NSUInteger loc, NSUInteger len) { return NSRange{loc, len}; }
     template <typename _R> requires (!std::is_same_v<std::decay_t<_R>, NSRange> && requires(_R r) { r.location; r.length; })
-    constexpr NSRange(const _R& r)
-        : location(static_cast<NSUInteger>(r.location)),
-          length(static_cast<NSUInteger>(r.length)) {}
+    static constexpr NSRange make(const _R& r) {
+        return NSRange{static_cast<NSUInteger>(r.location), static_cast<NSUInteger>(r.length)};
+    }
     template <typename _R> requires requires(_R r) { r.lowerBound; r.upperBound; }
-    constexpr NSRange(const _R& r)
-        : location(static_cast<NSUInteger>(r.lowerBound)),
-          length(r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0) {}
+    static constexpr NSRange make(const _R& r) {
+        return NSRange{static_cast<NSUInteger>(r.lowerBound),
+                       r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0};
+    }
     template <typename _R, typename _S> requires requires(_R r) { r.lowerBound; r.upperBound; }
-    constexpr NSRange(const _R& r, const _S&)
-        : location(static_cast<NSUInteger>(r.lowerBound)),
-          length(r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0) {}
+    static constexpr NSRange make(const _R& r, const _S&) {
+        return NSRange{static_cast<NSUInteger>(r.lowerBound),
+                       r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0};
+    }
+    static constexpr NSRange make(const NSRange& r) { return r; }
     constexpr NSUInteger lowerBound() const { return location; }
     constexpr NSUInteger upperBound() const { return location + length; }
     constexpr bool contains(NSUInteger x) const { return x >= location && x < location + length; }
