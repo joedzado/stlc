@@ -240,6 +240,26 @@ std::string sanitize_sel_ident(const std::string& sel) {
     return out;
 }
 
+std::string sanitize_cpp_ident(const std::string& id) {
+    static const std::unordered_set<std::string_view> kKw = {
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+        "bool", "break", "case", "catch", "char", "char8_t", "char16_t", "char32_t",
+        "class", "compl", "concept", "const", "consteval", "constexpr", "constinit",
+        "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype",
+        "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit",
+        "export", "extern", "false", "float", "for", "friend", "goto", "if", "inline",
+        "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected", "public",
+        "register", "reinterpret_cast", "requires", "return", "short", "signed",
+        "sizeof", "static", "static_assert", "static_cast", "struct", "switch",
+        "template", "this", "thread_local", "throw", "true", "try", "typedef",
+        "typeid", "typename", "union", "unsigned", "using", "virtual", "void",
+        "volatile", "wchar_t", "while", "xor", "xor_eq"
+    };
+    if (kKw.contains(id)) return id + "_";
+    return id;
+}
+
 bool has_attr(const Decl& d, std::string_view name) {
     for (const auto& a : d.attrs) {
         if (a.name == name) return true;
@@ -733,12 +753,15 @@ SwiftObjCExport emit_swift_objc_exports(
     const std::vector<SourceFile>& files,
     const std::unordered_map<std::string, std::string>* objc_value_types,
     const std::string* extra_header_decls,
-    const std::unordered_set<std::string>* objc_known_classes) {
+    const std::unordered_set<std::string>* objc_known_classes,
+    bool emit_units_mode,
+    const std::string* swift_ns_prefix) {
     SwiftObjCExport res;
     std::string cpp;
     std::string hdr_body;
     std::unordered_set<std::string> used_headers;
     std::string& hdr = hdr_body;
+    const std::string ns_pfx = (swift_ns_prefix && !swift_ns_prefix->empty()) ? *swift_ns_prefix : std::string{};
 
     auto get_objc_explicit = [&](const Decl& decl) -> std::string {
         for (const auto& a : decl.attrs) {
@@ -908,6 +931,56 @@ SwiftObjCExport emit_swift_objc_exports(
             swift_class_objc_names[c->name] = get_objc_name(*c);
         }
     }
+
+    struct RegEntry {
+        bool is_class;
+        std::string sel;
+        std::string imp_name;
+    };
+    struct ClassReg {
+        std::string objc_name;
+        std::string super_objc;
+        std::vector<RegEntry> regs;
+    };
+    std::vector<ClassReg> class_regs;
+    std::unordered_set<std::string> seen_reg_classes;
+    std::unordered_set<std::string> emitted_imps;
+    std::unordered_set<std::string> top_level_classes;
+    for (const auto& sf : files) {
+        for (const auto& d : sf.decls) {
+            if (d && d->kind == Decl::Kind::Class) top_level_classes.insert(d->name);
+        }
+    }
+
+    auto is_simple_bridge_type = [](const TypeRef* tr) -> bool {
+        if (!tr) return true;
+        if (tr->kind == TypeRef::Kind::Array) {
+            return tr->inner && tr->inner->kind == TypeRef::Kind::Named && tr->inner->name == "String";
+        }
+        if (tr->kind != TypeRef::Kind::Named) return false;
+        const std::string& n = tr->name;
+        return n == "Void" || n == "Bool" || n == "String" ||
+               n == "Int" || n == "Int64" || n == "NSInteger" ||
+               n == "UInt" || n == "UInt64" || n == "NSUInteger" ||
+               n == "Int32" || n == "CInt" || n == "UInt32" ||
+               n == "Int16" || n == "UInt16" || n == "Int8" || n == "UInt8" ||
+               n == "Double" || n == "CGFloat" || n == "TimeInterval" || n == "NSTimeInterval" ||
+               n == "Float";
+    };
+
+    auto make_dummy_arg = [](const std::string& abi) -> std::string {
+        if (abi == "::ftlc_objc::id" || abi.ends_with("*")) {
+            return "reinterpret_cast<" + abi + ">(_v)";
+        }
+        if (abi == "long" || abi == "unsigned long" || abi == "int" || abi == "unsigned int" ||
+            abi == "short" || abi == "unsigned short" || abi == "signed char" || abi == "unsigned char" ||
+            abi == "double" || abi == "float" || abi == "bool" || abi == "int8_t" || abi == "uint8_t" ||
+            abi == "int16_t" || abi == "uint16_t" || abi == "int32_t" || abi == "uint32_t" ||
+            abi == "int64_t" || abi == "uint64_t") {
+            return "static_cast<" + abi + ">(_v)";
+        }
+        return abi + "{}";
+    };
 
     std::size_t ext_serial = 0;
     auto process_decl = [&](auto&& self, const Decl* d) -> void {
@@ -1166,12 +1239,20 @@ SwiftObjCExport emit_swift_objc_exports(
             }
         }
 
-        struct RegEntry {
-            bool is_class;
-            std::string sel;
-            std::string imp_name;
-        };
         std::vector<RegEntry> regs;
+
+        const bool can_emit_imps =
+            !emit_units_mode ||
+            (top_level_classes.contains(d->name) && d->generic_params.empty() &&
+             !has_mod(*d, "private") && !has_mod(*d, "fileprivate"));
+        std::unordered_map<std::string, int> method_name_counts;
+        if (emit_units_mode) {
+            for (const auto& m : d->members) {
+                if (m && m->kind == Decl::Kind::Func && !m->name.empty()) {
+                    method_name_counts[m->name]++;
+                }
+            }
+        }
 
         for (const Decl* m : exported_methods) {
             const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
@@ -1180,20 +1261,37 @@ SwiftObjCExport emit_swift_objc_exports(
             std::string sel;
             emit_method_header(m, is_static, ret, sel);
 
+            if (!can_emit_imps) continue;
+            if (emit_units_mode) {
+                if (m->is_async || m->is_throws || !m->generic_params.empty() ||
+                    has_mod(*m, "private") || has_mod(*m, "fileprivate") ||
+                    m->name.empty() || method_name_counts[m->name] > 1) {
+                    continue;
+                }
+                if (!is_simple_bridge_type(m->ret_type.get())) continue;
+                bool ok_params = true;
+                for (const auto& p : m->params) {
+                    if (p.is_inout || p.is_variadic || !is_simple_bridge_type(p.type.get())) {
+                        ok_params = false;
+                        break;
+                    }
+                }
+                if (!ok_params) continue;
+            }
+
             // Emit C-ABI IMP trampoline
             const std::string imp_name = "__ftlc_swift_imp_" + d->name + "_" + sanitize_sel_ident(sel);
-            cpp += "extern \"C\" __attribute__((noinline)) " + ret.objc_abi + " " + imp_name + "(::ftlc_objc::id, ::ftlc_objc::SEL";
+            if (!emitted_imps.insert(imp_name).second) continue;
+
+            cpp += "extern \"C\" __attribute__((noinline)) " + ret.objc_abi + " " + imp_name + "(::ftlc_objc::id _self, ::ftlc_objc::SEL";
             std::string dummy_args = "reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
             for (std::size_t i = 0; i < m->params.size(); ++i) {
                 const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums);
                 cpp += ", " + pt.objc_abi + " _p" + std::to_string(i);
-                if (pt.objc_abi == "::ftlc_objc::id" || pt.objc_abi.ends_with("*")) {
-                    dummy_args += ", reinterpret_cast<" + pt.objc_abi + ">(_v)";
-                } else {
-                    dummy_args += ", static_cast<" + pt.objc_abi + ">(_v)";
-                }
+                dummy_args += ", " + make_dummy_arg(pt.objc_abi);
             }
             cpp += ") {\n";
+            cpp += "    (void)_self;\n";
 
             std::string args_str;
             for (std::size_t i = 0; i < m->params.size(); ++i) {
@@ -1202,12 +1300,14 @@ SwiftObjCExport emit_swift_objc_exports(
                 args_str += "::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(_p" + std::to_string(i) + ")";
             }
 
+            const std::string qual_cls = ns_pfx + sanitize_cpp_ident(d->name);
+            const std::string cpp_method = sanitize_cpp_ident(m->name);
             std::string call;
             if (is_static) {
-                call = d->name + "::" + m->name + "(" + args_str + ")";
+                call = qual_cls + "::" + cpp_method + "(" + args_str + ")";
             } else {
-                cpp += "    " + d->name + " _inst{};\n";
-                call = "_inst." + m->name + "(" + args_str + ")";
+                cpp += "    auto _inst = ::ftlc_bridge::from_objc<" + qual_cls + ">(_self);\n";
+                call = "_inst." + cpp_method + "(" + args_str + ")";
             }
 
             if (ret.is_void) {
@@ -1225,15 +1325,9 @@ SwiftObjCExport emit_swift_objc_exports(
 
         hdr += "@end\n\n";
 
-        cpp += "static const int __ftlc_swift_reg_" + d->name + "_init = []() -> int {\n";
-        cpp += "    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + d->name + "\", \"NSObject\");\n";
-        for (const auto& r : regs) {
-            cpp += r.is_class ? "    ::ftlc_objc::add_class_method(_c, \""
-                              : "    ::ftlc_objc::add_method(_c, \"";
-            cpp += r.sel + "\", __ftlc_np_" + r.imp_name + "());\n";
+        if (seen_reg_classes.insert(objc_cls_name).second) {
+            class_regs.push_back(ClassReg{objc_cls_name, super_objc, std::move(regs)});
         }
-        cpp += "    ::ftlc_objc::register_class(_c);\n";
-        cpp += "    return 1;\n}();\n\n";
     };
 
     for (const auto& sf : files) {
@@ -1242,8 +1336,56 @@ SwiftObjCExport emit_swift_objc_exports(
         }
     }
 
+    // Topologically sort Swift Obj-C classes so superclasses register before subclasses.
+    if (!class_regs.empty()) {
+        std::unordered_map<std::string, std::size_t> name_to_idx;
+        for (std::size_t i = 0; i < class_regs.size(); ++i) {
+            name_to_idx[class_regs[i].objc_name] = i;
+        }
+        std::vector<std::uint8_t> vis(class_regs.size(), 0);
+        std::vector<std::size_t> order;
+        order.reserve(class_regs.size());
+        auto dfs = [&](auto&& self, std::size_t idx) -> void {
+            if (vis[idx] != 0) return;
+            vis[idx] = 1;
+            auto it = name_to_idx.find(class_regs[idx].super_objc);
+            if (it != name_to_idx.end() && vis[it->second] == 0) {
+                self(self, it->second);
+            }
+            vis[idx] = 2;
+            order.push_back(idx);
+        };
+        for (std::size_t i = 0; i < class_regs.size(); ++i) dfs(dfs, i);
+
+        // Emit chunked noinline registration batches so __ftl_global_init stays tiny.
+        constexpr std::size_t kBatchSize = 64;
+        std::size_t batch_idx = 0;
+        for (std::size_t start = 0; start < order.size(); start += kBatchSize, ++batch_idx) {
+            const std::size_t end = std::min(start + kBatchSize, order.size());
+            const std::string bfn = "__ftlc_swift_reg_batch_" + std::to_string(batch_idx);
+            cpp += "__attribute__((noinline)) static int " + bfn + "() {\n";
+            for (std::size_t k = start; k < end; ++k) {
+                const auto& cr = class_regs[order[k]];
+                cpp += "    {\n";
+                cpp += "        ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + cr.objc_name + "\", \"" + cr.super_objc + "\");\n";
+                for (const auto& r : cr.regs) {
+                    cpp += r.is_class ? "        ::ftlc_objc::add_class_method(_c, \""
+                                      : "        ::ftlc_objc::add_method(_c, \"";
+                    cpp += r.sel + "\", __ftlc_np_" + r.imp_name + "());\n";
+                }
+                cpp += "        ::ftlc_objc::register_class(_c);\n";
+                cpp += "    }\n";
+            }
+            cpp += "    return 1;\n}\n";
+            cpp += "static const int " + bfn + "_init = " + bfn + "();\n\n";
+        }
+    }
+
     if (res.has_exports) {
-        res.cpp_registration = "#include \"ftlc_bridge.hpp\"\n\n" + cpp;
+        const std::string inc_hdr = emit_units_mode
+            ? "#include \"swift_decls.hpp\"\n#include \"ftlc_bridge.hpp\"\n\n"
+            : "#include \"ftlc_bridge.hpp\"\n\n";
+        res.cpp_registration = inc_hdr + cpp;
         std::string hdr_top = "#pragma once\n#import <Foundation/Foundation.h>\n";
         std::vector<std::string> sorted_hdrs(used_headers.begin(), used_headers.end());
         std::sort(sorted_hdrs.begin(), sorted_hdrs.end());

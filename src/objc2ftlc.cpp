@@ -617,6 +617,85 @@ bool is_non_receiver_keyword(std::string_view s) {
 
 bool read_file_all(const std::string& path, std::string& out);
 
+// Name anonymous `typedef union { ... } Foo;` and `typedef struct { ... } Foo;`
+// so C++23 cross-TU linkage matches across Obj-C, _inl headers, and Swift units.
+void name_anon_typedefs(std::string& s) {
+    std::size_t pos = 0;
+    while (pos < s.size()) {
+        std::size_t td = s.find("typedef", pos);
+        if (td == std::string::npos) break;
+        if (td > 0 && (std::isalnum(static_cast<unsigned char>(s[td - 1])) || s[td - 1] == '_')) {
+            pos = td + 7;
+            continue;
+        }
+        std::size_t p = td + 7;
+        if (p < s.size() && (std::isalnum(static_cast<unsigned char>(s[p])) || s[p] == '_')) {
+            pos = p;
+            continue;
+        }
+        while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
+        std::size_t kw_len = 0;
+        if (s.compare(p, 5, "union") == 0 && p + 5 < s.size() &&
+            !std::isalnum(static_cast<unsigned char>(s[p + 5])) && s[p + 5] != '_') {
+            kw_len = 5;
+        } else {
+            pos = p;
+            continue;
+        }
+        std::size_t after_kw = p + kw_len;
+        std::size_t q = after_kw;
+        while (q < s.size() && std::isspace(static_cast<unsigned char>(s[q]))) ++q;
+        if (q >= s.size() || s[q] != '{') {
+            pos = after_kw;
+            continue;
+        }
+        int depth = 0;
+        std::size_t r = q;
+        bool in_str = false;
+        char quote = 0;
+        while (r < s.size()) {
+            char c = s[r];
+            if (in_str) {
+                if (c == '\\' && r + 1 < s.size()) { r += 2; continue; }
+                if (c == quote) in_str = false;
+                ++r;
+                continue;
+            }
+            if (c == '"' || c == '\'') { in_str = true; quote = c; ++r; continue; }
+            if (c == '/' && r + 1 < s.size() && s[r + 1] == '/') {
+                while (r < s.size() && s[r] != '\n') ++r;
+                continue;
+            }
+            if (c == '/' && r + 1 < s.size() && s[r + 1] == '*') {
+                r += 2;
+                while (r + 1 < s.size() && !(s[r] == '*' && s[r + 1] == '/')) ++r;
+                if (r + 1 < s.size()) r += 2;
+                continue;
+            }
+            if (c == '{') ++depth;
+            else if (c == '}') {
+                --depth;
+                if (depth == 0) { ++r; break; }
+            }
+            ++r;
+        }
+        if (depth != 0) { pos = after_kw; continue; }
+        while (r < s.size() && std::isspace(static_cast<unsigned char>(s[r]))) ++r;
+        std::size_t id_s = r;
+        while (r < s.size() && (std::isalnum(static_cast<unsigned char>(s[r])) || s[r] == '_')) ++r;
+        std::size_t id_e = r;
+        while (r < s.size() && std::isspace(static_cast<unsigned char>(s[r]))) ++r;
+        if (id_e > id_s && r < s.size() && s[r] == ';') {
+            std::string tname = s.substr(id_s, id_e - id_s);
+            std::string ins = " " + tname;
+            s.insert(after_kw, ins);
+            pos = r + ins.size() + 1;
+        } else {
+            pos = after_kw;
+        }
+    }
+}
+
 struct Transpiler {
     std::string_view src;
     const std::vector<Token>& toks;
@@ -643,6 +722,7 @@ struct Transpiler {
     std::unordered_set<std::string> active_macro_params;
     bool parse_only = false;
     bool is_objcxx = false;
+    bool is_c_source = false;
     bool no_arc = false;
     bool swift_c_decls = false;
     bool has_err = false;
@@ -2232,6 +2312,7 @@ struct Transpiler {
                             std::string hfpath = sdk_dir_str + "/" + hfname;
                             static std::unordered_set<std::string> written_inl;
                             if (written_inl.insert(hfpath).second) {
+                                name_anon_typedefs(hbody);
                                 std::ofstream hof(hfpath);
                                 if (hof) {
                                     hof << "#ifndef " << guard << "\n#define " << guard << "\n";
@@ -6531,9 +6612,83 @@ struct Transpiler {
         if (has_err) return false;
 
         if (!parse_only) {
+            name_anon_typedefs(body);
+
+            if (is_c_source) {
+                // Normalize `extern const char **environ` -> `extern char **environ` to match <unistd.h>
+                for (const char* pat : {"extern const char **environ", "extern const char** environ", "extern const char * *environ"}) {
+                    std::size_t p = 0;
+                    const std::size_t plen = std::strlen(pat);
+                    while ((p = body.find(pat, p)) != std::string::npos) {
+                        body.replace(p, plen, "extern char **environ");
+                        p += 21;
+                    }
+                }
+                // Normalize `environ[idx] = expr;` -> `environ[idx] = const_cast<char*>(expr);`
+                {
+                    std::size_t p = 0;
+                    while ((p = body.find("environ[", p)) != std::string::npos) {
+                        std::size_t rb = body.find(']', p + 8);
+                        if (rb == std::string::npos || rb - p > 64) { p += 8; continue; }
+                        std::size_t q = rb + 1;
+                        while (q < body.size() && (body[q] == ' ' || body[q] == '\t')) ++q;
+                        if (q < body.size() && body[q] == '=' && (q + 1 >= body.size() || body[q + 1] != '=')) {
+                            std::size_t rhs = q + 1;
+                            while (rhs < body.size() && (body[rhs] == ' ' || body[rhs] == '\t')) ++rhs;
+                            std::size_t semi = body.find(';', rhs);
+                            if (semi != std::string::npos && semi - rhs < 256 &&
+                                body.compare(rhs, 17, "const_cast<char*>") != 0) {
+                                std::string val = body.substr(rhs, semi - rhs);
+                                std::string rep = "const_cast<char*>(" + val + ")";
+                                body.replace(rhs, semi - rhs, rep);
+                                p = rhs + rep.size();
+                                continue;
+                            }
+                        }
+                        p = rb + 1;
+                    }
+                }
+                // POSIX struct iovec::iov_base is void*, which converts implicitly to T* in C99 but not C++.
+                {
+                    std::size_t p = 0;
+                    while ((p = body.find("iov_base", p)) != std::string::npos) {
+                        if (p > 0 && (body[p - 1] == '.' || (p > 1 && body[p - 2] == '-' && body[p - 1] == '>'))) {
+                            std::size_t end_p = p + 8;
+                            std::size_t q = end_p;
+                            while (q < body.size() && (body[q] == ' ' || body[q] == '\t')) ++q;
+                            if (q < body.size() && (body[q] == ',' || body[q] == ')' || body[q] == ';')) {
+                                // Walk backwards to start of postfix expression
+                                std::size_t s = p - (body[p - 1] == '.' ? 1 : 2);
+                                int bdepth = 0;
+                                while (s > 0) {
+                                    char c = body[s - 1];
+                                    if (c == ']') { ++bdepth; --s; continue; }
+                                    if (c == '[') { if (bdepth > 0) { --bdepth; --s; continue; } else break; }
+                                    if (bdepth > 0 || std::isalnum(static_cast<unsigned char>(c)) ||
+                                        c == '_' || c == '.' || c == '>' || c == '-') {
+                                        --s;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                std::string expr = body.substr(s, end_p - s);
+                                std::string rep = "::ftlc_objc::AnyVoidPtr(" + expr + ")";
+                                body.replace(s, end_p - s, rep);
+                                p = s + rep.size();
+                                continue;
+                            }
+                        }
+                        p += 8;
+                    }
+                }
+            }
+
             final_out.clear();
             final_out.reserve(body.size() + 256);
             final_out += "// Generated by objc2ftlc\n";
+            if (is_c_source) {
+                final_out += "#undef __OBJC__\n";
+            }
             if (!required_frameworks.empty()) {
                 final_out += "// ftlc-objc-frameworks:";
                 for (const auto& fw : required_frameworks) {
@@ -6542,8 +6697,10 @@ struct Transpiler {
                 }
                 final_out += '\n';
             }
-            if (needs_runtime && !emitted_fw_headers.contains("fw/Foundation.hpp") &&
-                !emitted_fw_headers.contains("fw/Cocoa.hpp")) {
+            if ((is_c_source && body.contains("::ftlc_objc::")) ||
+                ((needs_runtime || body.contains("::ftlc_objc::")) &&
+                 !emitted_fw_headers.contains("fw/Foundation.hpp") &&
+                 !emitted_fw_headers.contains("fw/Cocoa.hpp"))) {
                 final_out += "#include \"ftlc_objc.hpp\"\n";
             }
             final_out += body;
@@ -6849,7 +7006,8 @@ int main(int argc, char** argv) {
                 const std::string& path = files[idx];
                 std::string raw_src;
                 if (!read_file_all(path, raw_src)) { ++err_cnt; continue; }
-                std::string src = prefix_prepend.empty() ? std::move(raw_src) : (prefix_prepend + raw_src);
+                const bool is_c_file = path.ends_with(".c");
+                std::string src = (prefix_prepend.empty() || is_c_file) ? std::move(raw_src) : (prefix_prepend + raw_src);
                 Lexer lex{src};
                 std::vector<Token> toks;
                 if (!lex.tokenize(toks)) { ++err_cnt; continue; }
@@ -6871,6 +7029,7 @@ int main(int argc, char** argv) {
                 tp.project_class_protocols_ptr = &project_class_protocols;
                 tp.sdk_super_ptr = &sdk_super;
                 tp.is_objcxx = path.ends_with(".mm");
+                tp.is_c_source = is_c_file;
                 tp.no_arc = (raw_src.contains("#if __has_feature(objc_arc)\n#error") ||
                              raw_src.contains("#if __has_feature(objc_arc)\r\n#error"));
                 tp.header_index_ptr = &header_index;
@@ -6945,7 +7104,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s:0:0: error: cannot open file\n", inputs[0].c_str());
         return 1;
     }
-    if (!prefix_headers.empty()) {
+    const bool single_is_c = inputs[0].ends_with(".c");
+    if (!prefix_headers.empty() && !single_is_c) {
         std::string pp;
         for (const auto& ph : prefix_headers) pp += "#import \"" + ph + "\"\n";
         src = pp + src;
@@ -7009,6 +7169,8 @@ int main(int argc, char** argv) {
     tp.header_index_ptr = header_index.empty() ? nullptr : &header_index;
     tp.header_cache_ptr = header_cache.empty() ? nullptr : &header_cache;
     tp.swift_c_decls = swift_c_decls;
+    tp.is_objcxx = inputs[0].ends_with(".mm");
+    tp.is_c_source = single_is_c;
     tp.include_dirs = std::move(dirs);
     tp.imported_headers = &imported;
     std::string output;

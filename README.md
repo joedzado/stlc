@@ -44,7 +44,13 @@ Requires `ftlc` (`0.5.0+`, `a64-macos`) on `PATH`:
 make -j
 ```
 
-This builds `build/swift2ftlc`, `build/objc2ftlc`, and `build/ftlc-bind`.
+This builds `build/swift2ftlc`, `build/objc2ftlc`, `build/ftlc-bind`, `build/gen_sdk_fw`, and `build/stlc`.
+
+### Build a mixed C / Obj-C / Swift Xcode project
+
+```sh
+./build/stlc build --xcodeproj path/to/App.xcodeproj --out build/app
+```
 
 ### Transpile & compile Swift sources
 

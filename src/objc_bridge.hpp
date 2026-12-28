@@ -53,6 +53,8 @@ SwiftObjCExport emit_swift_objc_exports(
     const std::vector<SourceFile>& files,
     const std::unordered_map<std::string, std::string>* objc_value_types = nullptr,
     const std::string* extra_header_decls = nullptr,
-    const std::unordered_set<std::string>* objc_known_classes = nullptr);
+    const std::unordered_set<std::string>* objc_known_classes = nullptr,
+    bool emit_units_mode = false,
+    const std::string* swift_ns_prefix = nullptr);
 
 }  // namespace swift2ftlc

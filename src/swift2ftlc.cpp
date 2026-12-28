@@ -604,11 +604,17 @@ int main(int argc, char** argv) {
             extra_reexport_decls += ex + "\n";
         }
     }
+    const bool is_units_mode = (emit_units_dir != nullptr);
+    const std::string swift_ns_pfx = (is_units_mode && !opts.swift_c_decls_include.empty())
+                                         ? std::string("::ftlc_swift::")
+                                         : std::string{};
     const auto objc_exports = swift2ftlc::emit_swift_objc_exports(
         parsed_files,
         objc_value_types.empty() ? nullptr : &objc_value_types,
         extra_reexport_decls.empty() ? nullptr : &extra_reexport_decls,
-        all_objc_classes.empty() ? nullptr : &all_objc_classes);
+        all_objc_classes.empty() ? nullptr : &all_objc_classes,
+        is_units_mode,
+        swift_ns_pfx.empty() ? nullptr : &swift_ns_pfx);
     if (objc_exports.has_exports) {
         opts.objc_swift_exports = objc_exports.cpp_registration;
     }
@@ -1587,6 +1593,15 @@ int main(int argc, char** argv) {
             const std::string fpath = std::string(emit_units_dir) + "/" + fname;
             if (!write_file_if_changed(fpath.c_str(), content)) {
                 std::fprintf(stderr, "swift2ftlc: cannot write %s\n", fpath.c_str());
+                return 1;
+            }
+        }
+        if (objc_exports.has_exports && !objc_exports.cpp_registration.empty()) {
+            const std::string exp_name = "zzzz_swift_objc_exports.cpp";
+            keep_names.insert(exp_name);
+            const std::string exp_path = std::string(emit_units_dir) + "/" + exp_name;
+            if (!write_file_if_changed(exp_path.c_str(), objc_exports.cpp_registration)) {
+                std::fprintf(stderr, "swift2ftlc: cannot write %s\n", exp_path.c_str());
                 return 1;
             }
         }

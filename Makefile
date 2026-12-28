@@ -6,9 +6,9 @@ SWIFTC ?= swiftc
 SWIFTFLAGS ?= -O -module-cache-path $(BUILD)/module-cache
 BUILD ?= build
 
-.PHONY: all swift2ftlc objc2ftlc ftlc-bind container test test-objc test-mixed bench clean
+.PHONY: all swift2ftlc objc2ftlc ftlc-bind gen-sdk-fw stlc container test test-objc test-mixed bench clean
 
-all: $(BUILD)/swift2ftlc $(BUILD)/objc2ftlc $(BUILD)/ftlc-bind
+all: $(BUILD)/swift2ftlc $(BUILD)/objc2ftlc $(BUILD)/ftlc-bind $(BUILD)/gen_sdk_fw $(BUILD)/stlc
 
 CONTAINER_SRC ?= $(HOME)/src/container
 CONTAINER_REL ?= 1.0.0-4-gc8b4fd7
@@ -53,6 +53,16 @@ $(BUILD)/objc2ftlc: src/objc2ftlc.cpp | $(BUILD)
 	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@
 
 objc2ftlc: $(BUILD)/objc2ftlc
+
+$(BUILD)/gen_sdk_fw: src/gen_sdk_fw.cpp | $(BUILD)
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@
+
+gen-sdk-fw: $(BUILD)/gen_sdk_fw
+
+$(BUILD)/stlc: src/stlc_driver.cpp | $(BUILD)
+	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@
+
+stlc: $(BUILD)/stlc
 
 $(BUILD)/hello_objc: examples/objc/hello_objc.cpp include/ftlc_objc.hpp include/ftlc_bind.hpp $(BUILD)/ftlc-bind | $(BUILD)
 	FTLC_CACHE=$(FTLC_CACHE) $(FTLC) $(FTLCFLAGS) $< -o $@

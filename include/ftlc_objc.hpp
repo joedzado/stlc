@@ -512,6 +512,9 @@ inline id _objc_autorelease(id obj) {
 inline Class allocate_class(const char* name, const char* super_name = "NSObject") {
     if (get_class(name)) return nullptr;
     Class super_cls = get_class(super_name);
+    if (!super_cls && super_name && std::strcmp(super_name, "NSObject") != 0) {
+        super_cls = get_class("NSObject");
+    }
     auto fn = reinterpret_cast<Class (*)(Class, const char*, std::size_t)>(
         static_cast<std::uintptr_t>(detail::slot_objc_allocateClassPair.target));
     return fn(super_cls, name, 0);

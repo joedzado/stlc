@@ -228,6 +228,7 @@ struct Codegen {
     std::unordered_set<std::string> imported_modules;
     std::unordered_map<const Decl*, std::size_t> decl_file_idx;
     std::vector<std::string> unit_bodies;
+    std::vector<std::string> unit_cdecl_bodies;
 
     std::size_t file_idx_of(const Decl* d) const {
         if (auto it = decl_file_idx.find(d); it != decl_file_idx.end() && it->second < unit_bodies.size()) {
@@ -255,6 +256,7 @@ struct Codegen {
     std::unordered_set<std::string> emitted_method_sigs;
     std::unordered_set<std::string> emitted_struct_fields;
     std::unordered_map<std::string, std::string> nested_type_owner;
+    std::unordered_map<std::string, std::string> nested_type_full_owner;
     std::unordered_set<std::string> nested_type_ambig;
     std::unordered_map<std::string, std::vector<const Decl*>> nested_ext_members;
     std::unordered_map<std::string, std::vector<std::string>> nested_ext_protocols;
@@ -298,6 +300,7 @@ struct Codegen {
     std::unordered_map<std::string, std::vector<InitParamInfo>> struct_field_defaults;
     // Set of (TypeName, prop_name) that are emitted as C++ 0-arg getter methods
     std::set<std::pair<std::string, std::string>> computed_props;
+    std::unordered_set<std::string> static_computed_prop_names;
     std::set<std::pair<std::string, std::string>> stored_fields;
     std::set<std::pair<std::string, std::string>> dict_fields;
     std::set<std::pair<std::string, std::string>> instance_stored_fields;
@@ -845,6 +848,11 @@ struct Codegen {
                         }
                     }
                     if (!owned_here) {
+                        if (auto fpit = nested_type_full_owner.find(qual);
+                            fpit != nested_type_full_owner.end() && !fpit->second.empty() &&
+                            !generic_types.contains(fpit->second)) {
+                            qual = fpit->second + "::" + qual;
+                        } else {
                         std::string q = qual;
                         std::string cur = qual;
                         bool gen_owner = false;
@@ -873,6 +881,7 @@ struct Codegen {
                             cur = nit->second;
                         }
                         if (!gen_owner && q != qual) qual = std::move(q);
+                        }
                     }
                 }
                 if (t->args.empty() && generic_types.contains(qual) && qual != current_type) {
@@ -1941,7 +1950,7 @@ struct Codegen {
                         if (computed_props.contains({lhs_tn, e->text})) return qbase + "::_static_" + sm + "()";
                         return qbase + "::_static_" + sm;
                     }
-                    if (!is_callee && !lhs_tn.empty() && computed_props.contains({lhs_tn, e->text})) {
+                    if (!is_callee && !lhs_tn.empty() && (computed_props.contains({lhs_tn, e->text}) || static_computed_prop_names.contains(e->text))) {
                         return "([&]() -> decltype(auto) { if constexpr (requires { " + qbase + "::" + sm + "(); }) return " + qbase + "::" + sm + "(); else return (" + qbase + "::" + sm + "); })()";
                     }
                     if (!is_callee && !opts.swift_c_decls_include.empty() && objc_prop_names.contains(e->text)) {
@@ -8153,6 +8162,18 @@ struct Codegen {
 
             case Decl::Kind::Init: {
                 if (!d->has_body) break;
+                // Skip 0-arg `init() { fatalError() }` traps so C++ default-initialized
+                // member placeholders and static globals do not abort before assignment.
+                if (d->params.empty() && d->body.size() == 1 && d->body[0] &&
+                    d->body[0]->kind == Stmt::Kind::Expr && d->body[0]->expr &&
+                    d->body[0]->expr->kind == Expr::Kind::Call && d->body[0]->expr->lhs &&
+                    d->body[0]->expr->lhs->kind == Expr::Kind::Ident) {
+                    const std::string& fn = d->body[0]->expr->lhs->text;
+                    if (fn == "fatalError" || fn == "preconditionFailure" || fn == "assertionFailure" ||
+                        fn.ends_with("fatalError") || fn.ends_with("FatalError")) {
+                        break;
+                    }
+                }
                 // Skip `init(from decoder: Decoder)` Codable boilerplate if Decoder isn't defined
                 if (d->params.size() == 1 && d->params[0].type &&
                     d->params[0].type->name == "Decoder") {
@@ -11788,8 +11809,17 @@ struct Codegen {
             if (!has_all_cases && mt.generic_params.empty()) {
                 indent();
                 out += "static const swiftrt::Array<" + mt.name + "> allCases;\n";
-                if (current_type_stack.size() <= 1) {
-                    out_of_line.push_back("inline const swiftrt::Array<" + mt.name + "> " + mt.name + "::allCases{};\n");
+                bool gen_enclosing = false;
+                std::string qual;
+                for (const auto& anc : current_type_stack) {
+                    if (generic_types.contains(anc)) { gen_enclosing = true; break; }
+                    if (!qual.empty()) qual += "::";
+                    qual += anc;
+                }
+                if (!gen_enclosing) {
+                    if (qual.empty()) qual = mt.name;
+                    else if (current_type_stack.back() != mt.name) qual += "::" + mt.name;
+                    deferred_out_of_line.push_back("inline const swiftrt::Array<" + qual + "> " + qual + "::allCases{};\n");
                 }
             }
         }
@@ -12241,7 +12271,10 @@ struct Codegen {
                         dict_fields.insert({tname, b.name});
                     }
                 }
-                if (b.has_getter) computed_props.insert({tname, b.name});
+                if (b.has_getter) {
+                    computed_props.insert({tname, b.name});
+                    if (m->is_static || m->is_class_member) static_computed_prop_names.insert(b.name);
+                }
                 else {
                     stored_field_names.insert(b.name);
                     if (!tname.empty()) {
@@ -12415,7 +12448,10 @@ struct Codegen {
 
     std::string run(const std::vector<SourceFile>& files) {
         out.reserve(files.size() * 4096 + 1024);
-        if (split_units) unit_bodies.assign(files.size(), {});
+        if (split_units) {
+            unit_bodies.assign(files.size(), {});
+            unit_cdecl_bodies.assign(files.size(), {});
+        }
         for (const auto& iface : opts.objc_proxies) objc_iface_map[iface.name] = &iface;
         std::vector<std::string> c_imports;
         std::set<std::string> seen_imports;
@@ -12465,12 +12501,12 @@ struct Codegen {
         }
         // Pre-scan all top-level and nested type names before lowering any field/param/return types
         // so `nested_type_owner` and `nested_type_ambig` are order-independent across files/members.
-        auto prescan_types = [&](const std::string& tname, const Decl* m, auto& self) -> void {
+        auto prescan_types = [&](const std::string& tname, const std::string& full_tname, const Decl* m, auto& self) -> void {
             if (!m) return;
             if (m->kind == Decl::Kind::IfConfig) {
                 for (const auto& br : m->if_config_branches) {
                     if (eval_if_config(br.condition, opts)) {
-                        for (const auto& sub : br.decls) self(tname, sub.get(), self);
+                        for (const auto& sub : br.decls) self(tname, full_tname, sub.get(), self);
                         break;
                     }
                 }
@@ -12483,30 +12519,43 @@ struct Codegen {
                 if (tname.empty()) top_level_types.insert(m->name);
                 else {
                     auto nit = nested_type_owner.find(m->name);
-                    if (nit == nested_type_owner.end()) nested_type_owner[m->name] = tname;
-                    else if (nit->second != tname) nested_type_ambig.insert(m->name);
+                    if (nit == nested_type_owner.end()) {
+                        nested_type_owner[m->name] = tname;
+                        nested_type_full_owner[m->name] = full_tname;
+                    } else if (nit->second != tname || nested_type_full_owner[m->name] != full_tname) {
+                        nested_type_ambig.insert(m->name);
+                    }
                     type_nested_types.insert({tname, m->name});
                     if (!m->generic_params.empty()) {
                         generic_types.insert(tname + "::" + m->name);
                         generic_type_arities[tname + "::" + m->name] = m->generic_params.size();
                     }
                 }
-                for (const auto& sub : m->members) self(m->name, sub.get(), self);
+                const std::string next_full = full_tname.empty() ? m->name : (full_tname + "::" + m->name);
+                for (const auto& sub : m->members) self(m->name, next_full, sub.get(), self);
             } else if (m->kind == Decl::Kind::Extension) {
                 std::string et = m->name;
+                std::string full_et = et;
+                for (std::size_t p = 0; (p = full_et.find('.', p)) != std::string::npos; p += 2) {
+                    full_et.replace(p, 1, "::");
+                }
                 if (auto dp = et.rfind('.'); dp != std::string::npos) et = et.substr(dp + 1);
                 if (!runtime_types.contains(et)) {
-                    for (const auto& sub : m->members) self(et, sub.get(), self);
+                    for (const auto& sub : m->members) self(et, full_et, sub.get(), self);
                 }
             } else if (m->kind == Decl::Kind::TypeAlias && !m->name.empty() && !tname.empty()) {
                 defined_types.insert(m->name);
                 type_nested_types.insert({tname, m->name});
                 auto nit = nested_type_owner.find(m->name);
-                if (nit == nested_type_owner.end()) nested_type_owner[m->name] = tname;
-                else if (nit->second != tname) nested_type_ambig.insert(m->name);
+                if (nit == nested_type_owner.end()) {
+                    nested_type_owner[m->name] = tname;
+                    nested_type_full_owner[m->name] = full_tname;
+                } else if (nit->second != tname || nested_type_full_owner[m->name] != full_tname) {
+                    nested_type_ambig.insert(m->name);
+                }
             }
         };
-        for (const Decl* d : flat_top) prescan_types("", d, prescan_types);
+        for (const Decl* d : flat_top) prescan_types("", "", d, prescan_types);
         {
             std::vector<std::pair<std::string, std::size_t>> unambig_nested_gen;
             for (const auto& [gk, ar] : generic_type_arities) {
@@ -15786,6 +15835,37 @@ struct Codegen {
         }
 
         // Emit non-generic free functions
+        std::unordered_set<std::string> emitted_cdecl_syms;
+        auto cdecl_abi_type = [](const TypeRef* tr) -> std::string {
+            if (!tr) return "void";
+            if (tr->kind == TypeRef::Kind::Named) {
+                if (tr->name == "Void") return "void";
+                if (tr->name == "Bool") return "bool";
+                if (tr->name == "Int32" || tr->name == "CInt") return "std::int32_t";
+                if (tr->name == "UInt32") return "std::uint32_t";
+                if (tr->name == "Int" || tr->name == "Int64" || tr->name == "NSInteger") return "std::int64_t";
+                if (tr->name == "UInt" || tr->name == "UInt64" || tr->name == "NSUInteger") return "std::uint64_t";
+                if (tr->name == "Double" || tr->name == "CGFloat") return "double";
+                if (tr->name == "Float") return "float";
+                if (tr->name == "UnsafePointer") {
+                    if (!tr->args.empty() && tr->args[0] && tr->args[0]->kind == TypeRef::Kind::Named &&
+                        (tr->args[0]->name == "CChar" || tr->args[0]->name == "Int8")) {
+                        return "const char*";
+                    }
+                    return "const void*";
+                }
+                if (tr->name == "UnsafeMutablePointer") {
+                    if (!tr->args.empty() && tr->args[0] && tr->args[0]->kind == TypeRef::Kind::Named &&
+                        (tr->args[0]->name == "CChar" || tr->args[0]->name == "Int8")) {
+                        return "char*";
+                    }
+                    return "void*";
+                }
+                if (tr->name == "UnsafeRawPointer") return "const void*";
+                if (tr->name == "UnsafeMutableRawPointer") return "void*";
+            }
+            return "::ftlc_objc::id";
+        };
         for (const Decl* fn : free_funcs) {
             const bool is_var_fn = !fn->params.empty() && fn->params.back().is_variadic;
             if (fn->generic_params.empty() && !is_var_fn) {
@@ -15798,6 +15878,48 @@ struct Codegen {
                     out.swap(saved_out);
                 } else {
                     emit_member(fn, "", unused);
+                }
+                // Auto-emit extern "C" trampoline for @_cdecl("sym") free functions
+                if (split_units && fn->has_body) {
+                    for (const auto& a : fn->attrs) {
+                        if (a.name != "_cdecl" || a.raw_args.empty()) continue;
+                        std::string sym;
+                        for (char ch : a.raw_args) {
+                            if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') sym += ch;
+                        }
+                        if (sym.empty() || !emitted_cdecl_syms.insert(sym).second) continue;
+                        const std::string ret_c = cdecl_abi_type(fn->ret_type.get());
+                        const std::string ns = opts.swift_c_decls_include.empty() ? "" : "::ftlc_swift::";
+                        std::string tramp = "extern \"C\" " + ret_c + " " + sym + "(";
+                        std::string args;
+                        for (std::size_t pi = 0; pi < fn->params.size(); ++pi) {
+                            if (pi > 0) { tramp += ", "; args += ", "; }
+                            const std::string p_c = cdecl_abi_type(fn->params[pi].type.get());
+                            const std::string pname = "_p" + std::to_string(pi);
+                            tramp += p_c + " " + pname;
+                            if (p_c == "::ftlc_objc::id") {
+                                const std::string sw_t = lower_type(fn->params[pi].type.get());
+                                std::string qual_t = sw_t;
+                                if (!ns.empty() && !sw_t.starts_with("::") && !sw_t.starts_with("std::") &&
+                                    !sw_t.starts_with("swiftrt::")) {
+                                    qual_t = ns + sw_t;
+                                }
+                                args += "::ftlc_bridge::from_objc<" + qual_t + ">(" + pname + ")";
+                            } else if (p_c == "const void*") {
+                                args += "const_cast<void*>(" + pname + ")";
+                            } else {
+                                args += pname;
+                            }
+                        }
+                        tramp += ") {\n";
+                        if (ret_c == "void") {
+                            tramp += "    " + ns + sanitize_ident(fn->name) + "(" + args + ");\n";
+                        } else {
+                            tramp += "    return static_cast<" + ret_c + ">(" + ns + sanitize_ident(fn->name) + "(" + args + "));\n";
+                        }
+                        tramp += "}\n";
+                        unit_cdecl_bodies[file_idx_of(fn)] += tramp;
+                    }
                 }
             }
         }
@@ -15841,6 +15963,9 @@ EmittedUnits lower_to_cpp23_units(const std::vector<SourceFile>& files, const Co
         if (!opts.swift_c_decls_include.empty()) body += "namespace ftlc_swift {\n";
         if (i < cg.unit_bodies.size()) body += cg.unit_bodies[i];
         if (!opts.swift_c_decls_include.empty()) body += "}  // namespace ftlc_swift\n";
+        if (i < cg.unit_cdecl_bodies.size() && !cg.unit_cdecl_bodies[i].empty()) {
+            body += "\n" + cg.unit_cdecl_bodies[i];
+        }
         res.unit_cpps.emplace_back(std::move(fname), std::move(body));
     }
     return res;

@@ -96,6 +96,11 @@ struct ObjCObject {
 
 inline ::ftlc_objc::id to_objc(const ObjCObject& o) { return o.raw; }
 
+template <typename T>
+inline void bind_self(T& inst, ::ftlc_objc::id self) {
+    if constexpr (requires { inst.raw = self; }) inst.raw = self;
+}
+
 template <typename Ret>
 struct AnyBlock : ObjCObject {
     using _is_any_block = void;
