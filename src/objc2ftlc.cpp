@@ -643,6 +643,7 @@ struct Transpiler {
     bool parse_only = false;
     bool is_objcxx = false;
     bool no_arc = false;
+    bool swift_c_decls = false;
     bool has_err = false;
     bool needs_runtime = false;
     std::size_t impl_serial = 0;
@@ -2139,6 +2140,7 @@ struct Transpiler {
                 htp.header_index_ptr = header_index_ptr;
                 htp.header_cache_ptr = header_cache_ptr;
                 htp.is_objcxx = is_objcxx;
+                htp.swift_c_decls = swift_c_decls;
                 htp.emitted_fw_headers = std::move(emitted_fw_headers);
                 htp.required_frameworks = std::move(required_frameworks);
                 htp.required_fw_set = std::move(required_fw_set);
@@ -2287,7 +2289,7 @@ struct Transpiler {
                 if (!cur_cls.empty()) {
                     info = lookup_ivar_info(cur_cls, iv);
                 }
-                // Fallback when container element class was erased (e.g. `_rows[y]->_screenCharLine`):
+                // Fallback when container element class was erased (e.g. `_rows[y]->_line`):
                 // resolve unique Obj-C ivar across `@interface` associated-object structs in this TU.
                 if (!info.found && iv.starts_with("_")) {
                     std::string found_cls;
@@ -3501,12 +3503,12 @@ struct Transpiler {
             ++i;
         }
 
-        if (!parse_only && (kind == "@interface" || kind == "@protocol") && !cls_name.empty()) {
+        if (!parse_only && !swift_c_decls && (kind == "@interface" || kind == "@protocol") && !cls_name.empty()) {
             const bool in_sdk = (sdk_classes_ptr && sdk_classes_ptr->contains(cls_name));
             if (!in_sdk && emitted_class_aliases.insert(cls_name).second) {
-                out += "using ";
+                out += "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing ";
                 out += cls_name;
-                out += " = void;\n";
+                out += " = void;\n#endif\n";
             }
         }
 
@@ -4831,10 +4833,10 @@ struct Transpiler {
                     if (toks[j].kind == TokKind::Ident) {
                         std::string cname(text(j));
                         declared_classes.insert(cname);
-                        if (!parse_only) {
-                            out += "using ";
+                        if (!parse_only && !swift_c_decls) {
+                            out += "\n#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing ";
                             out += cname;
-                            out += " = void; ";
+                            out += " = void;\n#endif\n";
                         }
                     }
                     ++j;
@@ -5224,6 +5226,41 @@ struct Transpiler {
         }
         if (k == TokKind::Ident) {
             std::string_view s = text(i);
+            // In `--swift-c-decls` mode, skip `typedef ObjCClass [<...>] Alias;` (Swift emits real Obj-C proxy structs instead)
+            if (!parse_only && swift_c_decls && s == "typedef" && i + 2 < limit &&
+                toks[i + 1].kind == TokKind::Ident && is_known_objc_class(text(i + 1))) {
+                std::size_t q = i + 2;
+                if (q < limit && toks[q].kind == TokKind::LT) {
+                    std::size_t gt = find_matching_angle(q);
+                    if (gt < limit) q = gt + 1;
+                }
+                if (q + 1 < limit && toks[q].kind == TokKind::Ident && toks[q + 1].kind == TokKind::Semi) {
+                    declared_classes.insert(std::string(text(q)));
+                    return q + 2;
+                }
+            }
+            // In `--swift-c-decls` mode, lower `ObjCClass [<...>] *` (not block ptrs `T *(^...)`) to `::ftlc_objc::id`
+            if (!parse_only && swift_c_decls && is_known_objc_class(s)) {
+                std::size_t q = i + 1;
+                if (q < limit && toks[q].kind == TokKind::LT) {
+                    std::size_t gt = find_matching_angle(q);
+                    if (gt < limit) q = gt + 1;
+                }
+                while (q < limit && toks[q].kind == TokKind::Ident && is_objc_qualifier(text(q))) ++q;
+                if (q < limit && toks[q].kind == TokKind::Star) {
+                    std::size_t after_s = q + 1;
+                    while (after_s < limit && toks[after_s].kind == TokKind::Ident && is_objc_qualifier(text(after_s))) ++after_s;
+                    const bool is_blk_decl = (after_s + 1 < limit && toks[after_s].kind == TokKind::LParen &&
+                                              toks[after_s + 1].kind == TokKind::Caret);
+                    if (!is_blk_decl) {
+                        if (after_s < limit && toks[after_s].kind == TokKind::Ident) {
+                            objc_var_class[mangle_c_ident(text(after_s))] = std::string(s);
+                        }
+                        out += "::ftlc_objc::id ";
+                        return q + 1;
+                    }
+                }
+            }
             // Strip C11 `_Atomic(T)` and `_Atomic T` cleanly in C++23
             if (!parse_only && s == "_Atomic") {
                 if (i + 1 < limit && toks[i + 1].kind == TokKind::LParen) {
@@ -6464,6 +6501,7 @@ bool write_file_all(const std::string& path, const std::string& data) {
 int main(int argc, char** argv) {
     bool parse_only = false;
     bool quiet = false;
+    bool swift_c_decls = false;
     std::string out_path;
     std::string sdk_dir;
     std::string batch_manifest;
@@ -6478,6 +6516,8 @@ int main(int argc, char** argv) {
             parse_only = true;
         } else if (arg == "--quiet" || arg == "-q") {
             quiet = true;
+        } else if (arg == "--swift-c-decls") {
+            swift_c_decls = true;
         } else if (arg == "-o" && i + 1 < argc) {
             out_path = argv[++i];
         } else if (arg == "--sdk-dir" && i + 1 < argc) {
@@ -6832,6 +6872,43 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s:0:0: error: cannot open file\n", inputs[0].c_str());
         return 1;
     }
+    if (!prefix_headers.empty()) {
+        std::string pp;
+        for (const auto& ph : prefix_headers) pp += "#import \"" + ph + "\"\n";
+        src = pp + src;
+    }
+
+    std::unordered_map<std::string, std::string> header_index;
+    std::unordered_map<std::string, std::string> header_cache;
+    std::unordered_set<std::string> project_classes;
+    if (swift_c_decls && !include_dirs.empty()) {
+        for (const auto& dir : include_dirs) {
+            std::error_code ec;
+            for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+                if (!ent.is_regular_file()) continue;
+                auto ext = ent.path().extension().string();
+                if (ext != ".h") continue;
+                std::string bn = ent.path().filename().string();
+                std::string full = ent.path().string();
+                header_index.try_emplace(bn, full);
+                std::string hsrc;
+                if (read_file_all(full, hsrc)) {
+                    for (const char* kw : {"@interface", "@protocol", "@class"}) {
+                        std::size_t q = 0;
+                        const std::size_t kwlen = std::strlen(kw);
+                        while ((q = hsrc.find(kw, q)) != std::string::npos) {
+                            q += kwlen;
+                            while (q < hsrc.size() && (hsrc[q] == ' ' || hsrc[q] == '\t')) ++q;
+                            std::size_t ns = q;
+                            while (q < hsrc.size() && (std::isalnum(static_cast<unsigned char>(hsrc[q])) || hsrc[q] == '_')) ++q;
+                            if (q > ns) project_classes.insert(hsrc.substr(ns, q - ns));
+                        }
+                    }
+                    header_cache.emplace(full, std::move(hsrc));
+                }
+            }
+        }
+    }
 
     Lexer lex{src};
     std::vector<Token> toks;
@@ -6848,7 +6925,16 @@ int main(int argc, char** argv) {
 
     Transpiler tp{src, toks};
     tp.sdk_classes_ptr = &sdk_classes;
+    tp.project_classes_ptr = project_classes.empty() ? nullptr : &project_classes;
+    tp.sdk_extern_ids_ptr = &sdk_extern_ids;
     tp.sdk_selectors_ptr = &sdk_selectors;
+    tp.sdk_class_selectors_ptr = &sdk_class_selectors;
+    tp.sdk_class_ret_class_ptr = &sdk_class_ret_class;
+    tp.sdk_ret_class_ptr = &sdk_ret_class;
+    tp.sdk_super_ptr = &sdk_super;
+    tp.header_index_ptr = header_index.empty() ? nullptr : &header_index;
+    tp.header_cache_ptr = header_cache.empty() ? nullptr : &header_cache;
+    tp.swift_c_decls = swift_c_decls;
     tp.include_dirs = std::move(dirs);
     tp.imported_headers = &imported;
     std::string output;

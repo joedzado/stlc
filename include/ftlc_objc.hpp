@@ -241,7 +241,9 @@ struct Block<R(Args...)> {
         } else if constexpr (std::is_pointer_v<R> && !std::is_const_v<std::remove_pointer_t<R>> &&
                              !std::is_convertible_v<F, std::function<R(Args...)>>) {
             fn = [g = std::forward<F>(f)](Args... a) mutable -> R {
-                return const_cast<R>(g(std::forward<Args>(a)...));
+                auto _res = g(std::forward<Args>(a)...);
+                if constexpr (std::is_pointer_v<decltype(_res)>) return const_cast<R>(_res);
+                else return nullptr;
             };
         } else {
             fn = std::forward<F>(f);
@@ -263,6 +265,24 @@ struct Block<R(Args...)> {
         } else {
             return fn ? fn(args...) : R{};
         }
+    }
+    template <typename... UArgs>
+        requires (sizeof...(UArgs) == sizeof...(Args) &&
+                  (std::is_same_v<std::decay_t<UArgs>, std::nullopt_t> || ...))
+    R operator()(UArgs&&... uargs) const {
+        auto conv = []<typename Target, typename U>(U&& u) -> Target {
+            if constexpr (std::is_same_v<std::decay_t<U>, std::nullopt_t>) {
+                if constexpr (std::is_pointer_v<Target>) return nullptr;
+                else return Target{};
+            } else if constexpr (std::is_convertible_v<U, Target>) {
+                return static_cast<Target>(std::forward<U>(u));
+            } else if constexpr (std::is_pointer_v<Target>) {
+                return nullptr;
+            } else {
+                return Target{};
+            }
+        };
+        return (*this)(conv.template operator()<Args>(std::forward<UArgs>(uargs))...);
     }
 };
 

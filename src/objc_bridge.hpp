@@ -26,11 +26,16 @@ struct ObjCMethod {
 struct ObjCProperty {
     std::string raw_type;
     std::string name;
+    std::string getter_sel;
+    bool is_readonly = false;
+    bool is_class = false;
 };
 
 struct ObjCInterface {
     std::string name;
     std::string super_name = "NSObject";
+    bool is_protocol = false;
+    std::vector<std::string> protocols;
     std::vector<ObjCProperty> properties;
     std::vector<ObjCMethod> methods;
 };

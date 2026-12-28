@@ -34,6 +34,7 @@ using Class = ::ftlc_objc::Class;
 using SEL = ::ftlc_objc::SEL;
 
 // Foundation ObjC class pointers map cleanly to void* (matching ::ftlc_objc::id).
+#ifndef FTLC_SWIFT_OBJC_CLASSES
 using NSObject = void;
 using NSString = void;
 using NSMutableString = void;
@@ -83,10 +84,47 @@ using NSAttributedString = void;
 using NSMutableAttributedString = void;
 using NSRegularExpression = void;
 using NSUUID = void;
+#endif
 
 struct NSRange {
     NSUInteger location;
     NSUInteger length;
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+    constexpr NSRange() : location(0), length(0) {}
+    constexpr NSRange(NSUInteger loc, NSUInteger len) : location(loc), length(len) {}
+    template <typename _R> requires (!std::is_same_v<std::decay_t<_R>, NSRange> && requires(_R r) { r.location; r.length; })
+    constexpr NSRange(const _R& r)
+        : location(static_cast<NSUInteger>(r.location)),
+          length(static_cast<NSUInteger>(r.length)) {}
+    template <typename _R> requires requires(_R r) { r.lowerBound; r.upperBound; }
+    constexpr NSRange(const _R& r)
+        : location(static_cast<NSUInteger>(r.lowerBound)),
+          length(r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0) {}
+    template <typename _R, typename _S> requires requires(_R r) { r.lowerBound; r.upperBound; }
+    constexpr NSRange(const _R& r, const _S&)
+        : location(static_cast<NSUInteger>(r.lowerBound)),
+          length(r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0) {}
+    constexpr NSUInteger lowerBound() const { return location; }
+    constexpr NSUInteger upperBound() const { return location + length; }
+    constexpr bool contains(NSUInteger x) const { return x >= location && x < location + length; }
+    constexpr std::optional<NSRange> intersection(const NSRange& o) const {
+        NSUInteger lo = location > o.location ? location : o.location;
+        NSUInteger hi1 = location + length;
+        NSUInteger hi2 = o.location + o.length;
+        NSUInteger hi = hi1 < hi2 ? hi1 : hi2;
+        if (hi < lo) return std::nullopt;
+        return NSRange{lo, hi - lo};
+    }
+    constexpr NSRange union_(const NSRange& o) const {
+        NSUInteger lo = location < o.location ? location : o.location;
+        NSUInteger hi1 = location + length;
+        NSUInteger hi2 = o.location + o.length;
+        NSUInteger hi = hi1 > hi2 ? hi1 : hi2;
+        return NSRange{lo, hi - lo};
+    }
+    constexpr bool operator==(const NSRange& o) const { return location == o.location && length == o.length; }
+    constexpr bool operator!=(const NSRange& o) const { return !(*this == o); }
+#endif
 };
 
 inline NSRange NSMakeRange(NSUInteger loc, NSUInteger len) {

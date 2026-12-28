@@ -8,9 +8,11 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <sys/mount.h>
 
 // Core macOS Cocoa / AppKit / QuartzCore / Metal / Carbon C types & inline geometry helpers.
 // Framework symbols resolve lazily via RTLD_DEFAULT (zero dead binary slots, zero header-padding cap).
@@ -45,7 +47,9 @@ using CFOptionFlags = unsigned long;
 using CFTypeID = unsigned long;
 using CFHashCode = unsigned long;
 using IMP = void*;
+#ifndef FTLC_SWIFT_OBJC_CLASSES
 using Protocol = void;
+#endif
 using Ivar = void*;
 using Method = void*;
 using objc_property_t = void*;
@@ -75,10 +79,10 @@ inline constexpr NSUInteger NSUIntegerMax = 0xffffffffffffffffULL;
 #define ABS(A) ((A) < 0 ? -(A) : (A))
 #endif
 #ifndef NSLocalizedString
-#define NSLocalizedString(key, comment) (key)
-#define NSLocalizedStringFromTable(key, tbl, comment) (key)
-#define NSLocalizedStringFromTableInBundle(key, tbl, bundle, comment) (key)
-#define NSLocalizedStringWithDefaultValue(key, tbl, bundle, val, comment) (val)
+#define NSLocalizedString(key, ...) (key)
+#define NSLocalizedStringFromTable(key, ...) (key)
+#define NSLocalizedStringFromTableInBundle(key, ...) (key)
+#define NSLocalizedStringWithDefaultValue(key, ...) (key)
 #endif
 #ifndef NSAssert
 #define NSAssert(cond, ...) ((void)(cond))
@@ -132,21 +136,85 @@ inline constexpr NSUInteger NSUIntegerMax = 0xffffffffffffffffULL;
 struct CGPoint {
     CGFloat x;
     CGFloat y;
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+    static const CGPoint zero;
+    constexpr CGPoint() : x(0), y(0) {}
+    constexpr CGPoint(CGFloat x_, CGFloat y_) : x(x_), y(y_) {}
+    bool operator==(const CGPoint& o) const { return x == o.x && y == o.y; }
+    bool operator!=(const CGPoint& o) const { return !(*this == o); }
+#endif
 };
 struct CGSize {
     CGFloat width;
     CGFloat height;
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+    static const CGSize zero;
+    constexpr CGSize() : width(0), height(0) {}
+    constexpr CGSize(CGFloat w_, CGFloat h_) : width(w_), height(h_) {}
+    bool operator==(const CGSize& o) const { return width == o.width && height == o.height; }
+    bool operator!=(const CGSize& o) const { return !(*this == o); }
+#endif
 };
 struct CGRect {
     CGPoint origin;
     CGSize size;
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+    static const CGRect zero;
+    static const CGRect null;
+    constexpr CGRect() : origin(), size() {}
+    constexpr CGRect(CGPoint o, CGSize s) : origin(o), size(s) {}
+    template <typename _P> requires std::is_same_v<std::decay_t<_P>, CGPoint>
+    constexpr CGRect(CGPoint o, _P s) : origin(o), size(s.x, s.y) {}
+    constexpr CGRect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) : origin(x, y), size(w, h) {}
+    CGFloat width() const { return size.width; }
+    CGFloat height() const { return size.height; }
+    CGFloat minX() const { return origin.x; }
+    CGFloat midX() const { return origin.x + size.width * 0.5; }
+    CGFloat maxX() const { return origin.x + size.width; }
+    CGFloat minY() const { return origin.y; }
+    CGFloat midY() const { return origin.y + size.height * 0.5; }
+    CGFloat maxY() const { return origin.y + size.height; }
+    bool isEmpty() const { return size.width <= 0 || size.height <= 0; }
+    bool isNull() const { return false; }
+    CGRect offsetBy(CGFloat dx, CGFloat dy) const { return CGRect(origin.x + dx, origin.y + dy, size.width, size.height); }
+    CGRect insetBy(CGFloat dx, CGFloat dy) const { return CGRect(origin.x + dx, origin.y + dy, size.width - 2 * dx, size.height - 2 * dy); }
+    bool contains(CGPoint p) const { return p.x >= minX() && p.x <= maxX() && p.y >= minY() && p.y <= maxY(); }
+    bool contains(CGRect r) const { return r.minX() >= minX() && r.maxX() <= maxX() && r.minY() >= minY() && r.maxY() <= maxY(); }
+    bool intersects(CGRect r) const { return !(r.maxX() <= minX() || r.minX() >= maxX() || r.maxY() <= minY() || r.minY() >= maxY()); }
+    CGRect intersection(CGRect r) const { return r; }
+    CGRect union_(CGRect r) const { return r; }
+    std::pair<CGRect, CGRect> divided(CGFloat amount, std::uint32_t edge) const {
+        (void)edge;
+        return {CGRect(origin.x, origin.y, amount, size.height), CGRect(origin.x + amount, origin.y, size.width - amount, size.height)};
+    }
+    CGRect operator/(const CGSize& s) const {
+        return CGRect(s.width ? origin.x / s.width : 0, s.height ? origin.y / s.height : 0,
+                      s.width ? size.width / s.width : 0, s.height ? size.height / s.height : 0);
+    }
+    CGRect operator*(const CGSize& s) const {
+        return CGRect(origin.x * s.width, origin.y * s.height, size.width * s.width, size.height * s.height);
+    }
+    CGRect integral() const {
+        CGFloat x0 = std::floor(origin.x), y0 = std::floor(origin.y);
+        CGFloat x1 = std::ceil(origin.x + size.width), y1 = std::ceil(origin.y + size.height);
+        return CGRect(x0, y0, x1 - x0, y1 - y0);
+    }
+    template <typename... A> void fill(A&&...) const {}
+    template <typename... A> void frame(A&&...) const {}
+    template <typename... A> void clip(A&&...) const {}
+    bool operator==(const CGRect& o) const { return origin == o.origin && size == o.size; }
+    bool operator!=(const CGRect& o) const { return !(*this == o); }
+#endif
 };
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline const CGPoint CGPoint::zero{0, 0};
+inline const CGSize CGSize::zero{0, 0};
+inline const CGRect CGRect::zero{0, 0, 0, 0};
+inline const CGRect CGRect::null{0, 0, 0, 0};
+#endif
 struct CGVector {
     CGFloat dx;
     CGFloat dy;
-};
-struct CGAffineTransform {
-    CGFloat a, b, c, d, tx, ty;
 };
 struct CATransform3D {
     CGFloat m11, m12, m13, m14;
@@ -154,6 +222,47 @@ struct CATransform3D {
     CGFloat m31, m32, m33, m34;
     CGFloat m41, m42, m43, m44;
 };
+struct CGAffineTransform {
+    CGFloat a, b, c, d, tx, ty;
+#ifdef __cplusplus
+    static const CGAffineTransform identity;
+    bool isIdentity() const { return a == 1 && b == 0 && c == 0 && d == 1 && tx == 0 && ty == 0; }
+    CGAffineTransform translatedBy(CGFloat x, CGFloat y) const {
+        return CGAffineTransform{a, b, c, d, a * x + c * y + tx, b * x + d * y + ty};
+    }
+    CGAffineTransform scaledBy(CGFloat sx, CGFloat sy) const {
+        return CGAffineTransform{a * sx, b * sx, c * sy, d * sy, tx, ty};
+    }
+    CGAffineTransform rotated(CGFloat angle) const {
+        CGFloat cs = std::cos(angle), sn = std::sin(angle);
+        return CGAffineTransform{a * cs + c * sn, b * cs + d * sn, c * cs - a * sn, d * cs - b * sn, tx, ty};
+    }
+    CGAffineTransform concatenating(const CGAffineTransform& t2) const {
+        return CGAffineTransform{
+            a * t2.a + b * t2.c, a * t2.b + b * t2.d,
+            c * t2.a + d * t2.c, c * t2.b + d * t2.d,
+            tx * t2.a + ty * t2.c + t2.tx, tx * t2.b + ty * t2.d + t2.ty
+        };
+    }
+    CGAffineTransform inverted() const {
+        CGFloat det = a * d - b * c;
+        if (det == 0) return *this;
+        CGFloat inv = 1.0 / det;
+        return CGAffineTransform{d * inv, -b * inv, -c * inv, a * inv, (c * ty - d * tx) * inv, (b * tx - a * ty) * inv};
+    }
+    CATransform3D transform3D() const {
+        return CATransform3D{a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1};
+    }
+    CGFloat horizontalScale() const { return std::sqrt(a * a + c * c); }
+    bool operator==(const CGAffineTransform& o) const {
+        return a == o.a && b == o.b && c == o.c && d == o.d && tx == o.tx && ty == o.ty;
+    }
+    bool operator!=(const CGAffineTransform& o) const { return !(*this == o); }
+#endif
+};
+#ifdef __cplusplus
+inline const CGAffineTransform CGAffineTransform::identity{1, 0, 0, 1, 0, 0};
+#endif
 struct NSEdgeInsets {
     CGFloat top, left, bottom, right;
 };
@@ -857,6 +966,24 @@ inline NSRect NSIntegralRect(NSRect r) {
 inline NSUInteger NSMaxRange(NSRange r) { return r.location + r.length; }
 inline bool NSLocationInRange(NSUInteger loc, NSRange r) { return loc >= r.location && (loc - r.location) < r.length; }
 inline bool NSEqualRanges(NSRange a, NSRange b) { return a.location == b.location && a.length == b.length; }
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline NSRect operator*(const NSRect& r, double s) { return NSRect{{r.origin.x * s, r.origin.y * s}, {r.size.width * s, r.size.height * s}}; }
+inline NSRect operator*(double s, const NSRect& r) { return r * s; }
+inline NSRect operator/(const NSRect& r, double s) { return NSRect{{r.origin.x / s, r.origin.y / s}, {r.size.width / s, r.size.height / s}}; }
+inline NSRect& operator*=(NSRect& r, double s) { r = r * s; return r; }
+inline NSPoint operator*(const NSPoint& p, double s) { return NSPoint{p.x * s, p.y * s}; }
+inline NSPoint operator*(double s, const NSPoint& p) { return p * s; }
+inline NSPoint operator/(const NSPoint& p, double s) { return NSPoint{p.x / s, p.y / s}; }
+inline NSPoint operator+(const NSPoint& a, const NSPoint& b) { return NSPoint{a.x + b.x, a.y + b.y}; }
+inline NSPoint operator-(const NSPoint& a, const NSPoint& b) { return NSPoint{a.x - b.x, a.y - b.y}; }
+inline NSSize operator*(const NSSize& z, double s) { return NSSize{z.width * s, z.height * s}; }
+inline NSSize operator*(double s, const NSSize& z) { return z * s; }
+inline NSSize operator/(const NSSize& z, double s) { return NSSize{z.width / s, z.height / s}; }
+inline NSSize operator+(const NSSize& a, const NSSize& b) { return NSSize{a.width + b.width, a.height + b.height}; }
+inline NSSize operator-(const NSSize& a, const NSSize& b) { return NSSize{a.width - b.width, a.height - b.height}; }
+inline NSPoint abs(const NSPoint& p) { return NSPoint{p.x < 0 ? -p.x : p.x, p.y < 0 ? -p.y : p.y}; }
+inline NSSize abs(const NSSize& z) { return NSSize{z.width < 0 ? -z.width : z.width, z.height < 0 ? -z.height : z.height}; }
+#endif
 
 // Real Apple AppKit/Foundation C functions resolved lazily via RTLD_DEFAULT
 inline int NSApplicationMain(int argc, const char* argv[]) {
@@ -869,9 +996,16 @@ inline ::ftlc_objc::id NSStringFromClass(::ftlc_objc::Class cls) {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)(::ftlc_objc::Class)>(::ftlc_objc::dlsym_default("NSStringFromClass"));
     return fn ? fn(cls) : nullptr;
 }
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+template <typename _A> requires std::is_same_v<std::decay_t<_A>, ::swiftrt::Any>
+inline std::string NSStringFromClass(const _A&) { return ""; }
+#endif
 inline ::ftlc_objc::Class NSClassFromString(::ftlc_objc::id name) {
     static auto fn = reinterpret_cast<::ftlc_objc::Class (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSClassFromString"));
     return fn ? fn(name) : nullptr;
+}
+inline ::ftlc_objc::Class NSClassFromString(const std::string& name) {
+    return NSClassFromString(::ftlc_objc::ns_string(name.c_str()));
 }
 inline ::ftlc_objc::id NSStringFromSelector(::ftlc_objc::SEL sel) {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)(::ftlc_objc::SEL)>(::ftlc_objc::dlsym_default("NSStringFromSelector"));
@@ -880,6 +1014,9 @@ inline ::ftlc_objc::id NSStringFromSelector(::ftlc_objc::SEL sel) {
 inline ::ftlc_objc::SEL NSSelectorFromString(::ftlc_objc::id name) {
     static auto fn = reinterpret_cast<::ftlc_objc::SEL (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSSelectorFromString"));
     return fn ? fn(name) : nullptr;
+}
+inline ::ftlc_objc::SEL NSSelectorFromString(const std::string& name) {
+    return NSSelectorFromString(::ftlc_objc::ns_string(name.c_str()));
 }
 inline ::ftlc_objc::id NSStringFromRect(NSRect r) {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSRect)>(::ftlc_objc::dlsym_default("NSStringFromRect"));
@@ -901,18 +1038,53 @@ inline NSRect NSRectFromString(::ftlc_objc::id s) {
     static auto fn = reinterpret_cast<NSRect (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSRectFromString"));
     return fn ? fn(s) : NSZeroRect;
 }
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline NSRect NSRectFromString(const std::string& s) { return NSRectFromString(::ftlc_bridge::to_objc(s)); }
+#endif
 inline NSPoint NSPointFromString(::ftlc_objc::id s) {
     static auto fn = reinterpret_cast<NSPoint (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSPointFromString"));
     return fn ? fn(s) : NSZeroPoint;
 }
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline NSPoint NSPointFromString(const std::string& s) { return NSPointFromString(::ftlc_bridge::to_objc(s)); }
+#endif
 inline NSSize NSSizeFromString(::ftlc_objc::id s) {
     static auto fn = reinterpret_cast<NSSize (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSSizeFromString"));
     return fn ? fn(s) : NSZeroSize;
 }
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline NSSize NSSizeFromString(const std::string& s) { return NSSizeFromString(::ftlc_bridge::to_objc(s)); }
+#endif
 inline NSRange NSRangeFromString(::ftlc_objc::id s) {
     static auto fn = reinterpret_cast<NSRange (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSRangeFromString"));
     return fn ? fn(s) : NSZeroRange;
 }
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline NSRange NSRangeFromString(const std::string& s) { return NSRangeFromString(::ftlc_bridge::to_objc(s)); }
+#endif
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+inline std::string NSHomeDirectory() {
+    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSHomeDirectory"));
+    ::ftlc_objc::id s = fn ? fn() : nullptr;
+    if (!s) return "";
+    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
+    return p ? std::string(p) : std::string();
+}
+inline std::string NSTemporaryDirectory() {
+    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSTemporaryDirectory"));
+    ::ftlc_objc::id s = fn ? fn() : nullptr;
+    if (!s) return "/tmp/";
+    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
+    return p ? std::string(p) : std::string("/tmp/");
+}
+inline std::string NSUserName() {
+    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSUserName"));
+    ::ftlc_objc::id s = fn ? fn() : nullptr;
+    if (!s) return "";
+    const char* p = ::ftlc_objc::msg_send<const char*>(s, ::ftlc_objc::sel("UTF8String"));
+    return p ? std::string(p) : std::string();
+}
+#else
 inline ::ftlc_objc::id NSHomeDirectory() {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSHomeDirectory"));
     return fn ? fn() : nullptr;
@@ -925,6 +1097,7 @@ inline ::ftlc_objc::id NSUserName() {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("NSUserName"));
     return fn ? fn() : nullptr;
 }
+#endif
 inline ::ftlc_objc::id NSSearchPathForDirectoriesInDomains(NSUInteger dir, NSUInteger mask, BOOL expand) {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSUInteger, NSUInteger, signed char)>(
         ::ftlc_objc::dlsym_default("NSSearchPathForDirectoriesInDomains"));
@@ -1216,6 +1389,10 @@ inline void CGDataProviderRelease(CGDataProviderRef p) {
     static auto fn = reinterpret_cast<void (*)(CGDataProviderRef)>(::ftlc_objc::dlsym_default("CGDataProviderRelease"));
     if (fn && p) fn(p);
 }
+inline CGDirectDisplayID CGMainDisplayID() {
+    static auto fn = reinterpret_cast<CGDirectDisplayID (*)()>(::ftlc_objc::dlsym_default("CGMainDisplayID"));
+    return fn ? fn() : 0;
+}
 inline std::uint32_t CGDisplayModelNumber(CGDirectDisplayID d) {
     static auto fn = reinterpret_cast<std::uint32_t (*)(CGDirectDisplayID)>(::ftlc_objc::dlsym_default("CGDisplayModelNumber"));
     return fn ? fn(d) : 0;
@@ -1278,6 +1455,10 @@ inline CGRect CTLineGetImageBounds(CTLineRef line, CGContextRef ctx) {
 inline CFArrayRef CTLineGetGlyphRuns(CTLineRef line) {
     static auto fn = reinterpret_cast<CFArrayRef (*)(CTLineRef)>(::ftlc_objc::dlsym_default("CTLineGetGlyphRuns"));
     return (fn && line) ? fn(line) : nullptr;
+}
+inline void CTLineDraw(CTLineRef line, CGContextRef ctx) {
+    static auto fn = reinterpret_cast<void (*)(CTLineRef, CGContextRef)>(::ftlc_objc::dlsym_default("CTLineDraw"));
+    if (fn && line && ctx) fn(line, ctx);
 }
 inline CFDictionaryRef CTRunGetAttributes(CTRunRef run) {
     static auto fn = reinterpret_cast<CFDictionaryRef (*)(CTRunRef)>(::ftlc_objc::dlsym_default("CTRunGetAttributes"));
@@ -1421,9 +1602,17 @@ inline void dispatch_notify(void*, dispatch_queue_t, F&& block) { block(); }
 // Sweep 17 Apple SDK C extras (Accessibility, Carbon/HIToolbox, CoreFoundation, CoreGraphics, CoreText, QuartzCore, Security, CommonCrypto, LaunchServices, SystemConfiguration, GCD)
 using AXUIElementRef = void*;
 #define kAXPositionAttribute (__ftlc_cf_sym("kAXPositionAttribute"))
+#define kAXSizeAttribute (__ftlc_cf_sym("kAXSizeAttribute"))
+#define kAXTitleAttribute (__ftlc_cf_sym("kAXTitleAttribute"))
 inline std::int32_t AXUIElementCopyAttributeValue(AXUIElementRef elem, CFStringRef attr, CFTypeRef* val) {
     static auto fn = reinterpret_cast<std::int32_t (*)(AXUIElementRef, CFStringRef, CFTypeRef*)>(::ftlc_objc::dlsym_default("AXUIElementCopyAttributeValue"));
     return fn ? fn(elem, attr, val) : -1;
+}
+inline std::int32_t AXUIElementCopyAttributeValue(AXUIElementRef elem, CFStringRef attr, std::optional<CFTypeRef>& val) {
+    CFTypeRef tmp = nullptr;
+    std::int32_t rc = AXUIElementCopyAttributeValue(elem, attr, &tmp);
+    if (tmp) val = tmp;
+    return rc;
 }
 using CFMachPortRef = void*;
 using NSToolTipTag = NSInteger;
@@ -1741,13 +1930,36 @@ inline bool SecKeyIsAlgorithmSupported(SecKeyRef key, std::uint32_t op, SecKeyAl
     static auto fn = reinterpret_cast<bool (*)(SecKeyRef, std::uint32_t, SecKeyAlgorithm)>(::ftlc_objc::dlsym_default("SecKeyIsAlgorithmSupported"));
     return (fn && key) ? fn(key, op, alg) : false;
 }
+template <typename _Alg>
+requires requires { typename std::decay_t<_Alg>::_is_ftlc_dot; }
+inline bool SecKeyIsAlgorithmSupported(SecKeyRef key, std::uint32_t op, const _Alg&) {
+    return SecKeyIsAlgorithmSupported(key, op, nullptr);
+}
 inline bool SecKeyVerifySignature(SecKeyRef key, SecKeyAlgorithm alg, CFDataRef signedData, CFDataRef sig, CFErrorRef* err) {
     static auto fn = reinterpret_cast<bool (*)(SecKeyRef, SecKeyAlgorithm, CFDataRef, CFDataRef, CFErrorRef*)>(::ftlc_objc::dlsym_default("SecKeyVerifySignature"));
     return (fn && key) ? fn(key, alg, signedData, sig, err) : false;
 }
+template <typename _Alg, typename _Err>
+requires (requires { typename std::decay_t<_Alg>::_is_ftlc_dot; } || std::is_same_v<std::decay_t<_Err>, std::nullopt_t>)
+inline bool SecKeyVerifySignature(SecKeyRef key, const _Alg& alg, CFDataRef signedData, CFDataRef sig, _Err&& err) {
+    SecKeyAlgorithm real_alg = nullptr;
+    if constexpr (std::is_convertible_v<_Alg, SecKeyAlgorithm>) real_alg = alg;
+    CFErrorRef* real_err = nullptr;
+    if constexpr (std::is_convertible_v<_Err, CFErrorRef*>) real_err = err;
+    return SecKeyVerifySignature(key, real_alg, signedData, sig, real_err);
+}
 inline CFDataRef SecKeyCreateSignature(SecKeyRef key, SecKeyAlgorithm alg, CFDataRef data, CFErrorRef* err) {
     static auto fn = reinterpret_cast<CFDataRef (*)(SecKeyRef, SecKeyAlgorithm, CFDataRef, CFErrorRef*)>(::ftlc_objc::dlsym_default("SecKeyCreateSignature"));
     return (fn && key) ? fn(key, alg, data, err) : nullptr;
+}
+template <typename _Alg, typename _Err>
+requires (requires { typename std::decay_t<_Alg>::_is_ftlc_dot; } || std::is_same_v<std::decay_t<_Err>, std::nullopt_t>)
+inline CFDataRef SecKeyCreateSignature(SecKeyRef key, const _Alg& alg, CFDataRef data, _Err&& err) {
+    SecKeyAlgorithm real_alg = nullptr;
+    if constexpr (std::is_convertible_v<_Alg, SecKeyAlgorithm>) real_alg = alg;
+    CFErrorRef* real_err = nullptr;
+    if constexpr (std::is_convertible_v<_Err, CFErrorRef*>) real_err = err;
+    return SecKeyCreateSignature(key, real_alg, data, real_err);
 }
 inline OSStatus SecIdentityCopyCertificate(SecIdentityRef idRef, SecCertificateRef* cert) {
     static auto fn = reinterpret_cast<OSStatus (*)(SecIdentityRef, SecCertificateRef*)>(::ftlc_objc::dlsym_default("SecIdentityCopyCertificate"));
@@ -1760,6 +1972,40 @@ inline CFStringRef SecCopyErrorMessageString(OSStatus st, void* res) {
 inline CFDictionaryRef SecCertificateCopyValues(SecCertificateRef cert, CFArrayRef keys, CFErrorRef* err) {
     static auto fn = reinterpret_cast<CFDictionaryRef (*)(SecCertificateRef, CFArrayRef, CFErrorRef*)>(::ftlc_objc::dlsym_default("SecCertificateCopyValues"));
     return (fn && cert) ? fn(cert, keys, err) : nullptr;
+}
+inline SecKeyRef SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef attrs, CFErrorRef* err) {
+    static auto fn = reinterpret_cast<SecKeyRef (*)(CFDataRef, CFDictionaryRef, CFErrorRef*)>(::ftlc_objc::dlsym_default("SecKeyCreateWithData"));
+    return fn ? fn(keyData, attrs, err) : nullptr;
+}
+template <typename _Err>
+requires (std::is_same_v<std::decay_t<_Err>, std::nullopt_t> || requires(const _Err& e) { e.has_value(); })
+inline SecKeyRef SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef attrs, _Err&&) {
+    return SecKeyCreateWithData(keyData, attrs, nullptr);
+}
+inline CFStringRef CFXMLCreateStringByUnescapingEntities(CFAllocatorRef alloc, CFStringRef str, CFDictionaryRef entities) {
+    static auto fn = reinterpret_cast<CFStringRef (*)(CFAllocatorRef, CFStringRef, CFDictionaryRef)>(::ftlc_objc::dlsym_default("CFXMLCreateStringByUnescapingEntities"));
+    return fn ? fn(alloc, str, entities) : nullptr;
+}
+template <typename _A, typename _E>
+requires (std::is_same_v<std::decay_t<_A>, std::nullopt_t> || std::is_same_v<std::decay_t<_E>, std::nullopt_t>)
+inline CFStringRef CFXMLCreateStringByUnescapingEntities(const _A& alloc, CFStringRef str, const _E& entities) {
+    CFAllocatorRef a = nullptr;
+    if constexpr (std::is_convertible_v<_A, CFAllocatorRef>) a = alloc;
+    CFDictionaryRef e = nullptr;
+    if constexpr (std::is_convertible_v<_E, CFDictionaryRef>) e = entities;
+    return CFXMLCreateStringByUnescapingEntities(a, str, e);
+}
+inline CFStringRef CFStringConvertEncodingToIANACharSetName(std::uint32_t enc) {
+    static auto fn = reinterpret_cast<CFStringRef (*)(std::uint32_t)>(::ftlc_objc::dlsym_default("CFStringConvertEncodingToIANACharSetName"));
+    return fn ? fn(enc) : nullptr;
+}
+inline std::uint32_t CFStringConvertNSStringEncodingToEncoding(unsigned long enc) {
+    static auto fn = reinterpret_cast<std::uint32_t (*)(unsigned long)>(::ftlc_objc::dlsym_default("CFStringConvertNSStringEncodingToEncoding"));
+    return fn ? fn(enc) : 0;
+}
+inline void* CGWindowListCreateImage(CGRect bounds, std::uint32_t listOpt, std::uint32_t winID, std::uint32_t imgOpt) {
+    static auto fn = reinterpret_cast<void* (*)(CGRect, std::uint32_t, std::uint32_t, std::uint32_t)>(::ftlc_objc::dlsym_default("CGWindowListCreateImage"));
+    return fn ? fn(bounds, listOpt, winID, imgOpt) : nullptr;
 }
 inline CFDataRef SecCertificateCopySerialNumberData(SecCertificateRef cert, CFErrorRef* err) {
     static auto fn = reinterpret_cast<CFDataRef (*)(SecCertificateRef, CFErrorRef*)>(::ftlc_objc::dlsym_default("SecCertificateCopySerialNumberData"));
@@ -1813,6 +2059,14 @@ inline std::uint32_t CGDisplaySerialNumber(CGDirectDisplayID d) {
 inline CGDisplayModeRef CGDisplayCopyDisplayMode(CGDirectDisplayID d) {
     static auto fn = reinterpret_cast<CGDisplayModeRef (*)(CGDirectDisplayID)>(::ftlc_objc::dlsym_default("CGDisplayCopyDisplayMode"));
     return fn ? fn(d) : nullptr;
+}
+inline CFUUIDRef CGDisplayCreateUUIDFromDisplayID(CGDirectDisplayID d) {
+    static auto fn = reinterpret_cast<CFUUIDRef (*)(CGDirectDisplayID)>(::ftlc_objc::dlsym_default("CGDisplayCreateUUIDFromDisplayID"));
+    return fn ? fn(d) : nullptr;
+}
+inline CFStringRef CFUUIDCreateString(CFAllocatorRef a, CFUUIDRef u) {
+    static auto fn = reinterpret_cast<CFStringRef (*)(CFAllocatorRef, CFUUIDRef)>(::ftlc_objc::dlsym_default("CFUUIDCreateString"));
+    return fn ? fn(a, u) : nullptr;
 }
 inline CGDataProviderRef CGDataProviderCreateWithCFData(CFDataRef d) {
     static auto fn = reinterpret_cast<CGDataProviderRef (*)(CFDataRef)>(::ftlc_objc::dlsym_default("CGDataProviderCreateWithCFData"));
@@ -1968,6 +2222,14 @@ inline void CTRunGetStringIndices(CTRunRef run, CFRange r, CFIndex* buf) {
     static auto fn = reinterpret_cast<void (*)(CTRunRef, CFRange, CFIndex*)>(::ftlc_objc::dlsym_default("CTRunGetStringIndices"));
     if (fn && run) fn(run, r, buf);
 }
+inline std::uint32_t CTRunGetStatus(CTRunRef run) {
+    static auto fn = reinterpret_cast<std::uint32_t (*)(CTRunRef)>(::ftlc_objc::dlsym_default("CTRunGetStatus"));
+    return (fn && run) ? fn(run) : 0U;
+}
+inline CFRange CTRunGetStringRange(CTRunRef run) {
+    static auto fn = reinterpret_cast<CFRange (*)(CTRunRef)>(::ftlc_objc::dlsym_default("CTRunGetStringRange"));
+    return (fn && run) ? fn(run) : CFRange{0, 0};
+}
 inline void CFRunLoopRemoveSource(CFRunLoopRef rl, CFRunLoopSourceRef src, CFStringRef mode) {
     static auto fn = reinterpret_cast<void (*)(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef)>(::ftlc_objc::dlsym_default("CFRunLoopRemoveSource"));
     if (fn && rl) fn(rl, src, mode);
@@ -1995,6 +2257,11 @@ inline OSStatus AuthorizationCopyRights(AuthorizationRef auth, const Authorizati
 inline Boolean AXValueGetValue(CFTypeRef val, std::uint32_t type, void* ptr) {
     static auto fn = reinterpret_cast<Boolean (*)(CFTypeRef, std::uint32_t, void*)>(::ftlc_objc::dlsym_default("AXValueGetValue"));
     return (fn && val) ? fn(val, type, ptr) : 0;
+}
+template <typename _T>
+requires (!std::is_pointer_v<std::decay_t<_T>>)
+inline Boolean AXValueGetValue(CFTypeRef val, std::uint32_t type, _T& out) {
+    return AXValueGetValue(val, type, static_cast<void*>(&out));
 }
 inline std::int32_t AXUIElementPerformAction(AXUIElementRef elem, CFStringRef action) {
     static auto fn = reinterpret_cast<std::int32_t (*)(AXUIElementRef, CFStringRef)>(::ftlc_objc::dlsym_default("AXUIElementPerformAction"));
@@ -2037,9 +2304,11 @@ inline CVReturn CVDisplayLinkCreateWithActiveCGDisplays(CVDisplayLinkRef* link) 
     static auto fn = reinterpret_cast<CVReturn (*)(CVDisplayLinkRef*)>(::ftlc_objc::dlsym_default("CVDisplayLinkCreateWithActiveCGDisplays"));
     return fn ? fn(link) : -1;
 }
-inline CVReturn CVDisplayLinkSetOutputCallback(CVDisplayLinkRef link, CVReturn (*cb)(CVDisplayLinkRef, const CVTimeStamp*, const CVTimeStamp*, CVOptionFlags, CVOptionFlags*, void*), void* info) {
-    static auto fn = reinterpret_cast<CVReturn (*)(CVDisplayLinkRef, CVReturn (*)(CVDisplayLinkRef, const CVTimeStamp*, const CVTimeStamp*, CVOptionFlags, CVOptionFlags*, void*), void*)>(::ftlc_objc::dlsym_default("CVDisplayLinkSetOutputCallback"));
-    return (fn && link) ? fn(link, cb, info) : -1;
+template <typename _CB>
+inline CVReturn CVDisplayLinkSetOutputCallback(CVDisplayLinkRef link, _CB cb, void* info) {
+    using _Fn = CVReturn (*)(CVDisplayLinkRef, const CVTimeStamp*, const CVTimeStamp*, CVOptionFlags, CVOptionFlags*, void*);
+    static auto fn = reinterpret_cast<CVReturn (*)(CVDisplayLinkRef, _Fn, void*)>(::ftlc_objc::dlsym_default("CVDisplayLinkSetOutputCallback"));
+    return (fn && link) ? fn(link, reinterpret_cast<_Fn>(cb), info) : -1;
 }
 inline CFStringRef CTFontCopyFamilyName(CTFontRef f) {
     static auto fn = reinterpret_cast<CFStringRef (*)(CTFontRef)>(::ftlc_objc::dlsym_default("CTFontCopyFamilyName"));
@@ -2068,6 +2337,14 @@ inline CFIndex CFStringCompare(CFStringRef a, CFStringRef b, CFOptionFlags opts)
 inline void CFPreferencesSetAppValue(CFStringRef key, CFPropertyListRef val, CFStringRef appId) {
     static auto fn = reinterpret_cast<void (*)(CFStringRef, CFPropertyListRef, CFStringRef)>(::ftlc_objc::dlsym_default("CFPreferencesSetAppValue"));
     if (fn) fn(key, val, appId);
+}
+inline Boolean CFPreferencesAppSynchronize(CFStringRef appId) {
+    static auto fn = reinterpret_cast<Boolean (*)(CFStringRef)>(::ftlc_objc::dlsym_default("CFPreferencesAppSynchronize"));
+    return fn ? fn(appId) : 0;
+}
+inline CFPropertyListRef CFPreferencesCopyAppValue(CFStringRef key, CFStringRef appId) {
+    static auto fn = reinterpret_cast<CFPropertyListRef (*)(CFStringRef, CFStringRef)>(::ftlc_objc::dlsym_default("CFPreferencesCopyAppValue"));
+    return fn ? fn(key, appId) : nullptr;
 }
 inline void CFMachPortInvalidate(CFMachPortRef port) {
     static auto fn = reinterpret_cast<void (*)(CFMachPortRef)>(::ftlc_objc::dlsym_default("CFMachPortInvalidate"));
@@ -2100,9 +2377,23 @@ inline OSStatus UCKeyTranslate(const UCKeyboardLayout* layout, std::uint16_t vk,
     static auto fn = reinterpret_cast<OSStatus (*)(const UCKeyboardLayout*, std::uint16_t, std::uint16_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t*, UniCharCount, UniCharCount*, UniChar*)>(::ftlc_objc::dlsym_default("UCKeyTranslate"));
     return fn ? fn(layout, vk, action, modState, kbdType, opts, deadState, maxLen, actualLen, unicodeStr) : -1;
 }
+template <typename _Len, typename _Buf>
+inline OSStatus UCKeyTranslate(const UCKeyboardLayout* layout, std::uint16_t vk, std::uint16_t action, std::uint32_t modState, std::uint32_t kbdType, std::uint32_t opts, std::uint32_t& deadState, UniCharCount maxLen, _Len& actualLen, _Buf& unicodeStr) {
+    UniCharCount alen = static_cast<UniCharCount>(actualLen);
+    UniChar* ptr = nullptr;
+    if constexpr (requires { unicodeStr.items.data(); }) ptr = unicodeStr.items.data();
+    else if constexpr (std::is_pointer_v<std::decay_t<_Buf>>) ptr = unicodeStr;
+    OSStatus st = UCKeyTranslate(layout, vk, action, modState, kbdType, opts, &deadState, maxLen, &alen, ptr);
+    actualLen = static_cast<_Len>(alen);
+    return st;
+}
 inline OSStatus TransformProcessType(const ProcessSerialNumber* psn, std::uint32_t state) {
     static auto fn = reinterpret_cast<OSStatus (*)(const ProcessSerialNumber*, std::uint32_t)>(::ftlc_objc::dlsym_default("TransformProcessType"));
     return fn ? fn(psn, state) : -1;
+}
+inline CVReturn CVDisplayLinkSetCurrentCGDisplay(CVDisplayLinkRef link, CGDirectDisplayID displayID) {
+    static auto fn = reinterpret_cast<CVReturn (*)(CVDisplayLinkRef, CGDirectDisplayID)>(::ftlc_objc::dlsym_default("CVDisplayLinkSetCurrentCGDisplay"));
+    return (fn && link) ? fn(link, displayID) : -1;
 }
 inline CVReturn CVDisplayLinkStart(CVDisplayLinkRef link) {
     static auto fn = reinterpret_cast<CVReturn (*)(CVDisplayLinkRef)>(::ftlc_objc::dlsym_default("CVDisplayLinkStart"));
@@ -2489,5 +2780,8 @@ inline id ns_number(NSRange v) {
     return msg_send<id>(cls, s_fn, v);
 }
 }  // namespace ftlc_objc
+
+inline const CFStringRef kCGWindowOwnerPID = nullptr;
+using OptionBits = std::uint32_t;
 
 #endif  // FTLC_FW_COCOA_HPP

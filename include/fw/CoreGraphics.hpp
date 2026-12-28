@@ -33,11 +33,53 @@ struct CGSize {
 struct CGRect {
     CGPoint origin;
     CGSize size;
+#ifdef FTLC_SWIFT_OBJC_CLASSES
+    CGRect integral() const {
+        CGFloat x0 = std::floor(origin.x), y0 = std::floor(origin.y);
+        CGFloat x1 = std::ceil(origin.x + size.width), y1 = std::ceil(origin.y + size.height);
+        return CGRect{CGPoint{x0, y0}, CGSize{x1 - x0, y1 - y0}};
+    }
+#endif
 };
 
 struct CGAffineTransform {
     CGFloat a, b, c, d, tx, ty;
+#ifdef __cplusplus
+    static const CGAffineTransform identity;
+    bool isIdentity() const { return a == 1 && b == 0 && c == 0 && d == 1 && tx == 0 && ty == 0; }
+    CGAffineTransform translatedBy(CGFloat x, CGFloat y) const {
+        return CGAffineTransform{a, b, c, d, a * x + c * y + tx, b * x + d * y + ty};
+    }
+    CGAffineTransform scaledBy(CGFloat sx, CGFloat sy) const {
+        return CGAffineTransform{a * sx, b * sx, c * sy, d * sy, tx, ty};
+    }
+    CGAffineTransform rotated(CGFloat angle) const {
+        CGFloat cs = std::cos(angle), sn = std::sin(angle);
+        return CGAffineTransform{a * cs + c * sn, b * cs + d * sn, c * cs - a * sn, d * cs - b * sn, tx, ty};
+    }
+    CGAffineTransform concatenating(const CGAffineTransform& t2) const {
+        return CGAffineTransform{
+            a * t2.a + b * t2.c, a * t2.b + b * t2.d,
+            c * t2.a + d * t2.c, c * t2.b + d * t2.d,
+            tx * t2.a + ty * t2.c + t2.tx, tx * t2.b + ty * t2.d + t2.ty
+        };
+    }
+    CGAffineTransform inverted() const {
+        CGFloat det = a * d - b * c;
+        if (det == 0) return *this;
+        CGFloat inv = 1.0 / det;
+        return CGAffineTransform{d * inv, -b * inv, -c * inv, a * inv, (c * ty - d * tx) * inv, (b * tx - a * ty) * inv};
+    }
+    CGFloat horizontalScale() const { return std::sqrt(a * a + c * c); }
+    bool operator==(const CGAffineTransform& o) const {
+        return a == o.a && b == o.b && c == o.c && d == o.d && tx == o.tx && ty == o.ty;
+    }
+    bool operator!=(const CGAffineTransform& o) const { return !(*this == o); }
+#endif
 };
+#ifdef __cplusplus
+inline const CGAffineTransform CGAffineTransform::identity{1, 0, 0, 1, 0, 0};
+#endif
 
 inline CGPoint CGPointMake(CGFloat x, CGFloat y) {
     return CGPoint{x, y};

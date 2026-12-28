@@ -2,9 +2,17 @@
 #ifndef DARWIN_COMPAT_H
 #define DARWIN_COMPAT_H
 
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#ifndef __DARWIN_STRUCT_STAT64
+#define st_birthtimespec st_ctimespec
+#endif
 
 #ifndef O_EXLOCK
 #define O_EXLOCK 0x00000020
@@ -44,6 +52,18 @@
 #endif
 #ifndef AF_LINK
 #define AF_LINK 18
+#endif
+#ifndef SOL_LOCAL
+#define SOL_LOCAL 0
+#endif
+#ifndef LOCAL_PEERTOKEN
+#define LOCAL_PEERTOKEN 0x006
+#endif
+#ifndef RENAME_SWAP
+#define RENAME_SWAP 0x00000002
+#endif
+#ifndef RENAME_EXCL
+#define RENAME_EXCL 0x00000004
 #endif
 #ifndef ENOPOLICY
 #define ENOPOLICY 108
@@ -183,6 +203,11 @@
 #endif
 
 #ifdef __cplusplus
+extern "C" {
+struct termios;
+struct winsize;
+int openpty(int*, int*, char*, struct termios*, struct winsize*);
+}
 #ifndef __OBJC__
 #define __OBJC__ 1
 #endif
@@ -366,6 +391,7 @@ extern "C" {
 int getpeereid(int fildes, uid_t* euid, gid_t* egid);
 int mkstemps(char* path, int slen);
 int renameat(int fromfd, const char* from, int tofd, const char* to);
+int renamex_np(const char* from, const char* to, unsigned int flags);
 ssize_t getxattr(const char* path, const char* name, void* value, size_t size, uint32_t position, int options);
 char* fgetln(void* stream, size_t* len);
 void* reallocf(void* ptr, size_t size);

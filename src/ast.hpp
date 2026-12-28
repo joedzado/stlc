@@ -83,6 +83,7 @@ struct ClosureParam {
 
 struct SwitchCase {
     bool is_default = false;
+    bool has_let_binding = false;
     std::vector<ExprPtr> patterns;
     ExprPtr where_expr;
     std::vector<StmtPtr> stmts;
@@ -91,6 +92,7 @@ struct SwitchCase {
 struct CatchClause {
     ExprPtr pattern;
     ExprPtr where_expr;
+    std::vector<std::string> bindings;
     std::vector<StmtPtr> body;
 };
 
@@ -104,6 +106,7 @@ struct ConditionItem {
     Kind kind = Kind::Expr;
     bool is_let = true;
     std::string binding_name;
+    std::string case_name;
     std::vector<std::string> case_bindings;
     TypeRefPtr binding_type;
     ExprPtr expr;
@@ -150,9 +153,11 @@ struct Expr {
     ExprPtr third;                         // Ternary else
 
     TypeRefPtr type_ref;                   // Cast target, Closure ret_type
+    std::vector<TypeRefPtr> type_args;     // Explicit generic specialization `Foo<Bar>`
 
     // Closure
     std::vector<ClosureParam> closure_params;
+    std::vector<std::pair<std::string, ExprPtr>> closure_captures;
     std::vector<StmtPtr> closure_stmts;
 
     // IfExpr / SwitchExpr
@@ -205,6 +210,7 @@ struct Stmt {
     DeclPtr decl;                     // DeclStmt
     ExprPtr expr;                     // Expr, Return, Throw, ForIn seq, RepeatWhile cond, Switch subject
     ExprPtr pattern_expr;             // ForIn pattern
+    TypeRefPtr cast_type;             // ForIn `for case let x as T in ...`
     ExprPtr where_expr;               // ForIn where
     std::string label;                // Break, Continue, Labeled, ForIn var name
     std::vector<ConditionItem> conditions; // If, Guard, While
@@ -259,6 +265,7 @@ struct Decl {
     std::string name;                   // type name, func name, import path, typealias name, etc.
     std::string failable;               // Init: "", "?", "!"
     std::vector<GenericParam> generic_params;
+    std::vector<std::pair<std::string, TypeRefPtr>> where_eq; // `where T == U`
     std::vector<TypeRefPtr> inheritance; // Struct/Class/Enum/Protocol/Extension conformances
     std::vector<Param> params;           // Func, Init, Subscript
     TypeRefPtr ret_type;                 // Func, Subscript, TypeAlias

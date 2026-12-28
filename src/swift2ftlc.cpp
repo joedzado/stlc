@@ -120,6 +120,9 @@ int main(int argc, char** argv) {
     const char* out_path = nullptr;
     const char* batch_dir = nullptr;
     const char* out_dir = nullptr;
+    const char* emit_units_dir = nullptr;
+    const char* sdk_dir = nullptr;
+    const char* swift_c_decls = nullptr;
     const char* emit_objc_header = nullptr;
     const char* objc_inc_dirs_file = nullptr;
     std::vector<std::string> objc_reexport_headers;
@@ -138,6 +141,12 @@ int main(int argc, char** argv) {
             batch_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--out-dir") == 0 && i + 1 < argc) {
             out_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--emit-units") == 0 && i + 1 < argc) {
+            emit_units_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--sdk-dir") == 0 && i + 1 < argc) {
+            sdk_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--swift-c-decls") == 0 && i + 1 < argc) {
+            swift_c_decls = argv[++i];
         } else if (std::strcmp(argv[i], "--bridging-header") == 0 && i + 1 < argc) {
             bridging_headers.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--emit-objc-header") == 0 && i + 1 < argc) {
@@ -271,7 +280,7 @@ int main(int argc, char** argv) {
         return failed.load();
     }
 
-    if (inputs.empty() || (!parse_only && !out_path)) {
+    if (inputs.empty() || (!parse_only && !out_path && !emit_units_dir)) {
         print_usage();
         return 2;
     }
@@ -391,7 +400,8 @@ int main(int argc, char** argv) {
 
     swift2ftlc::CodegenOptions opts;
     opts.debug_build = debug_build;
-    if (!bridging_headers.empty()) {
+    if (swift_c_decls) opts.swift_c_decls_include = swift_c_decls;
+    if (!bridging_headers.empty() && !emit_units_dir) {
         std::vector<swift2ftlc::ObjCInterface> ifaces;
         for (const char* bh : bridging_headers) {
             std::string hsrc;
@@ -406,6 +416,7 @@ int main(int argc, char** argv) {
     }
     std::unordered_map<std::string, std::string> objc_value_types;
     std::unordered_map<std::string, std::string> inc_header_paths;
+    std::vector<std::string> all_header_paths;
     if (objc_inc_dirs_file) {
         std::string df;
         if (read_file(objc_inc_dirs_file, df)) {
@@ -421,7 +432,9 @@ int main(int argc, char** argv) {
                 for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
                     if (!ent.is_regular_file() || ent.path().extension() != ".h") continue;
                     std::string bn = ent.path().filename().string();
-                    inc_header_paths.try_emplace(bn, ent.path().string());
+                    std::string full = ent.path().string();
+                    inc_header_paths.try_emplace(bn, full);
+                    all_header_paths.push_back(full);
                     if (bn.ends_with("-Swift.h") || bn.ends_with(".pbobjc.h")) continue;
                     std::string hsrc;
                     if (!read_file(ent.path().string().c_str(), hsrc)) continue;
@@ -608,6 +621,987 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (emit_units_dir) {
+        // Populate Swift-side Obj-C proxy classes from Apple SDK + project Obj-C headers
+        std::unordered_map<std::string, swift2ftlc::ObjCInterface> proxy_map;
+        std::unordered_map<std::string, std::string> sdk_sup;
+        if (sdk_dir) {
+            std::string sup_txt, cls_txt;
+            if (read_file((std::string(sdk_dir) + "/sdk_super.txt").c_str(), sup_txt)) {
+                std::size_t p = 0;
+                while (p < sup_txt.size()) {
+                    std::size_t nl = sup_txt.find('\n', p);
+                    std::string ln = (nl == std::string::npos) ? sup_txt.substr(p) : sup_txt.substr(p, nl - p);
+                    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                    auto tab = ln.find('\t');
+                    if (tab != std::string::npos) {
+                        std::string sub = ln.substr(0, tab);
+                        std::string sup = ln.substr(tab + 1);
+                        // Remap iOS TARGET_OS_IPHONE superclass branches to macOS AppKit equivalents
+                        if (sup == "UIView") sup = "NSView";
+                        else if (sup == "UIControl") sup = "NSControl";
+                        else if (sup == "UIResponder") sup = "NSResponder";
+                        else if (sup == "UIViewController") sup = "NSViewController";
+                        else if (sup == "UIWindow") sup = "NSWindow";
+                        else if (sup == "UIColor") sup = "NSColor";
+                        else if (sup == "UIFont") sup = "NSFont";
+                        else if (sup == "UIImage") sup = "NSImage";
+                        sdk_sup[sub] = sup;
+                    }
+                    if (nl == std::string::npos) break;
+                    p = nl + 1;
+                }
+            }
+            for (const char* sdk_list : {"/sdk_classes.txt", "/sdk_protocols.txt"}) {
+                if (read_file((std::string(sdk_dir) + sdk_list).c_str(), cls_txt)) {
+                    std::size_t p = 0;
+                    while (p < cls_txt.size()) {
+                        std::size_t nl = cls_txt.find('\n', p);
+                        std::string cn = (nl == std::string::npos) ? cls_txt.substr(p) : cls_txt.substr(p, nl - p);
+                        if (!cn.empty() && cn.back() == '\r') cn.pop_back();
+                        if (!cn.empty() && !objc_value_types.contains(cn)) {
+                            swift2ftlc::ObjCInterface iface;
+                            iface.name = cn;
+                            iface.is_protocol = (std::string_view(sdk_list) == "/sdk_protocols.txt");
+                            iface.super_name = sdk_sup.contains(cn) ? sdk_sup[cn] : (cn == "NSObject" ? "" : "NSObject");
+                            proxy_map.try_emplace(cn, std::move(iface));
+                        }
+                        if (nl == std::string::npos) break;
+                        p = nl + 1;
+                    }
+                }
+            }
+            // Collect Apple SDK classes actually referenced in the Swift AST (+ their superclass chain)
+            std::unordered_set<std::string> used_sdk_cls = {
+                "NSObject", "NSResponder", "NSView", "NSControl", "NSWindow", "NSWindowController",
+                "NSViewController", "NSApplication", "NSColor", "NSFont", "NSImage", "NSString",
+                "NSMutableString", "NSAttributedString", "NSMutableAttributedString", "NSButton",
+                "NSTextField", "NSTextView", "NSText", "NSTextStorage", "NSLayoutManager",
+                "NSTextContainer", "NSScrollView", "NSClipView", "NSTableView", "NSTableCellView",
+                "NSOutlineView", "NSMenu", "NSMenuItem", "NSPopUpButton", "NSVisualEffectView",
+                "NSStackView", "NSBox", "NSSplitView", "NSPanel", "NSPopover", "NSAlert",
+                "NSPasteboard", "NSEvent", "NSCoder", "NSNotification", "NSNotificationCenter",
+                "NSWorkspace", "NSScreen", "NSAppearance", "NSBezierPath", "NSGraphicsContext",
+                "NSBitmapImageRep", "NSImageRep", "NSParagraphStyle", "NSMutableParagraphStyle",
+                "NSData", "NSMutableData", "NSArray", "NSMutableArray", "NSDictionary",
+                "NSMutableDictionary", "NSSet", "NSMutableSet", "NSNumber", "NSValue", "NSNull",
+                "NSError", "NSRegularExpression", "NSTextCheckingResult", "NSBundle", "NSUserDefaults",
+                "NSFileManager", "NSProcessInfo", "NSRunLoop", "NSTimer", "NSThread", "NSLock",
+                "NSRecursiveLock", "NSIndexSet", "NSIndexPath", "NSCharacterSet", "NSDate",
+                "NSDateFormatter", "NSNumberFormatter", "NSURL", "NSURLRequest", "NSMutableURLRequest",
+                "NSURLResponse", "NSHTTPURLResponse", "NSURLSession", "NSURLSessionTask",
+                "NSURLSessionDataTask", "NSOperation", "NSOperationQueue", "NSUndoManager",
+                "CALayer", "CAShapeLayer", "CATextLayer", "CAGradientLayer", "WKWebView",
+                "WKWebViewConfiguration", "WKUserContentController", "WKScriptMessage",
+                "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder",
+                "MTLBuffer", "MTLTexture", "MTLPixelFormat", "MTKView", "NSObjectProtocol",
+                "GPBMessage"
+            };
+            {
+                auto visit_tr = [&](const swift2ftlc::TypeRef* tr, auto& self) -> void {
+                    if (!tr) return;
+                    if (!tr->name.empty()) {
+                        std::string base = tr->name;
+                        if (auto dot = base.find('.'); dot != std::string::npos) {
+                            used_sdk_cls.insert(base.substr(0, dot));
+                            base = base.substr(dot + 1);
+                        }
+                        used_sdk_cls.insert(base);
+                    }
+                    self(tr->inner.get(), self);
+                    self(tr->value_type.get(), self);
+                    for (const auto& a : tr->args) self(a.get(), self);
+                };
+                auto visit_ex = [&](const swift2ftlc::Expr* ex, auto& self_ex, auto& self_st) -> void {
+                    if (!ex) return;
+                    if (ex->kind == swift2ftlc::Expr::Kind::Ident && !ex->text.empty() &&
+                        std::isupper(static_cast<unsigned char>(ex->text[0]))) {
+                        used_sdk_cls.insert(ex->text);
+                        if (!ex->text.starts_with("NS")) used_sdk_cls.insert("NS" + ex->text);
+                    }
+                    visit_tr(ex->type_ref.get(), visit_tr);
+                    self_ex(ex->lhs.get(), self_ex, self_st);
+                    self_ex(ex->rhs.get(), self_ex, self_st);
+                    self_ex(ex->third.get(), self_ex, self_st);
+                    for (const auto& a : ex->args) self_ex(a.value.get(), self_ex, self_st);
+                    for (const auto& el : ex->elements) self_ex(el.get(), self_ex, self_st);
+                    for (const auto& kv : ex->dict_entries) {
+                        self_ex(kv.first.get(), self_ex, self_st);
+                        self_ex(kv.second.get(), self_ex, self_st);
+                    }
+                    for (const auto& cs : ex->closure_stmts) self_st(cs.get(), self_st);
+                };
+                auto visit_decl = [&](const swift2ftlc::Decl* d, auto& self_d, auto& self_st) -> void {
+                    if (!d) return;
+                    if (!d->name.empty()) {
+                        used_sdk_cls.insert(d->name);
+                        if (!d->name.starts_with("NS")) used_sdk_cls.insert("NS" + d->name);
+                    }
+                    for (const auto& inh : d->inheritance) visit_tr(inh.get(), visit_tr);
+                    visit_tr(d->ret_type.get(), visit_tr);
+                    for (const auto& p : d->params) {
+                        visit_tr(p.type.get(), visit_tr);
+                        visit_ex(p.default_val.get(), visit_ex, self_st);
+                    }
+                    for (const auto& b : d->bindings) {
+                        visit_tr(b.type.get(), visit_tr);
+                        visit_ex(b.init.get(), visit_ex, self_st);
+                        for (const auto& gs : b.getter_body) self_st(gs.get(), self_st);
+                        for (const auto& ss : b.setter_body) self_st(ss.get(), self_st);
+                    }
+                    for (const auto& m : d->members) self_d(m.get(), self_d, self_st);
+                    for (const auto& st : d->body) self_st(st.get(), self_st);
+                    for (const auto& br : d->if_config_branches) {
+                        for (const auto& sub : br.decls) self_d(sub.get(), self_d, self_st);
+                    }
+                };
+                auto visit_st = [&](const swift2ftlc::Stmt* st, auto& self_st) -> void {
+                    if (!st) return;
+                    visit_ex(st->expr.get(), visit_ex, self_st);
+                    for (const auto& c : st->conditions) visit_ex(c.expr.get(), visit_ex, self_st);
+                    for (const auto& s : st->stmts) self_st(s.get(), self_st);
+                    for (const auto& s : st->else_stmts) self_st(s.get(), self_st);
+                    self_st(st->sub_stmt.get(), self_st);
+                    if (st->decl) visit_decl(st->decl.get(), visit_decl, self_st);
+                };
+                for (const auto& sf : parsed_files) {
+                    for (const auto& d : sf.decls) visit_decl(d.get(), visit_decl, visit_st);
+                    for (const auto& st : sf.top_level_stmts) visit_st(st.get(), visit_st);
+                }
+                // Always include core Apple SDK protocols merged into standard Cocoa classes
+                used_sdk_cls.insert("NSStandardKeyBindingResponding");
+                used_sdk_cls.insert("NSUserInterfaceItemIdentification");
+                used_sdk_cls.insert("NSValidatedUserInterfaceItem");
+                used_sdk_cls.insert("CAMediaTiming");
+                used_sdk_cls.insert("NSSplitViewDelegate");
+                // Transitive superclass closure
+                std::vector<std::string> wl(used_sdk_cls.begin(), used_sdk_cls.end());
+                for (std::size_t wi = 0; wi < wl.size(); ++wi) {
+                    if (auto it = sdk_sup.find(wl[wi]); it != sdk_sup.end() && used_sdk_cls.insert(it->second).second) {
+                        wl.push_back(it->second);
+                    }
+                }
+            }
+            // Load sdk_members.txt for all referenced Apple SDK classes/protocols
+            std::string mem_txt;
+            if (read_file((std::string(sdk_dir) + "/sdk_members.txt").c_str(), mem_txt)) {
+                // 1-hop return-type expansion: if a used SDK class returns another SDK class
+                // (e.g. WKWebView.backForwardList -> WKBackForwardList), load that class's members too.
+                {
+                    std::unordered_set<std::string> extra_sdk;
+                    std::size_t p1 = 0;
+                    while (p1 < mem_txt.size()) {
+                        std::size_t nl = mem_txt.find('\n', p1);
+                        std::string_view ln(mem_txt.data() + p1, (nl == std::string::npos ? mem_txt.size() : nl) - p1);
+                        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+                        auto t1 = ln.find('\t');
+                        if (t1 != std::string_view::npos) {
+                            auto t2 = ln.find('\t', t1 + 1);
+                            if (t2 != std::string_view::npos) {
+                                std::string cls(ln.substr(t1 + 1, t2 - t1 - 1));
+                                if (used_sdk_cls.contains(cls)) {
+                                    auto t3 = ln.find('\t', t2 + 1);
+                                    auto t4 = (t3 != std::string_view::npos) ? ln.find('\t', t3 + 1) : std::string_view::npos;
+                                    auto t5 = (t4 != std::string_view::npos) ? ln.find('\t', t4 + 1) : std::string_view::npos;
+                                    if (t4 != std::string_view::npos) {
+                                        std::string rt(t5 == std::string_view::npos ? ln.substr(t4 + 1) : ln.substr(t4 + 1, t5 - t4 - 1));
+                                        while (!rt.empty() && (rt.back() == '*' || rt.back() == ' ')) rt.pop_back();
+                                        if (!rt.empty() && proxy_map.contains(rt) && !used_sdk_cls.contains(rt)) {
+                                            extra_sdk.insert(rt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (nl == std::string::npos) break;
+                        p1 = nl + 1;
+                    }
+                    std::vector<std::string> wl2(extra_sdk.begin(), extra_sdk.end());
+                    for (std::size_t wi = 0; wi < wl2.size(); ++wi) {
+                        used_sdk_cls.insert(wl2[wi]);
+                        if (auto it = sdk_sup.find(wl2[wi]); it != sdk_sup.end() && used_sdk_cls.insert(it->second).second) {
+                            wl2.push_back(it->second);
+                        }
+                    }
+                }
+                auto swift_sel_name = [](const std::string& sel) -> std::string {
+                    auto col = sel.find(':');
+                    if (col == std::string::npos) return sel;
+                    std::string first = sel.substr(0, col);
+                    static constexpr std::string_view kPreps[] = {
+                        "With", "For", "From", "Into", "Using", "After", "Before", "Between",
+                        "At", "By", "In", "Of", "On", "To", "As"
+                    };
+                    std::size_t best = std::string::npos;
+                    for (std::string_view prep : kPreps) {
+                        std::size_t fp = first.find(prep);
+                        if (fp != std::string::npos && fp > 0 &&
+                            (fp + prep.size() == first.size() ||
+                             std::isupper(static_cast<unsigned char>(first[fp + prep.size()])))) {
+                            if (best == std::string::npos || fp < best) best = fp;
+                        }
+                    }
+                    return (best != std::string::npos) ? first.substr(0, best) : first;
+                };
+                std::size_t p = 0;
+                while (p < mem_txt.size()) {
+                    std::size_t nl = mem_txt.find('\n', p);
+                    std::string ln = (nl == std::string::npos) ? mem_txt.substr(p) : mem_txt.substr(p, nl - p);
+                    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                    if (ln.size() > 2) {
+                        std::vector<std::string> cols;
+                        std::size_t s = 0;
+                        while (s <= ln.size()) {
+                            auto t = ln.find('\t', s);
+                            if (t == std::string::npos) { cols.push_back(ln.substr(s)); break; }
+                            cols.push_back(ln.substr(s, t - s));
+                            s = t + 1;
+                        }
+                        if (cols.size() >= 7 && cols[0] == "P" && used_sdk_cls.contains(cols[1])) {
+                            if (auto it = proxy_map.find(cols[1]); it != proxy_map.end()) {
+                                swift2ftlc::ObjCProperty pr;
+                                pr.name = cols[2];
+                                pr.getter_sel = cols[3];
+                                pr.raw_type = cols[4];
+                                pr.is_readonly = (cols[5] == "1");
+                                pr.is_class = (cols[6] == "1");
+                                it->second.properties.push_back(std::move(pr));
+                            }
+                        } else if (cols.size() >= 6 && cols[0] == "M" && used_sdk_cls.contains(cols[1])) {
+                            if (auto it = proxy_map.find(cols[1]); it != proxy_map.end()) {
+                                swift2ftlc::ObjCMethod m;
+                                m.is_class = (cols[2] == "1");
+                                m.selector = cols[3];
+                                m.ret_type = cols[4];
+                                m.swift_name = swift_sel_name(m.selector);
+                                int nargs = std::atoi(cols[5].c_str());
+                                for (int k = 0; k < nargs; ++k) {
+                                    m.params.push_back(swift2ftlc::ObjCParam{"", "id", "_a" + std::to_string(k)});
+                                }
+                                it->second.methods.push_back(std::move(m));
+                            }
+                        }
+                    }
+                    if (nl == std::string::npos) break;
+                    p = nl + 1;
+                }
+                // Merge standard Apple AppKit protocols into their conforming Cocoa base classes
+                auto merge_proto_into = [&](const char* proto_name, const std::vector<const char*>& targets) {
+                    auto pit = proxy_map.find(proto_name);
+                    if (pit == proxy_map.end()) return;
+                    for (const char* tn : targets) {
+                        auto tit = proxy_map.find(tn);
+                        if (tit == proxy_map.end()) continue;
+                        for (const auto& pr : pit->second.properties) tit->second.properties.push_back(pr);
+                        for (const auto& m : pit->second.methods) tit->second.methods.push_back(m);
+                    }
+                };
+                merge_proto_into("NSStandardKeyBindingResponding", {"NSResponder"});
+                merge_proto_into("NSUserInterfaceItemIdentification", {"NSView", "NSMenuItem", "NSWindow", "NSWindowController", "NSViewController"});
+                merge_proto_into("NSValidatedUserInterfaceItem", {"NSMenuItem", "NSToolbarItem"});
+                merge_proto_into("CAMediaTiming", {"CAAnimation", "CALayer"});
+                merge_proto_into("NSSplitViewDelegate", {"NSSplitViewController"});
+            }
+        }
+        // Also add all Obj-C classes/protocols discovered across ALL project headers (including same-basename headers)
+        for (const auto& hpath : all_header_paths) {
+            if (hpath.ends_with("-Swift.h")) continue;
+            std::string hsrc;
+            if (!read_file(hpath.c_str(), hsrc)) continue;
+            if (hsrc.contains("typedef ")) {
+                std::istringstream tss(hsrc);
+                std::string tl;
+                auto is_idc_t = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+                while (std::getline(tss, tl)) {
+                    std::size_t ts = 0;
+                    while (ts < tl.size() && (tl[ts] == ' ' || tl[ts] == '\t')) ++ts;
+                    if (tl.compare(ts, 8, "typedef ") != 0 || tl.contains('(') || tl.contains('{')) continue;
+                    auto semi = tl.rfind(';');
+                    if (semi == std::string::npos || semi <= ts + 8) continue;
+                    std::size_t ae = semi;
+                    while (ae > ts + 8 && tl[ae - 1] == ' ') --ae;
+                    std::size_t as = ae;
+                    while (as > ts + 8 && is_idc_t(static_cast<unsigned char>(tl[as - 1]))) --as;
+                    std::size_t bs = ts + 8;
+                    while (bs < as && tl[bs] == ' ') ++bs;
+                    std::size_t be = bs;
+                    while (be < as && is_idc_t(static_cast<unsigned char>(tl[be]))) ++be;
+                    if (ae > as && be > bs && as > be) {
+                        std::string base = tl.substr(bs, be - bs);
+                        std::string alias = tl.substr(as, ae - as);
+                        if (base != alias && base != "struct" && base != "enum" && base != "union" &&
+                            base != "NS_ENUM" && base != "NS_OPTIONS" && base != "NS_CLOSED_ENUM" &&
+                            !proxy_map.contains(alias) &&
+                            (proxy_map.contains(base) || base.starts_with("NS") || tl.contains('<')) &&
+                            std::isalpha(static_cast<unsigned char>(alias[0])) &&
+                            std::isalpha(static_cast<unsigned char>(base[0]))) {
+                            opts.objc_type_aliases.emplace_back(std::move(alias), std::move(base));
+                        }
+                    }
+                }
+            }
+            if (!hsrc.contains("@interface") && !hsrc.contains("@protocol")) continue;
+            auto parsed = swift2ftlc::parse_objc_bridging_header(hsrc);
+            for (auto& iface : parsed) {
+                if (iface.name.empty() || objc_value_types.contains(iface.name)) continue;
+                auto it = proxy_map.find(iface.name);
+                if (it == proxy_map.end()) {
+                    proxy_map.emplace(iface.name, std::move(iface));
+                } else {
+                    if ((it->second.super_name.empty() || it->second.super_name == "NSObject") &&
+                        !iface.super_name.empty() && iface.super_name != "NSObject") {
+                        it->second.super_name = iface.super_name;
+                    }
+                    if (!iface.is_protocol) it->second.is_protocol = false;
+                    for (auto& pn : iface.protocols) it->second.protocols.push_back(std::move(pn));
+                    for (auto& pr : iface.properties) it->second.properties.push_back(std::move(pr));
+                    for (auto& m : iface.methods) it->second.methods.push_back(std::move(m));
+                }
+            }
+        }
+        // Propagate adopted Obj-C protocol properties & methods onto conforming classes (e.g. VT100Screen <VT100ScreenState>)
+        {
+            for (int pass = 0; pass < 2; ++pass) {
+                for (auto& [cname, iface] : proxy_map) {
+                    if (iface.protocols.empty()) continue;
+                    std::unordered_set<std::string> have_p, have_m;
+                    for (const auto& pr : iface.properties) have_p.insert(pr.name);
+                    for (const auto& m : iface.methods) have_m.insert((m.is_class ? "+" : "-") + m.selector);
+                    for (const auto& pn : iface.protocols) {
+                        auto pit = proxy_map.find(pn);
+                        if (pit == proxy_map.end() || pn == cname) continue;
+                        for (const auto& pr : pit->second.properties) {
+                            if (have_p.insert(pr.name).second) iface.properties.push_back(pr);
+                        }
+                        for (const auto& m : pit->second.methods) {
+                            if (have_m.insert((m.is_class ? "+" : "-") + m.selector).second) iface.methods.push_back(m);
+                        }
+                    }
+                }
+            }
+        }
+        // Also include any `@protocol` names from all project headers
+        {
+            auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+            for (const auto& hpath : all_header_paths) {
+                if (hpath.ends_with("-Swift.h")) continue;
+                std::string hsrc;
+                if (!read_file(hpath.c_str(), hsrc)) continue;
+                std::size_t q = 0;
+                while ((q = hsrc.find("@protocol", q)) != std::string::npos) {
+                    q += 9;
+                    while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
+                    std::size_t ns = q;
+                    while (q < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[q]))) ++q;
+                    if (q > ns) {
+                        std::string pn = hsrc.substr(ns, q - ns);
+                        if (!objc_value_types.contains(pn)) {
+                            swift2ftlc::ObjCInterface iface;
+                            iface.name = pn;
+                            iface.is_protocol = true;
+                            iface.super_name = "NSObject";
+                            proxy_map.try_emplace(pn, std::move(iface));
+                        }
+                    }
+                }
+            }
+        }
+        opts.objc_proxies.reserve(proxy_map.size());
+        for (auto& [_, iface] : proxy_map) opts.objc_proxies.push_back(std::move(iface));
+        std::sort(opts.objc_proxies.begin(), opts.objc_proxies.end(),
+                  [](const auto& a, const auto& b) { return a.name < b.name; });
+        {
+            std::string bridging_txt0;
+            if (swift_c_decls && sdk_dir) {
+                read_file((std::string(sdk_dir) + "/" + swift_c_decls).c_str(), bridging_txt0);
+            }
+            for (const auto& [vt, _] : objc_value_types) {
+                if (bridging_txt0.contains("} " + vt + ";") || bridging_txt0.contains("struct " + vt + " ")) {
+                    opts.c_struct_types.push_back(vt);
+                }
+            }
+            std::sort(opts.c_struct_types.begin(), opts.c_struct_types.end());
+            // Extract top-level C function names declared in bridging_c_decls.hpp so Swift types
+            // sharing a C function name (e.g. `NSInteger Foo(void);` vs `struct Foo`) use elaborated lookup.
+            {
+                std::istringstream bss(bridging_txt0);
+                std::string bl;
+                std::unordered_set<std::string> seen_cf;
+                auto is_idc2 = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+                while (std::getline(bss, bl)) {
+                    if (auto cm_pos = bl.find("//"); cm_pos != std::string::npos) bl.erase(cm_pos);
+                    if (bl.empty() || bl[0] == '#' || bl[0] == '/' || bl[0] == ' ' || bl[0] == '\t') continue;
+                    auto lp = bl.find('(');
+                    if (lp == std::string::npos || lp == 0) continue;
+                    std::size_t e2 = lp;
+                    while (e2 > 0 && bl[e2 - 1] == ' ') --e2;
+                    std::size_t s2 = e2;
+                    while (s2 > 0 && is_idc2(static_cast<unsigned char>(bl[s2 - 1]))) --s2;
+                    if (s2 < e2 && s2 > 0) {
+                        std::string fn = bl.substr(s2, e2 - s2);
+                        if (fn != "typedef" && fn != "struct" && fn != "enum" && fn != "union" && seen_cf.insert(fn).second) {
+                            opts.c_func_names.push_back(fn);
+                            std::string ret_part = bl.substr(0, s2);
+                            for (const char* q : {"extern ", "static ", "inline ", "const ", "__nullable ", "__nonnull ", "_Nullable ", "_Nonnull "}) {
+                                std::size_t qp = 0;
+                                while ((qp = ret_part.find(q, qp)) != std::string::npos) ret_part.erase(qp, std::strlen(q));
+                            }
+                            while (!ret_part.empty() && std::isspace(static_cast<unsigned char>(ret_part.front()))) ret_part.erase(ret_part.begin());
+                            while (!ret_part.empty() && std::isspace(static_cast<unsigned char>(ret_part.back()))) ret_part.pop_back();
+                            if (!ret_part.empty() && ret_part != "void" && !ret_part.contains('(') && !ret_part.contains('{') &&
+                                !ret_part.contains(';') && !ret_part.contains('=') && !ret_part.contains('/')) {
+                                opts.c_func_ret_types.emplace_back(fn, std::move(ret_part));
+                            }
+                            std::string full_proto = bl;
+                            auto find_matching_rp = [](const std::string& s, std::size_t open_pos) -> std::size_t {
+                                int d = 0;
+                                for (std::size_t k = open_pos; k < s.size(); ++k) {
+                                    if (s[k] == '(') ++d;
+                                    else if (s[k] == ')') { if (--d == 0) return k; }
+                                }
+                                return std::string::npos;
+                            };
+                            auto rp = find_matching_rp(full_proto, lp);
+                            while (rp == std::string::npos) {
+                                std::string cont;
+                                if (!std::getline(bss, cont)) break;
+                                if (auto cm2 = cont.find("//"); cm2 != std::string::npos) cont.erase(cm2);
+                                full_proto += " " + cont;
+                                rp = find_matching_rp(full_proto, lp);
+                                if (full_proto.size() > 2048) break;
+                            }
+                            if (rp != std::string::npos && rp > lp + 1) {
+                                std::string plist = full_proto.substr(lp + 1, rp - lp - 1);
+                                if (plist != "void") {
+                                    std::vector<std::string> ptypes;
+                                    std::size_t ps = 0;
+                                    int pd = 0, ad = 0;
+                                    for (std::size_t k = 0; k <= plist.size(); ++k) {
+                                        if (k < plist.size()) {
+                                            if (plist[k] == '(') ++pd;
+                                            else if (plist[k] == ')') --pd;
+                                            else if (plist[k] == '<') ++ad;
+                                            else if (plist[k] == '>') --ad;
+                                        }
+                                        if (k == plist.size() || (plist[k] == ',' && pd == 0 && ad == 0)) {
+                                            std::string p = plist.substr(ps, k - ps);
+                                            while (!p.empty() && std::isspace(static_cast<unsigned char>(p.front()))) p.erase(p.begin());
+                                            while (!p.empty() && std::isspace(static_cast<unsigned char>(p.back()))) p.pop_back();
+                                            if (p.contains("Block<") || p.contains("(^")) ptypes.push_back("");
+                                            else if ((p.contains("char *") || p.contains("char*")) && !p.contains("unichar") && !p.contains("unsigned char") && !p.contains("signed char")) ptypes.push_back("cstr");
+                                            else if (p.contains("::ftlc_objc::id") || p.starts_with("id ") || p == "id" ||
+                                                     p.contains("NSString") || p.contains("void *") || p.contains("void*")) ptypes.push_back("id");
+                                            else if (p.contains('*')) ptypes.push_back("ptr");
+                                            else ptypes.push_back("");
+                                            ps = k + 1;
+                                        }
+                                    }
+                                    if (!ptypes.empty()) opts.c_func_param_types.emplace_back(fn, std::move(ptypes));
+                                }
+                            }
+                        }
+                    }
+                }
+                // Also scan project C headers (e.g. ThirdParty C libraries & Obj-C C helpers) and SDK C headers for:
+                // 1) C functions returning `NSString *` (bridged to Swift `String`)
+                // 2) C function prototypes taking `const char *` or raw buffer pointers (`uint8_t *`, `unsigned char *`)
+                std::vector<std::string> c_scan_headers = all_header_paths;
+                if (sdk_dir && sdk_dir[0] && std::filesystem::exists(sdk_dir)) {
+                    std::error_code ec;
+                    for (auto it = std::filesystem::recursive_directory_iterator(sdk_dir, ec);
+                         !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
+                        if (it->is_regular_file(ec) && it->path().extension() == ".h") {
+                            c_scan_headers.push_back(it->path().string());
+                        }
+                    }
+                }
+                std::unordered_set<std::string> seen_nss_ret;
+                std::unordered_set<std::string> seen_objc_ret;
+                std::unordered_set<std::string> known_objc_cls;
+                for (const auto& op : opts.objc_proxies) {
+                    if (!op.name.empty() && op.name != "NSString" && op.name != "NSObject") known_objc_cls.insert(op.name);
+                }
+                for (const auto& hpath : c_scan_headers) {
+                    if (hpath.ends_with("-Swift.h")) continue;
+                    std::string hsrc;
+                    if (!read_file(hpath.c_str(), hsrc)) continue;
+                    const bool is_sdk_c_hdr = (sdk_dir && sdk_dir[0]) && hpath.starts_with(sdk_dir) && !hsrc.contains("@interface") && !hsrc.contains("@protocol");
+                    const bool is_proj_hdr = !(sdk_dir && sdk_dir[0] && hpath.starts_with(sdk_dir));
+                    const bool has_charp = hsrc.contains("char *") || hsrc.contains("char*") || (is_sdk_c_hdr && (hsrc.contains("uint8_t *") || hsrc.contains("uint8_t*")));
+                    const bool has_nssp = hsrc.contains("NSString *") || hsrc.contains("NSString*");
+                    const bool has_star = is_proj_hdr && hsrc.contains('*');
+                    if (!has_charp && !has_nssp && !has_star) continue;
+                    std::istringstream hss(hsrc);
+                    std::string hl;
+                    while (std::getline(hss, hl)) {
+                        if (hl.empty() || hl[0] == '#' || hl[0] == '/' || hl[0] == '-' || hl[0] == '+' || hl[0] == '@' || hl[0] == ' ' || hl[0] == '\t') continue;
+                        auto lp = hl.find('(');
+                        auto rp = (lp != std::string::npos) ? hl.find(')', lp + 1) : std::string::npos;
+                        if (lp == std::string::npos || rp == std::string::npos || lp == 0) continue;
+                        std::size_t e2 = lp;
+                        while (e2 > 0 && hl[e2 - 1] == ' ') --e2;
+                        std::size_t s2 = e2;
+                        while (s2 > 0 && is_idc2(static_cast<unsigned char>(hl[s2 - 1]))) --s2;
+                        if (s2 >= e2 || s2 == 0) continue;
+                        std::string fn = hl.substr(s2, e2 - s2);
+                        if (fn == "typedef" || fn == "struct" || fn == "enum" || fn == "union" || fn == "if" || fn == "while" || fn == "for" || fn == "switch" || fn == "return") continue;
+                        std::string ret_pfx = hl.substr(0, s2);
+                        if (has_nssp && (ret_pfx.contains("NSString *") || ret_pfx.contains("NSString*")) &&
+                            !ret_pfx.contains("typedef") && !ret_pfx.contains(",") && !ret_pfx.contains("@") &&
+                            seen_nss_ret.insert(fn).second) {
+                            opts.c_func_nsstring_ret.push_back(fn);
+                        } else if (has_star && ret_pfx.contains('*') && !ret_pfx.contains("typedef") && !ret_pfx.contains(",") && !ret_pfx.contains("@")) {
+                            auto sp = ret_pfx.rfind('*');
+                            std::size_t ce = sp;
+                            while (ce > 0 && std::isspace(static_cast<unsigned char>(ret_pfx[ce - 1]))) --ce;
+                            std::size_t cs = ce;
+                            while (cs > 0 && is_idc2(static_cast<unsigned char>(ret_pfx[cs - 1]))) --cs;
+                            if (cs < ce) {
+                                std::string rcls = ret_pfx.substr(cs, ce - cs);
+                                if (known_objc_cls.contains(rcls) && seen_objc_ret.insert(fn).second) {
+                                    opts.c_func_objc_ret.emplace_back(fn, rcls);
+                                }
+                            }
+                        } else if (ret_pfx.contains("id<") && !ret_pfx.contains("typedef") && !ret_pfx.contains(",") && !ret_pfx.contains("@")) {
+                            auto lp_p = ret_pfx.find("id<");
+                            auto rp_p = ret_pfx.find('>', lp_p + 3);
+                            if (rp_p != std::string::npos) {
+                                std::string rproto = ret_pfx.substr(lp_p + 3, rp_p - (lp_p + 3));
+                                std::string clean_p;
+                                for (char ch : rproto) if (is_idc2(static_cast<unsigned char>(ch))) clean_p.push_back(ch);
+                                if (!clean_p.empty() && known_objc_cls.contains(clean_p) && seen_objc_ret.insert(fn).second) {
+                                    opts.c_func_objc_ret.emplace_back(fn, clean_p);
+                                }
+                            }
+                        }
+                        if (!has_charp || (!hl.contains("char *") && !hl.contains("char*") && !(is_sdk_c_hdr && (hl.contains("uint8_t *") || hl.contains("uint8_t*"))))) continue;
+                        if (!seen_cf.insert(fn).second) continue;
+                        std::string plist = hl.substr(lp + 1, rp - lp - 1);
+                        if (plist.contains('(')) continue;
+                        std::vector<std::string> ptypes;
+                        bool has_bridge_ptr = false;
+                        std::size_t ps = 0;
+                        while (ps <= plist.size()) {
+                            auto cm = plist.find(',', ps);
+                            std::string p = (cm == std::string::npos) ? plist.substr(ps) : plist.substr(ps, cm - ps);
+                            if (p.contains("unsigned char *") || p.contains("unsigned char*") || p.contains("uint8_t *") || p.contains("uint8_t*")) {
+                                ptypes.push_back("ptr"); has_bridge_ptr = true;
+                            } else if ((p.contains("char *") || p.contains("char*")) && !p.contains("unichar") && !p.contains("signed char")) {
+                                ptypes.push_back("cstr"); has_bridge_ptr = true;
+                            } else if (p.contains('*')) {
+                                ptypes.push_back("ptr");
+                            } else {
+                                ptypes.push_back("");
+                            }
+                            if (cm == std::string::npos) break;
+                            ps = cm + 1;
+                        }
+                        if (has_bridge_ptr) {
+                            opts.c_func_names.push_back(fn);
+                            opts.c_func_param_types.emplace_back(fn, std::move(ptypes));
+                        }
+                    }
+                }
+                // Extract NSNotificationName and NSString *const globals for Swift bridging
+                std::istringstream nss(bridging_txt0);
+                std::string nl;
+                std::unordered_set<std::string> seen_notif;
+                std::unordered_set<std::string> seen_nssg;
+                while (std::getline(nss, nl)) {
+                    if (nl.starts_with("#define ") && nl.contains("::ftlc_objc::ns_string(")) {
+                        std::size_t ms = 8;
+                        while (ms < nl.size() && nl[ms] == ' ') ++ms;
+                        std::size_t me = ms;
+                        while (me < nl.size() && is_idc2(static_cast<unsigned char>(nl[me]))) ++me;
+                        if (me > ms && (me >= nl.size() || nl[me] != '(')) {
+                            std::string mname = nl.substr(ms, me - ms);
+                            if (seen_nssg.insert(mname).second) opts.objc_nsstring_globals.push_back(mname);
+                        }
+                        continue;
+                    }
+                    if (nl.starts_with("#define ")) {
+                        // Capture Obj-C class alias macros (`#define Alias TargetClass`)
+                        std::size_t ms = 8;
+                        while (ms < nl.size() && nl[ms] == ' ') ++ms;
+                        std::size_t me = ms;
+                        while (me < nl.size() && is_idc2(static_cast<unsigned char>(nl[me]))) ++me;
+                        if (me > ms && me < nl.size() && nl[me] == ' ') {
+                            std::size_t vs = me;
+                            while (vs < nl.size() && nl[vs] == ' ') ++vs;
+                            std::size_t ve = vs;
+                            while (ve < nl.size() && is_idc2(static_cast<unsigned char>(nl[ve]))) ++ve;
+                            std::size_t tail = ve;
+                            while (tail < nl.size() && (nl[tail] == ' ' || nl[tail] == '\r')) ++tail;
+                            if (ve > vs && (tail == nl.size() || (tail + 1 < nl.size() && nl[tail] == '/' && nl[tail + 1] == '/'))) {
+                                std::string alias = nl.substr(ms, me - ms);
+                                std::string target = nl.substr(vs, ve - vs);
+                                if (!alias.empty() && !target.empty() && alias != target &&
+                                    std::isupper(static_cast<unsigned char>(alias[0])) &&
+                                    std::isupper(static_cast<unsigned char>(target[0]))) {
+                                    opts.objc_type_aliases.emplace_back(std::move(alias), std::move(target));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (nl.starts_with("typedef ") && !nl.contains('(') && !nl.contains('{')) {
+                        auto semi = nl.rfind(';');
+                        if (semi != std::string::npos) {
+                            std::size_t ae = semi;
+                            while (ae > 8 && nl[ae - 1] == ' ') --ae;
+                            std::size_t as = ae;
+                            while (as > 8 && is_idc2(static_cast<unsigned char>(nl[as - 1]))) --as;
+                            std::size_t bs = 8;
+                            while (bs < as && nl[bs] == ' ') ++bs;
+                            std::size_t be = bs;
+                            while (be < as && is_idc2(static_cast<unsigned char>(nl[be]))) ++be;
+                            if (ae > as && be > bs && as > be) {
+                                std::string base = nl.substr(bs, be - bs);
+                                std::string alias = nl.substr(as, ae - as);
+                                if (base != alias && base != "struct" && base != "enum" && base != "union" &&
+                                    base != "NS_ENUM" && base != "NS_OPTIONS" && base != "NS_CLOSED_ENUM" &&
+                                    !objc_value_types.contains(alias) && !proxy_map.contains(alias) &&
+                                    std::isupper(static_cast<unsigned char>(alias[0])) &&
+                                    std::isupper(static_cast<unsigned char>(base[0]))) {
+                                    opts.objc_type_aliases.emplace_back(std::move(alias), std::move(base));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (!nl.starts_with("extern ")) continue;
+                    std::string nl_code = nl;
+                    if (auto cm = nl_code.find("//"); cm != std::string::npos) nl_code.resize(cm);
+                    auto semi = nl_code.rfind(';');
+                    if (semi == std::string::npos) continue;
+                    std::size_t e2 = semi;
+                    while (e2 > 0 && nl_code[e2 - 1] == ' ') --e2;
+                    std::size_t s2 = e2;
+                    while (s2 > 0 && is_idc2(static_cast<unsigned char>(nl_code[s2 - 1]))) --s2;
+                    if (s2 >= e2) continue;
+                    std::string nname = nl_code.substr(s2, e2 - s2);
+                    if ((nl_code.contains("NSString *") || nl_code.contains("NSString*") || nl_code.contains("NSNotificationName") ||
+                         (nl_code.contains("::ftlc_objc::id") && nl_code.contains("const "))) &&
+                        !nl_code.contains('(') && seen_nssg.insert(nname).second) {
+                        opts.objc_nsstring_globals.push_back(nname);
+                    }
+                    if (nl.contains("NSNotificationName") ||
+                        (!nl.contains('(') && nname.ends_with("Notification") && nname.size() > 12)) {
+                        if (seen_notif.insert(nname).second) opts.objc_notification_names.push_back(nname);
+                        if (nname.ends_with("Notification") && nname.size() > 12) {
+                            std::string stripped = nname.substr(0, nname.size() - 12);
+                            if (seen_notif.insert(stripped).second) opts.objc_notification_names.push_back(stripped);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also scan all project Obj-C headers for GPB_ENUM / NS_ENUM / NS_OPTIONS so Swift EnumName.caseName resolves cleanly
+        {
+            std::string bridging_txt;
+            if (swift_c_decls && sdk_dir) {
+                read_file((std::string(sdk_dir) + "/" + swift_c_decls).c_str(), bridging_txt);
+            }
+            std::unordered_map<std::string, swift2ftlc::ObjCEnumDef> enum_map;
+            auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+            auto strip_enum_prefix = [](const std::string& ename, const std::string& raw_case) -> std::string {
+                std::string s = raw_case;
+                if (s.starts_with(ename)) {
+                    s = s.substr(ename.size());
+                    if (!s.empty() && s[0] == '_') s = s.substr(1);
+                } else if (s.starts_with("k" + ename)) {
+                    s = s.substr(ename.size() + 1);
+                    if (!s.empty() && s[0] == '_') s = s.substr(1);
+                }
+                if (s.empty()) return raw_case;
+                // Lowercase leading uppercase letter UNLESS it's an acronym (e.g. AI, URL, TTY, RGB, HTML)
+                if (std::isupper(static_cast<unsigned char>(s[0])) &&
+                    (s.size() == 1 || !std::isupper(static_cast<unsigned char>(s[1])))) {
+                    s[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
+                }
+                return s;
+            };
+            // Load Apple SDK enums from sdk_enums.txt (NSUnderlineStyle, NSWindowStyleMask, CGImageAlphaInfo, etc.)
+            if (sdk_dir) {
+                std::string se_txt;
+                if (read_file((std::string(sdk_dir) + "/sdk_enums.txt").c_str(), se_txt)) {
+                    std::size_t p = 0;
+                    while (p < se_txt.size()) {
+                        std::size_t nl = se_txt.find('\n', p);
+                        std::string ln = (nl == std::string::npos) ? se_txt.substr(p) : se_txt.substr(p, nl - p);
+                        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                        auto tab = ln.find('\t');
+                        if (tab != std::string::npos) {
+                            std::string ename = ln.substr(0, tab);
+                            std::string raw_c = ln.substr(tab + 1);
+                            auto& ed = enum_map[ename];
+                            ed.name = ename;
+                            ed.cases.emplace_back(strip_enum_prefix(ename, raw_c), std::move(raw_c));
+                        }
+                        if (nl == std::string::npos) break;
+                        p = nl + 1;
+                    }
+                }
+            }
+            for (const auto& hpath : all_header_paths) {
+                if (hpath.ends_with("-Swift.h")) continue;
+                std::string hsrc;
+                if (!read_file(hpath.c_str(), hsrc)) continue;
+                const bool is_proto_hdr = hpath.ends_with(".pbobjc.h");
+                if (hsrc.contains("NS_EXTENSIBLE_STRING_ENUM") || hsrc.contains("NS_TYPED_EXTENSIBLE_ENUM") || hsrc.contains("NS_TYPED_ENUM")) {
+                    // Scan `typedef NSString *TypeName NS_EXTENSIBLE_STRING_ENUM;` + `extern TypeName ConstName;`
+                    std::unordered_set<std::string> str_enums;
+                    std::size_t q = 0;
+                    while (q < hsrc.size()) {
+                        std::size_t nl = hsrc.find('\n', q);
+                        std::string_view line = (nl == std::string::npos) ? std::string_view(hsrc).substr(q) : std::string_view(hsrc).substr(q, nl - q);
+                        q = (nl == std::string::npos) ? hsrc.size() : nl + 1;
+                        if (line.contains("typedef") && (line.contains("NS_EXTENSIBLE_STRING_ENUM") || line.contains("NS_TYPED_EXTENSIBLE_ENUM") || line.contains("NS_TYPED_ENUM"))) {
+                            std::size_t kwpos = line.find("NS_EXTENSIBLE_STRING_ENUM");
+                            if (kwpos == std::string::npos) kwpos = line.find("NS_TYPED_EXTENSIBLE_ENUM");
+                            if (kwpos == std::string::npos) kwpos = line.find("NS_TYPED_ENUM");
+                            std::size_t ce = kwpos;
+                            while (ce > 0 && std::isspace(static_cast<unsigned char>(line[ce - 1]))) --ce;
+                            std::size_t cs = ce;
+                            while (cs > 0 && (std::isalnum(static_cast<unsigned char>(line[cs - 1])) || line[cs - 1] == '_')) --cs;
+                            if (cs < ce) {
+                                std::string en(line.substr(cs, ce - cs));
+                                str_enums.insert(en);
+                                enum_map[en].name = en;
+                            }
+                        } else if (!str_enums.empty() && line.contains("extern ")) {
+                            for (const auto& en : str_enums) {
+                                auto ep = line.find(en);
+                                if (ep == std::string::npos) continue;
+                                std::size_t p2 = ep + en.size();
+                                if (p2 < line.size() && (std::isalnum(static_cast<unsigned char>(line[p2])) || line[p2] == '_')) continue;
+                                while (p2 < line.size() && (std::isspace(static_cast<unsigned char>(line[p2])) || line[p2] == '*')) ++p2;
+                                // Skip optional `const`
+                                if (line.substr(p2).starts_with("const ")) {
+                                    p2 += 6;
+                                    while (p2 < line.size() && std::isspace(static_cast<unsigned char>(line[p2]))) ++p2;
+                                }
+                                std::size_t cs = p2;
+                                while (p2 < line.size() && (std::isalnum(static_cast<unsigned char>(line[p2])) || line[p2] == '_')) ++p2;
+                                if (p2 > cs) {
+                                    std::string cname(line.substr(cs, p2 - cs));
+                                    std::string pfx = en;
+                                    if (pfx.ends_with("Key") && pfx.size() > 3) pfx = pfx.substr(0, pfx.size() - 3);
+                                    std::string sw_c = cname;
+                                    if (cname.starts_with(en) && cname.size() > en.size()) sw_c = cname.substr(en.size());
+                                    else if (cname.starts_with(pfx) && cname.size() > pfx.size()) sw_c = cname.substr(pfx.size());
+                                    if (!sw_c.empty()) {
+                                        sw_c[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(sw_c[0])));
+                                        enum_map[en].cases.emplace_back(sw_c, cname);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!hsrc.contains("GPB_ENUM(") && !hsrc.contains("NS_ENUM(") && !hsrc.contains("NS_OPTIONS(")) continue;
+                for (const char* kw : {"GPB_ENUM(", "NS_ENUM(", "NS_OPTIONS("}) {
+                    const std::size_t kwlen = std::strlen(kw);
+                    const bool is_gpb = (kw[0] == 'G');
+                    std::size_t q = 0;
+                    while ((q = hsrc.find(kw, q)) != std::string::npos) {
+                        q += kwlen;
+                        std::size_t rp = hsrc.find(')', q);
+                        if (rp == std::string::npos || rp - q > 120) continue;
+                        std::string inside = hsrc.substr(q, rp - q);
+                        std::string ename;
+                        if (is_gpb) {
+                            ename = inside;
+                        } else {
+                            auto cm = inside.find(',');
+                            if (cm == std::string::npos) { q = rp + 1; continue; }
+                            ename = inside.substr(cm + 1);
+                            if (auto cm2 = ename.find(','); cm2 != std::string::npos) ename = ename.substr(0, cm2);
+                        }
+                        while (!ename.empty() && std::isspace(static_cast<unsigned char>(ename.front()))) ename.erase(ename.begin());
+                        while (!ename.empty() && std::isspace(static_cast<unsigned char>(ename.back()))) ename.pop_back();
+                        if (ename.empty() || !std::isalpha(static_cast<unsigned char>(ename[0]))) { q = rp + 1; continue; }
+                        std::size_t lb = hsrc.find('{', rp + 1);
+                        std::size_t sc = hsrc.find(';', rp + 1);
+                        if (lb == std::string::npos || (sc != std::string::npos && sc < lb)) { q = rp + 1; continue; }
+                        int depth = 1;
+                        std::size_t p = lb + 1;
+                        while (p < hsrc.size() && depth > 0) {
+                            if (hsrc[p] == '{') ++depth;
+                            else if (hsrc[p] == '}') --depth;
+                            ++p;
+                        }
+                        if (depth != 0) { q = rp + 1; continue; }
+                        std::string body = hsrc.substr(lb + 1, (p - 1) - lb - 1);
+                        auto& ed = enum_map[ename];
+                        ed.name = ename;
+                        if ((is_gpb || is_proto_hdr) && !bridging_txt.contains(ename)) ed.is_gpb_enum = true;
+                        std::size_t cur = 0;
+                        long long next_v = 0;
+                        while (cur < body.size()) {
+                            // Skip comments & whitespace
+                            while (cur < body.size()) {
+                                if (std::isspace(static_cast<unsigned char>(body[cur])) || body[cur] == ',') { ++cur; continue; }
+                                if (cur + 1 < body.size() && body[cur] == '/' && body[cur + 1] == '/') {
+                                    while (cur < body.size() && body[cur] != '\n') ++cur;
+                                    continue;
+                                }
+                                if (cur + 1 < body.size() && body[cur] == '/' && body[cur + 1] == '*') {
+                                    cur += 2;
+                                    while (cur + 1 < body.size() && !(body[cur] == '*' && body[cur + 1] == '/')) ++cur;
+                                    if (cur + 1 < body.size()) cur += 2;
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (cur >= body.size()) break;
+                            std::size_t comma = cur;
+                            int pd = 0;
+                            while (comma < body.size() && !(body[comma] == ',' && pd == 0)) {
+                                if (body[comma] == '(') ++pd;
+                                else if (body[comma] == ')') --pd;
+                                ++comma;
+                            }
+                            std::string item = body.substr(cur, comma - cur);
+                            cur = (comma < body.size()) ? comma + 1 : body.size();
+                            std::size_t ie = 0;
+                            while (ie < item.size() && is_idc(static_cast<unsigned char>(item[ie]))) ++ie;
+                            if (ie == 0) continue;
+                            std::string raw_c = item.substr(0, ie);
+                            std::string sw_c = strip_enum_prefix(ename, raw_c);
+                            std::string val_s;
+                            if (ed.is_gpb_enum) {
+                                auto eq = item.find('=', ie);
+                                if (eq != std::string::npos) {
+                                    std::string vs = item.substr(eq + 1);
+                                    while (!vs.empty() && std::isspace(static_cast<unsigned char>(vs.front()))) vs.erase(vs.begin());
+                                    if (auto cm_p = vs.find("//"); cm_p != std::string::npos) vs = vs.substr(0, cm_p);
+                                    while (!vs.empty() && std::isspace(static_cast<unsigned char>(vs.back()))) vs.pop_back();
+                                    char* ep = nullptr;
+                                    long long parsed = std::strtoll(vs.c_str(), &ep, 0);
+                                    if (ep && *ep == '\0' && !vs.empty()) {
+                                        next_v = parsed + 1;
+                                        val_s = std::to_string(parsed);
+                                    } else {
+                                        val_s = std::to_string(next_v++);
+                                    }
+                                } else {
+                                    val_s = std::to_string(next_v++);
+                                }
+                            } else {
+                                val_s = raw_c;
+                            }
+                            ed.cases.emplace_back(std::move(sw_c), std::move(val_s));
+                        }
+                        q = p;
+                    }
+                }
+            }
+            opts.objc_enums.reserve(enum_map.size());
+            for (auto& [_, ed] : enum_map) {
+                if (ed.cases.empty()) continue;
+                // Also apply Apple Clang Importer longest-common-prefix stripping (e.g. `PSMTab_LeftTab` -> `leftTab`)
+                if (!ed.is_gpb_enum && ed.cases.size() >= 2) {
+                    std::string lcp = ed.cases[0].second;
+                    for (std::size_t ci = 1; ci < ed.cases.size(); ++ci) {
+                        const std::string& raw = ed.cases[ci].second;
+                        std::size_t k = 0;
+                        while (k < lcp.size() && k < raw.size() && lcp[k] == raw[k]) ++k;
+                        lcp.resize(k);
+                    }
+                    // Trim LCP back to word/underscore boundary
+                    while (!lcp.empty() && lcp.back() != '_' &&
+                           !(lcp.size() >= 2 && std::islower(static_cast<unsigned char>(lcp.back())))) {
+                        lcp.pop_back();
+                    }
+                    if (lcp.size() >= 3) {
+                        std::vector<std::pair<std::string, std::string>> extra;
+                        for (const auto& [sw_c, raw_c] : ed.cases) {
+                            if (raw_c.size() > lcp.size() && raw_c.starts_with(lcp)) {
+                                std::string s = raw_c.substr(lcp.size());
+                                if (!s.empty() && s[0] == '_') s.erase(s.begin());
+                                if (!s.empty() && std::isalpha(static_cast<unsigned char>(s[0]))) {
+                                    if (std::isupper(static_cast<unsigned char>(s[0])) &&
+                                        (s.size() == 1 || !std::isupper(static_cast<unsigned char>(s[1])))) {
+                                        s[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
+                                    }
+                                    if (s != sw_c) extra.emplace_back(std::move(s), raw_c);
+                                }
+                            }
+                        }
+                        for (auto& ex : extra) ed.cases.push_back(std::move(ex));
+                    }
+                }
+                // Always add stripped-prefix aliases for `k...` and shared-word-prefix C enum constants
+                // (even for 1-case C enums, e.g. `kLeafLayoutNode` -> `leafLayoutNode`)
+                // Also apply SE-0005 leading-acronym lowercasing (`URLRegex` -> `urlRegex`).
+                if (!ed.is_gpb_enum) {
+                    auto lc_acro = [](std::string s) -> std::string {
+                        std::size_t run = 0;
+                        while (run < s.size() && std::isupper(static_cast<unsigned char>(s[run]))) ++run;
+                        if (run >= 2) {
+                            std::size_t end = (run < s.size() && std::islower(static_cast<unsigned char>(s[run]))) ? (run - 1) : run;
+                            for (std::size_t k = 0; k < end; ++k) s[k] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[k])));
+                            return s;
+                        }
+                        if (!s.empty() && std::isupper(static_cast<unsigned char>(s[0]))) {
+                            s[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
+                        }
+                        return s;
+                    };
+                    std::vector<std::pair<std::string, std::string>> extra;
+                    for (const auto& [sw_c, raw_c] : ed.cases) {
+                        std::string al = lc_acro(sw_c);
+                        if (!al.empty() && al != sw_c) extra.emplace_back(std::move(al), raw_c);
+                        if (raw_c.size() >= 2 && raw_c[0] == 'k' && std::isupper(static_cast<unsigned char>(raw_c[1]))) {
+                            std::string s = lc_acro(raw_c.substr(1));
+                            if (s != sw_c) extra.emplace_back(std::move(s), raw_c);
+                        }
+                        std::size_t cp = 0;
+                        while (cp < ed.name.size() && cp < raw_c.size() && ed.name[cp] == raw_c[cp]) ++cp;
+                        if (cp >= 2 && cp < raw_c.size() && std::isupper(static_cast<unsigned char>(raw_c[cp]))) {
+                            std::string s = lc_acro(raw_c.substr(cp));
+                            if (!s.empty() && s != sw_c) extra.emplace_back(std::move(s), raw_c);
+                        }
+                    }
+                    for (auto& ex : extra) ed.cases.push_back(std::move(ex));
+                }
+                opts.objc_enums.push_back(std::move(ed));
+            }
+            std::sort(opts.objc_enums.begin(), opts.objc_enums.end(),
+                      [](const auto& a, const auto& b) { return a.name < b.name; });
+        }
+
+        std::filesystem::create_directories(emit_units_dir);
+        auto units = swift2ftlc::lower_to_cpp23_units(parsed_files, opts);
+        const std::string decls_path = std::string(emit_units_dir) + "/swift_decls.hpp";
+        if (!write_file_if_changed(decls_path.c_str(), units.decls_hpp)) {
+            std::fprintf(stderr, "swift2ftlc: cannot write %s\n", decls_path.c_str());
+            return 1;
+        }
+        std::unordered_set<std::string> keep_names;
+        keep_names.reserve(units.unit_cpps.size());
+        for (const auto& [fname, content] : units.unit_cpps) {
+            keep_names.insert(fname);
+            const std::string fpath = std::string(emit_units_dir) + "/" + fname;
+            if (!write_file_if_changed(fpath.c_str(), content)) {
+                std::fprintf(stderr, "swift2ftlc: cannot write %s\n", fpath.c_str());
+                return 1;
+            }
+        }
+        for (const auto& ent : std::filesystem::directory_iterator(emit_units_dir)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".cpp" &&
+                !keep_names.contains(ent.path().filename().string())) {
+                std::error_code ec;
+                std::filesystem::remove(ent.path(), ec);
+            }
+        }
+        std::printf("swift2ftlc units: 1 decls header + %zu .cpp files emitted to %s\n",
+                    units.unit_cpps.size(), emit_units_dir);
+        return 0;
+    }
+
     const std::string cpp = swift2ftlc::lower_to_cpp23(parsed_files, opts);
     if (!write_file(out_path, cpp)) {
         std::fprintf(stderr, "swift2ftlc: cannot write %s\n", out_path);

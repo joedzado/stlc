@@ -20,6 +20,7 @@ constexpr std::uint32_t kLcLazyLoadDylib = 0x20U;
 constexpr std::uint32_t kLcLoadUpwardDylib = 0x80000023U;
 constexpr std::uint32_t kLcCodeSignature = 0x1DU;
 constexpr std::uint32_t kLcDyldInfoOnly = 0x80000022U;
+constexpr std::uint32_t kLcRpath = 0x8000001CU;
 
 constexpr std::uint64_t kSlotPatchedMarker = 0x5041544348454431ULL;  // "PATCHED1"
 
@@ -125,6 +126,12 @@ struct LinkeditDataCommand {
     std::uint32_t cmdsize;
     std::uint32_t dataoff;
     std::uint32_t datasize;
+};
+
+struct RpathCommand {
+    std::uint32_t cmd;
+    std::uint32_t cmdsize;
+    std::uint32_t path_offset;
 };
 
 struct FoundStub {
@@ -393,11 +400,13 @@ int main(int argc, char** argv) {
     bool verbose = false;
     bool do_sign = true;
     const char* entitlements_path = nullptr;
+    std::vector<std::string> req_rpaths;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dry-run") == 0) dry_run = true;
         else if (std::strcmp(argv[i], "--verbose") == 0) verbose = true;
         else if (std::strcmp(argv[i], "--no-sign") == 0) do_sign = false;
         else if (std::strcmp(argv[i], "--entitlements") == 0 && i + 1 < argc) entitlements_path = argv[++i];
+        else if (std::strcmp(argv[i], "--rpath") == 0 && i + 1 < argc) req_rpaths.emplace_back(argv[++i]);
     }
 
     std::vector<std::uint8_t> entitlements;
@@ -435,6 +444,8 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> dylibs;
     std::vector<std::string> new_dylibs;
+    std::vector<std::string> existing_rpaths;
+    std::vector<std::string> new_rpaths;
     std::vector<FoundSlot> slots;
     std::vector<FoundStub> stubs;
     dylibs.reserve(8);
@@ -505,6 +516,13 @@ int main(int argc, char** argv) {
                 const char* np = reinterpret_cast<const char*>(buf.data() + off + dc.name_offset);
                 dylibs.push_back(read_cstr(np, lc.cmdsize - dc.name_offset));
             }
+        } else if (lc.cmd == kLcRpath) {
+            RpathCommand rc{};
+            std::memcpy(&rc, buf.data() + off, sizeof(rc));
+            if (rc.path_offset < lc.cmdsize) {
+                const char* np = reinterpret_cast<const char*>(buf.data() + off + rc.path_offset);
+                existing_rpaths.push_back(read_cstr(np, lc.cmdsize - rc.path_offset));
+            }
         } else if (lc.cmd == kLcDyldInfoOnly) {
             dyld_info_cmd_off = off;
         } else if (lc.cmd == kLcCodeSignature) {
@@ -514,11 +532,20 @@ int main(int argc, char** argv) {
         off += lc.cmdsize;
     }
 
-    if (slots.empty()) {
+    for (const auto& rp : req_rpaths) {
+        bool found = false;
+        for (const auto& erp : existing_rpaths) if (erp == rp) { found = true; break; }
+        if (!found) {
+            existing_rpaths.push_back(rp);
+            new_rpaths.push_back(rp);
+        }
+    }
+
+    if (slots.empty() && new_rpaths.empty()) {
         if (verbose) std::printf("ftlc-bind: no FTLCBIND import slots in %s\n", path);
         return 0;
     }
-    if (dyld_info_cmd_off == 0 || linkedit_cmd_off == 0) {
+    if ((!slots.empty() && dyld_info_cmd_off == 0) || linkedit_cmd_off == 0) {
         std::fprintf(stderr, "ftlc-bind: missing LC_DYLD_INFO_ONLY or __LINKEDIT\n");
         return 1;
     }
@@ -751,42 +778,64 @@ int main(int argc, char** argv) {
         hdr.sizeofcmds += cmdsize;
     }
 
+    // Append new LC_RPATH commands into Mach-O header padding.
+    for (const auto& rp : new_rpaths) {
+        const std::size_t path_bytes = rp.size() + 1;
+        const std::uint32_t cmdsize = static_cast<std::uint32_t>(align_up(sizeof(RpathCommand) + path_bytes, 8));
+        if (cmd_end_off + cmdsize > text_first_fileoff) {
+            std::fprintf(stderr, "ftlc-bind: insufficient header padding for rpath %s\n", rp.c_str());
+            return 1;
+        }
+        RpathCommand rc{};
+        rc.cmd = kLcRpath;
+        rc.cmdsize = cmdsize;
+        rc.path_offset = sizeof(RpathCommand);
+        std::memset(buf.data() + cmd_end_off, 0, cmdsize);
+        std::memcpy(buf.data() + cmd_end_off, &rc, sizeof(rc));
+        std::memcpy(buf.data() + cmd_end_off + sizeof(rc), rp.c_str(), path_bytes);
+        cmd_end_off += cmdsize;
+        hdr.ncmds += 1;
+        hdr.sizeofcmds += cmdsize;
+    }
+
     // Extend dyld bind opcodes.
     DyldInfoCommand di{};
-    std::memcpy(&di, buf.data() + dyld_info_cmd_off, sizeof(di));
-    std::vector<std::uint8_t> new_bind;
-    new_bind.reserve(di.bind_size + slots.size() * 48 + 1);
-    if (di.bind_off > 0 && di.bind_size > 0 && di.bind_off + di.bind_size <= buf.size()) {
-        const std::uint8_t* old_bind = buf.data() + di.bind_off;
-        std::size_t keep = di.bind_size;
-        while (keep > 0 && old_bind[keep - 1] == kBindOpcodeDone) --keep;
-        new_bind.assign(old_bind, old_bind + keep);
-    }
-
-    for (const auto& s : slots) {
-        if (s.dylib_ordinal <= 0x0FU) {
-            new_bind.push_back(static_cast<std::uint8_t>(kBindOpcodeSetDylibOrdinalImm | s.dylib_ordinal));
-        } else {
-            new_bind.push_back(kBindOpcodeSetDylibOrdinalUleb);
-            append_uleb128(new_bind, s.dylib_ordinal);
+    if (!slots.empty()) {
+        std::memcpy(&di, buf.data() + dyld_info_cmd_off, sizeof(di));
+        std::vector<std::uint8_t> new_bind;
+        new_bind.reserve(di.bind_size + slots.size() * 48 + 1);
+        if (di.bind_off > 0 && di.bind_size > 0 && di.bind_off + di.bind_size <= buf.size()) {
+            const std::uint8_t* old_bind = buf.data() + di.bind_off;
+            std::size_t keep = di.bind_size;
+            while (keep > 0 && old_bind[keep - 1] == kBindOpcodeDone) --keep;
+            new_bind.assign(old_bind, old_bind + keep);
         }
-        new_bind.push_back(static_cast<std::uint8_t>(kBindOpcodeSetTypeImm | kBindTypePointer));
-        new_bind.push_back(kBindOpcodeSetSymbolTrailingFlagsImm);
-        new_bind.insert(new_bind.end(), s.symbol.begin(), s.symbol.end());
-        new_bind.push_back(0);
-        new_bind.push_back(static_cast<std::uint8_t>(kBindOpcodeSetSegmentAndOffsetUleb | (s.seg_index & 0x0FU)));
-        append_uleb128(new_bind, s.seg_offset);
-        new_bind.push_back(kBindOpcodeDoBind);
+
+        for (const auto& s : slots) {
+            if (s.dylib_ordinal <= 0x0FU) {
+                new_bind.push_back(static_cast<std::uint8_t>(kBindOpcodeSetDylibOrdinalImm | s.dylib_ordinal));
+            } else {
+                new_bind.push_back(kBindOpcodeSetDylibOrdinalUleb);
+                append_uleb128(new_bind, s.dylib_ordinal);
+            }
+            new_bind.push_back(static_cast<std::uint8_t>(kBindOpcodeSetTypeImm | kBindTypePointer));
+            new_bind.push_back(kBindOpcodeSetSymbolTrailingFlagsImm);
+            new_bind.insert(new_bind.end(), s.symbol.begin(), s.symbol.end());
+            new_bind.push_back(0);
+            new_bind.push_back(static_cast<std::uint8_t>(kBindOpcodeSetSegmentAndOffsetUleb | (s.seg_index & 0x0FU)));
+            append_uleb128(new_bind, s.seg_offset);
+            new_bind.push_back(kBindOpcodeDoBind);
+        }
+        new_bind.push_back(kBindOpcodeDone);
+
+        const std::size_t new_bind_off = static_cast<std::size_t>(align_up(buf.size(), 8));
+        buf.resize(new_bind_off + new_bind.size(), 0);
+        std::memcpy(buf.data() + new_bind_off, new_bind.data(), new_bind.size());
+
+        di.bind_off = static_cast<std::uint32_t>(new_bind_off);
+        di.bind_size = static_cast<std::uint32_t>(new_bind.size());
+        std::memcpy(buf.data() + dyld_info_cmd_off, &di, sizeof(di));
     }
-    new_bind.push_back(kBindOpcodeDone);
-
-    const std::size_t new_bind_off = static_cast<std::size_t>(align_up(buf.size(), 8));
-    buf.resize(new_bind_off + new_bind.size(), 0);
-    std::memcpy(buf.data() + new_bind_off, new_bind.data(), new_bind.size());
-
-    di.bind_off = static_cast<std::uint32_t>(new_bind_off);
-    di.bind_size = static_cast<std::uint32_t>(new_bind.size());
-    std::memcpy(buf.data() + dyld_info_cmd_off, &di, sizeof(di));
 
     // Optionally emit an ad-hoc SHA-256 LC_CODE_SIGNATURE in-process (avoids codesign spawn).
     std::size_t sig_off = 0;

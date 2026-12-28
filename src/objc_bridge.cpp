@@ -208,12 +208,22 @@ bool starts_with_objc_preposition(std::string_view lbl) {
 }
 
 std::string objc_selector_to_swift_name(const std::string& first_part) {
-    // Strip trailing "With<Upper>..." per Apple Obj-C -> Swift selector import rules.
-    const std::size_t pos = first_part.find("With");
-    if (pos != std::string::npos && pos > 0 && pos + 4 < first_part.size() &&
-        std::isupper(static_cast<unsigned char>(first_part[pos + 4]))) {
-        return first_part.substr(0, pos);
+    // Strip trailing preposition suffix per Apple Obj-C -> Swift selector import rules
+    // (e.g. stringForColumn: -> string, initWithFrame: -> init, objectAtIndex: -> object).
+    static constexpr std::string_view kPreps[] = {
+        "With", "For", "From", "Into", "Using", "After", "Before", "Between",
+        "At", "By", "In", "Of", "On", "To", "As"
+    };
+    std::size_t best = std::string::npos;
+    for (std::string_view prep : kPreps) {
+        const std::size_t pos = first_part.find(prep);
+        if (pos != std::string::npos && pos > 0 &&
+            (pos + prep.size() == first_part.size() ||
+             std::isupper(static_cast<unsigned char>(first_part[pos + prep.size()])))) {
+            if (best == std::string::npos || pos < best) best = pos;
+        }
     }
+    if (best != std::string::npos) return first_part.substr(0, best);
     return first_part;
 }
 
@@ -271,34 +281,104 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
 
     while (pos < src.size()) {
         const std::size_t iface_pos = src.find("@interface", pos);
-        if (iface_pos == std::string::npos) break;
-        const std::size_t end_pos = src.find("@end", iface_pos + 10);
-        if (end_pos == std::string::npos) break;
+        const std::size_t proto_pos = src.find("@protocol", pos);
+        const bool is_proto = (proto_pos != std::string::npos &&
+                               (iface_pos == std::string::npos || proto_pos < iface_pos));
+        const std::size_t kw_pos = is_proto ? proto_pos : iface_pos;
+        if (kw_pos == std::string::npos) break;
+        const std::size_t kw_len = is_proto ? 9 : 10;
 
-        std::size_t p = iface_pos + 10;
-        while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+        std::size_t p = kw_pos + kw_len;
+        while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
         std::size_t name_start = p;
-        while (p < end_pos && (std::isalnum(static_cast<unsigned char>(src[p])) || src[p] == '_')) ++p;
+        while (p < src.size() && (std::isalnum(static_cast<unsigned char>(src[p])) || src[p] == '_')) ++p;
         if (p == name_start) {
-            pos = end_pos + 4;
+            pos = kw_pos + kw_len;
             continue;
         }
+        // Skip forward `@protocol Foo, Bar;`
+        {
+            std::size_t p2 = p;
+            while (p2 < src.size() && std::isspace(static_cast<unsigned char>(src[p2]))) ++p2;
+            if (is_proto && p2 < src.size() && (src[p2] == ';' || src[p2] == ',')) {
+                pos = p2 + 1;
+                continue;
+            }
+        }
+        const std::size_t end_pos = src.find("@end", p);
+        if (end_pos == std::string::npos) break;
 
         ObjCInterface iface;
         iface.name = src.substr(name_start, p - name_start);
+        iface.is_protocol = is_proto;
+        if (is_proto) iface.super_name = "NSObject";
 
-        // Optional `: SuperClass`
-        while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+        auto is_hspace = [](char ch) { return ch == ' ' || ch == '\t' || ch == '\r'; };
+        // Optional Obj-C lightweight generics `<...>` on the same header line before `: SuperClass`
+        while (p < end_pos && is_hspace(src[p])) ++p;
+        if (!is_proto && p < end_pos && src[p] == '<') {
+            int ad = 1;
+            ++p;
+            while (p < end_pos && ad > 0) {
+                if (src[p] == '<') ++ad;
+                else if (src[p] == '>') --ad;
+                ++p;
+            }
+        }
+        // Optional `: SuperClass` and `<Proto1, Proto2>` on the header line (never skip across `\n`!)
+        while (p < end_pos && is_hspace(src[p])) ++p;
         if (p < end_pos && src[p] == ':') {
             ++p;
-            while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+            while (p < end_pos && is_hspace(src[p])) ++p;
             std::size_t sup_start = p;
             while (p < end_pos && (std::isalnum(static_cast<unsigned char>(src[p])) || src[p] == '_')) ++p;
             if (p > sup_start) iface.super_name = src.substr(sup_start, p - sup_start);
+            // Skip optional superclass lightweight generics / protocols `<...>` on the same line
+            while (p < end_pos && is_hspace(src[p])) ++p;
+            if (p < end_pos && src[p] == '<') {
+                int ad = 1;
+                std::size_t cur = ++p;
+                while (p < end_pos && ad > 0) {
+                    if (src[p] == '<') ++ad;
+                    else if (src[p] == '>') --ad;
+                    ++p;
+                }
+                std::size_t gt = (ad == 0) ? (p - 1) : p;
+                while (cur < gt) {
+                    while (cur < gt && !(std::isalnum(static_cast<unsigned char>(src[cur])) || src[cur] == '_')) ++cur;
+                    std::size_t ps = cur;
+                    while (cur < gt && (std::isalnum(static_cast<unsigned char>(src[cur])) || src[cur] == '_')) ++cur;
+                    if (cur > ps) iface.protocols.push_back(src.substr(ps, cur - ps));
+                }
+            }
+        } else if (p < end_pos && src[p] == '(') {
+            // Category `@interface Foo (Bar)` — don't overwrite real superclass
+            iface.super_name.clear();
+            auto rp = src.find(')', p);
+            if (rp != std::string::npos && rp < end_pos) p = rp + 1;
+        }
+        while (p < end_pos && is_hspace(src[p])) ++p;
+        if (p < end_pos && src[p] == '<') {
+            int ad = 1;
+            std::size_t cur = ++p;
+            while (p < end_pos && ad > 0) {
+                if (src[p] == '<') ++ad;
+                else if (src[p] == '>') --ad;
+                ++p;
+            }
+            std::size_t gt = (ad == 0) ? (p - 1) : p;
+            while (cur < gt) {
+                while (cur < gt && !(std::isalnum(static_cast<unsigned char>(src[cur])) || src[cur] == '_')) ++cur;
+                std::size_t ps = cur;
+                while (cur < gt && (std::isalnum(static_cast<unsigned char>(src[cur])) || src[cur] == '_')) ++cur;
+                if (cur > ps) iface.protocols.push_back(src.substr(ps, cur - ps));
+            }
         }
 
-        // Skip rest of header line / ivar block
+        // Skip remainder of the `@interface` header line (and optional ivar block `{ ... }`) without eating the next line
         while (p < end_pos && src[p] != '\n' && src[p] != '{') ++p;
+        if (p < end_pos && src[p] == '\n') ++p;
+        while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
         if (p < end_pos && src[p] == '{') {
             int depth = 1;
             ++p;
@@ -315,8 +395,12 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
             if (p >= end_pos) break;
             if (src.compare(p, 9, "@property") == 0) {
                 p += 9;
+                bool is_ro = false;
+                bool is_cls_prop = false;
+                std::string gsel;
                 while (p < end_pos && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
                 if (p < end_pos && src[p] == '(') {
+                    const std::size_t ao = p;
                     int depth = 1;
                     ++p;
                     while (p < end_pos && depth > 0) {
@@ -324,16 +408,68 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
                         else if (src[p] == ')') --depth;
                         ++p;
                     }
+                    std::string attrs = src.substr(ao + 1, (p - 1) - ao - 1);
+                    if (attrs.contains("readonly")) is_ro = true;
+                    if (attrs.contains("class")) is_cls_prop = true;
+                    if (auto gp = attrs.find("getter="); gp != std::string::npos) {
+                        std::size_t gs = gp + 7;
+                        while (gs < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[gs]))) ++gs;
+                        std::size_t ge = gs;
+                        while (ge < attrs.size() && (std::isalnum(static_cast<unsigned char>(attrs[ge])) || attrs[ge] == '_')) ++ge;
+                        if (ge > gs) gsel = attrs.substr(gs, ge - gs);
+                    }
                 }
                 const std::size_t semi = src.find(';', p);
                 if (semi == std::string::npos || semi > end_pos) break;
                 std::string decl = trim(std::string_view(src).substr(p, semi - p));
-                // Strip trailing macros like GPB_DEPRECATED_MSG(...), NS_SWIFT_NAME(...), __attribute__((...))
+                // Handle Obj-C block properties: `RetType (^propName)(Args...)`
+                if (const std::size_t blk = decl.find("(^"); blk != std::string::npos) {
+                    std::size_t bp = blk + 2;
+                    while (bp < decl.size() && (std::isspace(static_cast<unsigned char>(decl[bp])) || decl[bp] == '*')) ++bp;
+                    // Skip nullability qualifier inside `(^ _Nullable name)`
+                    auto skip_qual = [&](std::size_t& q) {
+                        while (q < decl.size()) {
+                            std::size_t qs = q;
+                            while (q < decl.size() && (std::isalnum(static_cast<unsigned char>(decl[q])) || decl[q] == '_')) ++q;
+                            std::string_view tok = std::string_view(decl).substr(qs, q - qs);
+                            if (tok == "_Nullable" || tok == "_Nonnull" || tok == "__nullable" || tok == "__nonnull" ||
+                                tok == "nullable" || tok == "nonnull" || tok == "_Null_unspecified") {
+                                while (q < decl.size() && std::isspace(static_cast<unsigned char>(decl[q]))) ++q;
+                            } else {
+                                q = qs;
+                                break;
+                            }
+                        }
+                    };
+                    skip_qual(bp);
+                    std::size_t bstart = bp;
+                    while (bp < decl.size() && (std::isalnum(static_cast<unsigned char>(decl[bp])) || decl[bp] == '_')) ++bp;
+                    if (bp > bstart) {
+                        std::string pname = decl.substr(bstart, bp - bstart);
+                        bool dup = false;
+                        for (const auto& ep : iface.properties) {
+                            if (ep.name == pname) { dup = true; break; }
+                        }
+                        if (!dup && pname != "raw") {
+                            iface.properties.push_back(ObjCProperty{"id", std::move(pname), std::move(gsel), is_ro, is_cls_prop});
+                        }
+                    }
+                    p = semi + 1;
+                    continue;
+                }
+                // Strip trailing macros like GPB_DEPRECATED_MSG(...), NS_SWIFT_NAME(...), NS_RETURNS_*, __attribute__((...))
                 if (const std::size_t lp = decl.find('('); lp != std::string::npos) {
                     std::size_t cut = lp;
                     while (cut > 0 && std::isspace(static_cast<unsigned char>(decl[cut - 1]))) --cut;
                     while (cut > 0 && (std::isalnum(static_cast<unsigned char>(decl[cut - 1])) || decl[cut - 1] == '_')) --cut;
                     decl = trim(std::string_view(decl).substr(0, cut));
+                }
+                for (const char* mac : {"NS_RETURNS_", "CF_RETURNS_", "API_", "NS_AVAILABLE", "NS_DEPRECATED",
+                                        "NS_UNAVAILABLE", "NS_SWIFT_", "NS_DESIGNATED_", "__attribute__",
+                                        "NS_FORMAT_", "NS_REQUIRES_", "NS_NOESCAPE", "GPB_"}) {
+                    if (auto mp = decl.find(mac); mp != std::string::npos) {
+                        decl = trim(std::string_view(decl).substr(0, mp));
+                    }
                 }
                 // Extract last identifier as property name
                 std::size_t end_id = decl.size();
@@ -350,7 +486,7 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
                         if (ep.name == pname) { dup = true; break; }
                     }
                     if (!dup && pname != "raw") {
-                        iface.properties.push_back(ObjCProperty{std::move(ptype), std::move(pname)});
+                        iface.properties.push_back(ObjCProperty{std::move(ptype), std::move(pname), std::move(gsel), is_ro, is_cls_prop});
                     }
                 }
                 p = semi + 1;
@@ -424,7 +560,21 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
             }
 
             if (!m.selector.empty()) {
-                m.swift_name = objc_selector_to_swift_name(first_part);
+                // SE-0005 preposition stripping ONLY applies to selectors taking arguments (`:` present), NEVER 0-arg selectors!
+                m.swift_name = m.selector.contains(':') ? objc_selector_to_swift_name(first_part) : first_part;
+                std::string swift_override;
+                if (auto snp = src.find("NS_SWIFT_NAME(", p); snp != std::string::npos && snp < semi) {
+                    std::size_t s0 = snp + 14;
+                    while (s0 < semi && std::isspace(static_cast<unsigned char>(src[s0]))) ++s0;
+                    std::size_t s1 = s0;
+                    while (s1 < semi && (std::isalnum(static_cast<unsigned char>(src[s1])) || src[s1] == '_')) ++s1;
+                    if (s1 > s0) swift_override = src.substr(s0, s1 - s0);
+                }
+                if (!swift_override.empty() && swift_override != m.swift_name) {
+                    ObjCMethod m2 = m;
+                    m2.swift_name = std::move(swift_override);
+                    iface.methods.push_back(std::move(m2));
+                }
                 iface.methods.push_back(std::move(m));
             }
             p = semi + 1;
