@@ -1,6 +1,6 @@
 # stlc — Swifter-Than-Light Compiler
 
-Experimental Swift (`swift2ftlc`) and Objective-C/Objective-C++ (`objc2ftlc`) frontends, C++23 Swift runtime (`swift_rt.hpp`), Apple framework headers (`include/fw/`), and Mach-O dyld binder/signer (`ftlc-bind`) built on top of [FTLC](https://rysana.com/ftlc) (`0.4.26`, `a64-macos`) with zero `swiftc` and zero Clang.
+Experimental Swift (`swift2ftlc`) and Objective-C/Objective-C++ (`objc2ftlc`) frontends, C++23 Swift runtime (`swift_rt.hpp`), Apple framework headers (`include/fw/`), and Mach-O dyld binder/signer (`ftlc-bind`) built on top of [FTLC](https://rysana.com/ftlc) (`0.5.0`, `a64-macos`) with zero `swiftc` and zero Clang.
 
 ## Architecture
 
@@ -14,7 +14,7 @@ swift2ftlc            objc2ftlc      multi-core Swift + Obj-C/Obj-C++ frontends 
 swift_rt.hpp         ftlc_objc.hpp   Swift stdlib (-DSWIFTRT_PURE_STDLIB) + libobjc / include/fw/*
    └──────────┬───────────┘
               ▼
-         ftlc 0.4.26                 native arm64 Mach-O codegen
+         ftlc 0.5.0                  native arm64 Mach-O codegen
               │
               ▼
           ftlc-bind                  Apple frameworks (LC_LOAD_DYLIB / dyld) + ad-hoc codesign + entitlements
@@ -38,7 +38,7 @@ swift_rt.hpp         ftlc_objc.hpp   Swift stdlib (-DSWIFTRT_PURE_STDLIB) + libo
 
 ## Build
 
-Requires `ftlc` (`0.4.26+`, `a64-macos`) on `PATH`:
+Requires `ftlc` (`0.5.0+`, `a64-macos`) on `PATH`:
 
 ```sh
 make -j
