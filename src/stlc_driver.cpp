@@ -1150,7 +1150,7 @@ int main(int argc, char** argv) {
         }
 
         std::vector<std::pair<fs::path, fs::path>> sw_jobs;
-        const int eff_shards = no_link ? num_shards : 1;
+        const int eff_shards = (no_link || unit_files.size() >= 64) ? num_shards : 1;
         if (eff_shards > 0 && static_cast<std::size_t>(eff_shards) < unit_files.size()) {
             const fs::path shard_dir = obj_swift_dir / "_shards";
             fs::create_directories(shard_dir);

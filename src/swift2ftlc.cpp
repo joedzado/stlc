@@ -876,6 +876,8 @@ int main(int argc, char** argv) {
                 used_sdk_cls.insert("NSValidatedUserInterfaceItem");
                 used_sdk_cls.insert("CAMediaTiming");
                 used_sdk_cls.insert("NSSplitViewDelegate");
+                if (used_sdk_cls.contains("UNUserNotificationCenter")) used_sdk_cls.insert("UNNotificationSettings");
+                if (used_sdk_cls.contains("CAMetalLayer") || used_sdk_cls.contains("MTKView")) used_sdk_cls.insert("CAMetalDrawable");
                 // Transitive superclass closure
                 std::vector<std::string> wl(used_sdk_cls.begin(), used_sdk_cls.end());
                 for (std::size_t wi = 0; wi < wl.size(); ++wi) {

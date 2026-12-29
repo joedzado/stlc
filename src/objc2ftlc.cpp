@@ -6412,6 +6412,32 @@ struct Transpiler {
         }
         if (k == TokKind::Ident) {
             std::string_view s = text(i);
+            // In `--swift-c-decls` mode, anonymize non-self-referential `typedef struct/union Tag { ... } Tag;`
+            // so rewritten Obj-C pointer fields (`::ftlc_objc::id`) never trigger tag ODR mismatches against Obj-C TUs.
+            if (!parse_only && swift_c_decls && s == "typedef" && i + 3 < limit &&
+                toks[i + 1].kind == TokKind::Ident && (text(i + 1) == "union" || text(i + 1) == "struct") &&
+                toks[i + 2].kind == TokKind::Ident && toks[i + 3].kind == TokKind::LBrace) {
+                std::size_t close = find_matching(i + 3);
+                if (close + 2 < limit && toks[close + 1].kind == TokKind::Ident &&
+                    text(close + 1) == text(i + 2) && toks[close + 2].kind == TokKind::Semi) {
+                    bool self_ref = false;
+                    for (std::size_t k2 = i + 4; k2 < close; ++k2) {
+                        if (toks[k2].kind == TokKind::Ident && text(k2) == text(i + 2)) { self_ref = true; break; }
+                    }
+                    if (!self_ref) {
+                        typedef_names.insert(std::string(text(close + 1)));
+                        out += "typedef ";
+                        out += text(i + 1);
+                        out += " {";
+                        lower_range(i + 4, close, out, false);
+                        out += trivia(close);
+                        out += "} ";
+                        out += text(close + 1);
+                        out += ';';
+                        return close + 3;
+                    }
+                }
+            }
             // In `--swift-c-decls` mode, skip `typedef ObjCClass [<...>] Alias;` (Swift emits real Obj-C proxy structs instead)
             if (!parse_only && swift_c_decls && s == "typedef" && i + 2 < limit &&
                 toks[i + 1].kind == TokKind::Ident && is_known_objc_class(text(i + 1))) {

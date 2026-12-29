@@ -1423,6 +1423,25 @@ int main(int argc, char** argv) {
                 if (proj_idents.contains(ec)) {
                     kept_ec_set.insert(ec);
                     ec_work.push_back(ec);
+                    continue;
+                }
+                static constexpr std::string_view kFwPfxs[] = {
+                    "NS", "UI", "CG", "CF", "CA", "CT", "CI", "WK", "MK", "AV", "UT", "UN", "SC", "IO", "LA",
+                    "Sec", "kCF", "kCG", "kCA", "kCT", "kCV", "kCM", "kSec", "kAudio"
+                };
+                for (std::string_view pfx : kFwPfxs) {
+                    if (ec.size() > pfx.size() + 2 && ec.starts_with(pfx) &&
+                        std::isupper(static_cast<unsigned char>(ec[pfx.size()]))) {
+                        std::string sw = ec.substr(pfx.size());
+                        if (sw.size() == 1 || !std::isupper(static_cast<unsigned char>(sw[1]))) {
+                            sw[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(sw[0])));
+                        }
+                        if (proj_dot_idents.contains(sw) || proj_idents.contains(sw)) {
+                            kept_ec_set.insert(ec);
+                            ec_work.push_back(ec);
+                            break;
+                        }
+                    }
                 }
             }
             if (!proj_dot_idents.empty()) {

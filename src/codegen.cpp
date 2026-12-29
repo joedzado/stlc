@@ -9591,6 +9591,7 @@ struct Codegen {
                     for (const auto& pr : oif->properties) {
                         if (pr.is_class || pr.name.empty() || !proto_names.insert(pr.name).second) continue;
                         std::string cn = sanitize_ident(pr.name);
+                        if (!used_proxy_idents.empty() && !used_proxy_idents.contains(cn)) continue;
                         type_emitted_props[mt.name].insert(cn);
                         indent(); out += "swiftrt::Any " + cn + "() const { return swiftrt::Any{}; }\n";
                         indent(); out += "template <typename _SwV> void set_" + cn + "(const _SwV&) const {}\n";
@@ -9599,6 +9600,7 @@ struct Codegen {
                         if (om.is_class || om.swift_name.empty() || om.selector.starts_with("init") ||
                             !proto_names.insert(om.swift_name).second) continue;
                         std::string cn = sanitize_ident(om.swift_name);
+                        if (!used_proxy_idents.empty() && !used_proxy_idents.contains(cn)) continue;
                         type_emitted_methods[mt.name].insert(cn);
                         indent();
                         out += "template <typename... _PArgs> swiftrt::Any " + cn + "(_PArgs&&...) const { return swiftrt::Any{}; }\n";
@@ -12953,7 +12955,7 @@ struct Codegen {
                      "shared", "default", "default_", "main", "standard", "current", "alloc", "new",
                      "new_", "stringValue", "intValue", "int32Value", "int64Value", "uintValue",
                      "boolValue", "doubleValue", "floatValue", "subviews", "convert", "screens",
-                     "identifier", "bitmapData", "preferredLanguages"}) {
+                     "identifier", "bitmapData", "preferredLanguages", "selectItemWithTag"}) {
                 used_proxy_idents.insert(ci);
             }
             for (const char* cc : {
@@ -13193,6 +13195,8 @@ struct Codegen {
                 if (cur_cn.size() > 8 && cur_cn.ends_with("Protocol")) {
                     push_cls(cur_cn.substr(0, cur_cn.size() - 8));
                 }
+                if (cur_cn == "UNUserNotificationCenter") push_cls("UNNotificationSettings");
+                else if (cur_cn == "CAMetalLayer" || cur_cn == "MTKView") push_cls("CAMetalDrawable");
                 auto it = objc_iface_map.find(cur_cn);
                 if (it == objc_iface_map.end() || !it->second) continue;
                 const ObjCInterface& ifc = *it->second;
@@ -13201,10 +13205,21 @@ struct Codegen {
                 auto scan_ret_cls = [&](std::string_view rt) {
                     std::size_t i = 0;
                     while (i < rt.size()) {
-                        if (std::isupper(static_cast<unsigned char>(rt[i]))) {
+                        const unsigned char ch = static_cast<unsigned char>(rt[i]);
+                        if (std::isalpha(ch) || ch == '_') {
                             std::size_t s = i++;
                             while (i < rt.size() && (std::isalnum(static_cast<unsigned char>(rt[i])) || rt[i] == '_')) ++i;
-                            push_cls(std::string(rt.substr(s, i - s)));
+                            std::string_view tok = rt.substr(s, i - s);
+                            if (tok.size() >= 3 && tok != "const" && tok != "void" && tok != "nullable" &&
+                                tok != "nonnull" && tok != "_Nullable" && tok != "_Nonnull") {
+                                if (!used_proxy_idents.contains(tok)) used_proxy_idents.emplace(tok);
+                                if (known_proxy_names.contains(tok)) {
+                                    push_cls(std::string(tok));
+                                } else {
+                                    std::string tok_s(tok);
+                                    if (alias_map.contains(tok_s)) push_cls(tok_s);
+                                }
+                            }
                         } else {
                             ++i;
                         }
@@ -14736,12 +14751,16 @@ struct Codegen {
             // Collect all bare leading-dot identifiers (`.foo`) and emit C++23 contextual-type dot proxies
             {
                 std::set<std::string> dots;
+                std::unordered_set<std::string> called_dots = {"init", "some", "allocate"};
                 std::function<void(const Stmt*)> scan_st_fn;
                 std::function<void(const Decl*)> scan_decl_fn;
                 auto scan_ex = [&](const Expr* ex, auto& self) -> void {
                     if (!ex) return;
                     if (ex->kind == Expr::Kind::Member && !ex->lhs && !ex->text.empty()) {
                         dots.insert(sanitize_ident(ex->text));
+                    } else if (ex->kind == Expr::Kind::Call &&
+                               ex->lhs && ex->lhs->kind == Expr::Kind::Member && !ex->lhs->lhs && !ex->lhs->text.empty()) {
+                        called_dots.insert(sanitize_ident(ex->lhs->text));
                     }
                     self(ex->lhs.get(), self);
                     self(ex->rhs.get(), self);
@@ -14848,7 +14867,14 @@ struct Codegen {
                            "template <typename _L, typename _R> requires (!requires { typename std::decay_t<_L>::_is_ftlc_dot; } && requires { typename std::decay_t<_R>::_is_ftlc_dot; } && requires(const _L& l, const _R& r) { l || static_cast<_L>(r); })\n"
                            "auto operator||(const _L& l, const _R& r) { return l || static_cast<_L>(r); }\n"
                            "template <typename _L, typename _R> requires (requires { typename std::decay_t<_L>::_is_ftlc_dot; } && !requires { typename std::decay_t<_R>::_is_ftlc_dot; } && requires(const _L& l, const _R& r) { static_cast<_R>(l) || r; })\n"
-                           "auto operator||(const _L& l, const _R& r) { return static_cast<_R>(l) || r; }\n";
+                           "auto operator||(const _L& l, const _R& r) { return static_cast<_R>(l) || r; }\n"
+                           "template <typename _D, typename _N> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && std::is_arithmetic_v<_N>) double operator+(_D, _N _n) { return static_cast<double>(_n); }\n"
+                           "template <typename _D, typename _N> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && std::is_arithmetic_v<_N>) double operator-(_D, _N _n) { return -static_cast<double>(_n); }\n"
+                           "template <typename _L, typename _D> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && !requires { typename std::decay_t<_L>::_is_ftlc_dot; }) bool operator!=(const _L& l, _D d) { return !(l == d); }\n"
+                           "template <typename _D, typename _R> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && !requires { typename std::decay_t<_R>::_is_ftlc_dot; }) bool operator==(_D d, const _R& r) { return r == d; }\n"
+                           "template <typename _D, typename _R> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && !requires { typename std::decay_t<_R>::_is_ftlc_dot; }) bool operator!=(_D d, const _R& r) { return !(r == d); }\n"
+                           "template <typename _D1, typename _D2> requires (requires { typename std::decay_t<_D1>::_is_ftlc_dot; } && requires { typename std::decay_t<_D2>::_is_ftlc_dot; }) constexpr bool operator==(_D1, _D2) { return std::is_same_v<std::decay_t<_D1>, std::decay_t<_D2>>; }\n"
+                           "template <typename _D1, typename _D2> requires (requires { typename std::decay_t<_D1>::_is_ftlc_dot; } && requires { typename std::decay_t<_D2>::_is_ftlc_dot; }) constexpr bool operator!=(_D1, _D2) { return !std::is_same_v<std::decay_t<_D1>, std::decay_t<_D2>>; }\n";
                     std::unordered_map<std::string, std::string> dot_c_int_enum;
                     {
                         std::unordered_set<std::string> dots_fast(dots.begin(), dots.end());
@@ -14887,59 +14913,56 @@ struct Codegen {
                                "  template <typename _T> requires requires { _T::_static_" + dn + "(); } operator std::optional<_T>() const { return _T::_static_" + dn + "(); }\n"
                                "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && requires { _T::_static_" + dn + "; }) operator std::optional<_T>() const { return _T::_static_" + dn + "; }\n"
                                "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_ok + ") operator std::optional<_T>() const { return _T::" + dn + "; }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_fn + ") operator std::optional<_T>() const { return _T::" + dn + "(); }\n"
-                               + (dn == "none"
-                                      ? std::string("  template <typename _T> requires (!requires { _T::none; } && !requires { _T::none(); }) operator std::optional<_T>() const { return std::nullopt; }\n")
-                                      : (dn == "infinity"
-                                             ? std::string("  constexpr double operator-() const { return -std::numeric_limits<double>::infinity(); }\n")
-                                             : std::string()))
-                               + "  template <typename _I> requires (((std::is_integral_v<_I> && !std::is_same_v<_I, bool>) || std::is_enum_v<_I> || std::is_floating_point_v<_I>) && !requires { _I::" + dn + "; }) operator _I() const { "
-                               + (dc_expr.empty()
-                                      ? std::string("return static_cast<_I>(0);")
-                                      : ("if constexpr (std::is_floating_point_v<_I>) return static_cast<_I>(0); else return static_cast<_I>(" + dc_expr + ");"))
-                               + " }\n"
-                           "  template <typename _N> requires std::is_arithmetic_v<_N> friend double operator+(_d_" + dn + ", _N _n) { return static_cast<double>(_n); }\n"
-                           "  template <typename _N> requires std::is_arithmetic_v<_N> friend double operator-(_d_" + dn + ", _N _n) { return -static_cast<double>(_n); }\n"
-                               "  template <typename _L> friend bool operator==(const _L& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l._ftlc_enum_tag; }) return l._ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { l == _L::" + dn + "; }) return l == _L::" + dn + ";"
-                               + (dc_expr.empty()
-                                      ? std::string()
-                                      : (" else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l == static_cast<_L>(" + dc_expr + ");"))
-                               + " else return false; }\n"
-                               "  template <typename _L> friend bool operator!=(const _L& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n"
-                               "  template <typename _R> requires (!requires { typename std::decay_t<_R>::_is_ftlc_dot; }) friend bool operator==(_d_" + dn + ", const _R& r) { return r == _d_" + dn + "{}; }\n"
-                               "  template <typename _R> requires (!requires { typename std::decay_t<_R>::_is_ftlc_dot; }) friend bool operator!=(_d_" + dn + ", const _R& r) { return !(r == _d_" + dn + "{}); }\n"
-                               "  template <typename _L> friend bool operator==(const std::optional<_L>& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l->_ftlc_enum_tag; }) return l.has_value() && l->_ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { *l == _L::" + dn + "; }) return l.has_value() && *l == _L::" + dn + ";"
-                               + (dc_expr.empty()
-                                      ? std::string()
-                                      : (" else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l.has_value() && *l == static_cast<_L>(" + dc_expr + ");"))
-                               + " else return false; }\n"
-                               "  template <typename _L> friend bool operator!=(const std::optional<_L>& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n"
-                               "  template <typename... _As> struct _C {\n"
-                               "    using _is_ftlc_dot = void;\n"
-                               "    std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...> a;\n"
-                               "    explicit operator bool() const { return true; }\n"
-                               + (dn == "init"
-                                      ? std::string("    template <typename _T> requires (!requires { typename _T::_is_swiftrt_fn; } && !swiftrt::is_optional_v<_T> && (!requires { typename _T::_is_cg_rect; } || sizeof...(_As) != 1) && (requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T{x...}; } || (!std::is_base_of_v<::ftlc_bridge::ObjCObject, _T> && requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T(x...); })))\n"
-                                                    "    operator _T() const { return std::apply([](const auto&... x) { if constexpr (requires { _T(x...); }) return _T(x...); else return _T{x...}; }, a); }\n")
-                                      : (dn == "some"
-                                             ? std::string("    template <typename _T> requires (sizeof...(_As) == 1 && std::is_convertible_v<std::tuple_element_t<0, std::tuple<std::decay_t<_As>...>>, _T>)\n"
-                                                           "    operator std::optional<_T>() const { return std::optional<_T>(std::get<0>(a)); }\n"
-                                                           "    template <typename _T> requires (sizeof...(_As) == 1 && std::is_same_v<std::decay_t<std::tuple_element_t<0, std::tuple<std::decay_t<_As>...>>>, std::optional<_T>>)\n"
-                                                           "    operator std::optional<_T>() const { return std::get<0>(a); }\n"
-                                                           "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { _T::some(x...); }\n"
-                                                           "    operator _T() const { return std::apply([](const auto&... x) { return _T::some(x...); }, a); }\n")
-                                             : (dn == "allocate"
-                                                    ? std::string("    template <typename _T> requires (sizeof...(_As) == 1)\n"
-                                                                  "    operator _T*() const { return static_cast<_T*>(std::calloc(static_cast<std::size_t>(std::get<0>(a)), sizeof(_T))); }\n"
-                                                                  "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { _T::allocate(x...); }\n"
-                                                                  "    operator _T() const { return std::apply([](const auto&... x) { return _T::allocate(x...); }, a); }\n")
-                                                    : std::string("    template <typename _T> requires requires(const std::decay_t<_As>&... x) { _T::" + dn + "(x...); }\n"
-                                                                  "    operator _T() const { return std::apply([](const auto&... x) { return _T::" + dn + "(x...); }, a); }\n"
-                                                                  "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { { _T::" + dn + "(x...) } -> std::same_as<std::optional<_T>>; }\n"
-                                                                  "    operator std::optional<_T>() const { return std::apply([](const auto&... x) { return _T::" + dn + "(x...); }, a); }\n"))))
-                               + "  };\n"
-                               "  template <typename... _As> _C<_As...> operator()(_As&&... xs) const { return _C<_As...>{std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...>(std::forward<_As>(xs)...)}; }\n"
-                               "};\n";
+                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_fn + ") operator std::optional<_T>() const { return _T::" + dn + "(); }\n";
+                        if (dn == "none") {
+                            out += "  template <typename _T> requires (!requires { _T::none; } && !requires { _T::none(); }) operator std::optional<_T>() const { return std::nullopt; }\n";
+                        } else if (dn == "infinity") {
+                            out += "  constexpr double operator-() const { return -std::numeric_limits<double>::infinity(); }\n";
+                        }
+                        out += "  template <typename _I> requires (((std::is_integral_v<_I> && !std::is_same_v<_I, bool>) || std::is_enum_v<_I> || std::is_floating_point_v<_I>) && !requires { _I::" + dn + "; }) operator _I() const { ";
+                        if (dc_expr.empty()) {
+                            out += "return static_cast<_I>(0); }\n";
+                        } else {
+                            out += "if constexpr (std::is_floating_point_v<_I>) return static_cast<_I>(0); else return static_cast<_I>(" + dc_expr + "); }\n";
+                        }
+                        out += "  template <typename _L> requires (!requires { typename std::decay_t<_L>::_is_ftlc_dot; }) friend bool operator==(const _L& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l._ftlc_enum_tag; }) return l._ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { l == _L::" + dn + "; }) return l == _L::" + dn + ";";
+                        if (!dc_expr.empty()) {
+                            out += " else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l == static_cast<_L>(" + dc_expr + ");";
+                        }
+                        out += " else return false; }\n"
+                               "  template <typename _L> friend bool operator==(const std::optional<_L>& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l->_ftlc_enum_tag; }) return l.has_value() && l->_ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { *l == _L::" + dn + "; }) return l.has_value() && *l == _L::" + dn + ";";
+                        if (!dc_expr.empty()) {
+                            out += " else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l.has_value() && *l == static_cast<_L>(" + dc_expr + ");";
+                        }
+                        out += " else return false; }\n";
+                        if (called_dots.contains(dn)) {
+                            out += "  template <typename... _As> struct _C {\n"
+                                   "    using _is_ftlc_dot = void;\n"
+                                   "    std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...> a;\n"
+                                   "    explicit operator bool() const { return true; }\n"
+                                   + (dn == "init"
+                                          ? std::string("    template <typename _T> requires (!requires { typename _T::_is_swiftrt_fn; } && !swiftrt::is_optional_v<_T> && (!requires { typename _T::_is_cg_rect; } || sizeof...(_As) != 1) && (requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T{x...}; } || (!std::is_base_of_v<::ftlc_bridge::ObjCObject, _T> && requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T(x...); })))\n"
+                                                        "    operator _T() const { return std::apply([](const auto&... x) { if constexpr (requires { _T(x...); }) return _T(x...); else return _T{x...}; }, a); }\n")
+                                          : (dn == "some"
+                                                 ? std::string("    template <typename _T> requires (sizeof...(_As) == 1 && std::is_convertible_v<std::tuple_element_t<0, std::tuple<std::decay_t<_As>...>>, _T>)\n"
+                                                               "    operator std::optional<_T>() const { return std::optional<_T>(std::get<0>(a)); }\n"
+                                                               "    template <typename _T> requires (sizeof...(_As) == 1 && std::is_same_v<std::decay_t<std::tuple_element_t<0, std::tuple<std::decay_t<_As>...>>>, std::optional<_T>>)\n"
+                                                               "    operator std::optional<_T>() const { return std::get<0>(a); }\n"
+                                                               "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { _T::some(x...); }\n"
+                                                               "    operator _T() const { return std::apply([](const auto&... x) { return _T::some(x...); }, a); }\n")
+                                                 : (dn == "allocate"
+                                                        ? std::string("    template <typename _T> requires (sizeof...(_As) == 1)\n"
+                                                                      "    operator _T*() const { return static_cast<_T*>(std::calloc(static_cast<std::size_t>(std::get<0>(a)), sizeof(_T))); }\n"
+                                                                      "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { _T::allocate(x...); }\n"
+                                                                      "    operator _T() const { return std::apply([](const auto&... x) { return _T::allocate(x...); }, a); }\n")
+                                                        : std::string("    template <typename _T> requires requires(const std::decay_t<_As>&... x) { _T::" + dn + "(x...); }\n"
+                                                                      "    operator _T() const { return std::apply([](const auto&... x) { return _T::" + dn + "(x...); }, a); }\n"
+                                                                      "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { { _T::" + dn + "(x...) } -> std::same_as<std::optional<_T>>; }\n"
+                                                                      "    operator std::optional<_T>() const { return std::apply([](const auto&... x) { return _T::" + dn + "(x...); }, a); }\n"))))
+                                   + "  };\n"
+                                   "  template <typename... _As> _C<_As...> operator()(_As&&... xs) const { return _C<_As...>{std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...>(std::forward<_As>(xs)...)}; }\n";
+                        }
+                        out += "};\n";
                     }
                     out += "}  // namespace _ftlc_dot\n\n";
                 }
@@ -14963,6 +14986,7 @@ struct Codegen {
             objc_c_enum_members.try_emplace({"LAError", "notInteractive"}, "-1004");
             for (const auto& ed : opts.objc_enums) {
                 if (!ed.is_gpb_enum || defined_types.contains(ed.name)) continue;
+                if (!used_proxy_idents.empty() && !used_proxy_idents.contains(ed.name)) continue;
                 out += "struct " + ed.name + " {\n"
                        "    std::int32_t rawValue = 0;\n"
                        "    constexpr " + ed.name + "() = default;\n"
