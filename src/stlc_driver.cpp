@@ -2,11 +2,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -567,6 +569,101 @@ int main(int argc, char** argv) {
     write_lines(objc_manifest_file, mf.objc_files);
     write_lines(swift_manifest_file, mf.swift_files);
 
+    const fs::path app_dir = out_dir / (mf.product_name + ".app");
+    const fs::path macos_dir = app_dir / "Contents/MacOS";
+    const fs::path res_dir = app_dir / "Contents/Resources";
+    const fs::path fw_dir = app_dir / "Contents/Frameworks";
+    if (!no_link) {
+        fs::create_directories(macos_dir);
+        fs::create_directories(res_dir);
+    }
+
+    // Overlap resource compilation (ibtool/actool), Info.plist, and APFS clonefile() framework staging/signing
+    // concurrently across worker threads while SDK/transpile/compile+link run.
+    std::vector<std::thread> res_pool;
+    std::atomic<bool> all_fws_signed{true};
+    if (!no_link && !skip_resources) {
+        if (!mf.info_plist.empty() && fs::exists(mf.info_plist)) {
+            std::string pl = read_all(mf.info_plist);
+            auto replace_all = [&](const std::string& from, const std::string& to) {
+                std::size_t p = 0;
+                while ((p = pl.find(from, p)) != std::string::npos) {
+                    pl.replace(p, from.size(), to);
+                    p += to.size();
+                }
+            };
+            replace_all("$(EXECUTABLE_NAME)", mf.product_name);
+            replace_all("$(PRODUCT_NAME)", mf.product_name);
+            replace_all("$(PRODUCT_BUNDLE_IDENTIFIER)", "com.stlc." + mf.product_name);
+            fs::create_directories(app_dir / "Contents");
+            write_if_changed(app_dir / "Contents/Info.plist", pl);
+        }
+        if (!mf.embedded_frameworks.empty()) {
+            fs::create_directories(fw_dir);
+        }
+        struct ResTask {
+            int kind; // 0 = xib, 1 = actool, 2 = framework stage+sign
+            std::size_t idx;
+        };
+        std::vector<ResTask> rtasks;
+        for (std::size_t i = 0; i < mf.embedded_frameworks.size(); ++i) rtasks.push_back({2, i});
+        if (!mf.xcassets_dirs.empty()) rtasks.push_back({1, 0});
+        for (std::size_t i = 0; i < mf.xib_files.size(); ++i) rtasks.push_back({0, i});
+
+        if (!rtasks.empty()) {
+            unsigned rnt = std::thread::hardware_concurrency();
+            if (rnt == 0) rnt = 8;
+            if (rnt > rtasks.size()) rnt = static_cast<unsigned>(rtasks.size());
+            auto next_rt = std::make_shared<std::atomic<std::size_t>>(0);
+            auto rtasks_sp = std::make_shared<std::vector<ResTask>>(std::move(rtasks));
+            for (unsigned t = 0; t < rnt; ++t) {
+                res_pool.emplace_back([&, next_rt, rtasks_sp]() {
+                    while (true) {
+                        std::size_t ti = next_rt->fetch_add(1, std::memory_order_relaxed);
+                        if (ti >= rtasks_sp->size()) break;
+                        const auto& rt = (*rtasks_sp)[ti];
+                        if (rt.kind == 0) {
+                            const std::string& xib = mf.xib_files[rt.idx];
+                            fs::path p(xib);
+                            std::string ext = p.extension().string();
+                            fs::path out_nib = res_dir / (p.stem().string() + (ext == ".storyboard" ? ".storyboardc" : ".nib"));
+                            std::string log;
+                            run_cmd({"ibtool", "--compile", out_nib.string(), xib}, &log);
+                        } else if (rt.kind == 1) {
+                            std::string log;
+                            std::vector<std::string> ac = {"actool", "--compile", res_dir.string(), "--platform", "macosx", "--minimum-deployment-target", "13.0"};
+                            for (const auto& a : mf.xcassets_dirs) ac.push_back(a);
+                            run_cmd(ac, &log);
+                        } else if (rt.kind == 2) {
+                            const fs::path& fw = mf.embedded_frameworks[rt.idx];
+                            const fs::path dst = fw_dir / fw.filename();
+                            std::error_code ec;
+                            if (fs::exists(dst, ec)) fs::remove_all(dst, ec);
+                            std::string cplog;
+                            if (run_cmd({"/bin/cp", "-cR", fw.string(), dst.string()}, &cplog) != 0) {
+                                fs::copy(fw, dst,
+                                         fs::copy_options::recursive | fs::copy_options::overwrite_existing | fs::copy_options::copy_symlinks, ec);
+                            }
+                            std::string vlog;
+                            if (run_cmd({"codesign", "-v", "--strict", dst.string()}, &vlog) != 0) {
+                                std::string slog;
+                                if (run_cmd({"codesign", "--force", "--deep", "--sign", "-", dst.string()}, &slog) != 0) {
+                                    all_fws_signed.store(false, std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    auto join_res_pool = [&]() {
+        for (auto& th : res_pool) {
+            if (th.joinable()) th.join();
+        }
+        res_pool.clear();
+    };
+
     // Phase 1: SDK tables (cached)
     const auto t_sdk = std::chrono::steady_clock::now();
     if (!fs::exists(sdk_dir / "sdk_classes.txt") || !fs::exists(sdk_dir / "AppleSDK_c_types.hpp")) {
@@ -994,12 +1091,6 @@ int main(int argc, char** argv) {
 
     // Phase 6: Direct whole-program compile + link -> .app bundle
     const auto t_link = std::chrono::steady_clock::now();
-    const fs::path app_dir = out_dir / (mf.product_name + ".app");
-    const fs::path macos_dir = app_dir / "Contents/MacOS";
-    const fs::path res_dir = app_dir / "Contents/Resources";
-    const fs::path fw_dir = app_dir / "Contents/Frameworks";
-    fs::create_directories(macos_dir);
-    fs::create_directories(res_dir);
     const fs::path bin_path = macos_dir / mf.product_name;
     {
         std::error_code ec;
@@ -1080,62 +1171,32 @@ int main(int argc, char** argv) {
 
     std::string link_log;
     if (run_cmd(link_args, &link_log) != 0) {
+        join_res_pool();
         std::fprintf(stderr, "stlc: link failed:\n%s\n", link_log.c_str());
         return 1;
     }
     const double dt_link = elapsed_s(t_link);
     std::printf("[stlc] Link: %.2fs -> %s\n", dt_link, bin_path.c_str());
 
-    // Phase 7: ftlc-bind + resource staging + codesign
+    // Phase 7: ftlc-bind + join overlapped resource workers + codesign
     const auto t_bind = std::chrono::steady_clock::now();
     std::string bind_log;
     if (run_cmd({(stlc_bin_dir / "ftlc-bind").string(), bin_path.string()}, &bind_log) != 0) {
+        join_res_pool();
         std::fprintf(stderr, "stlc: ftlc-bind failed:\n%s\n", bind_log.c_str());
         return 1;
     }
-
-    if (!skip_resources) {
-        if (!mf.info_plist.empty() && fs::exists(mf.info_plist)) {
-            std::string pl = read_all(mf.info_plist);
-            auto replace_all = [&](const std::string& from, const std::string& to) {
-                std::size_t p = 0;
-                while ((p = pl.find(from, p)) != std::string::npos) {
-                    pl.replace(p, from.size(), to);
-                    p += to.size();
-                }
-            };
-            replace_all("$(EXECUTABLE_NAME)", mf.product_name);
-            replace_all("$(PRODUCT_NAME)", mf.product_name);
-            replace_all("$(PRODUCT_BUNDLE_IDENTIFIER)", "com.stlc." + mf.product_name);
-            write_if_changed(app_dir / "Contents/Info.plist", pl);
-        }
-        if (!mf.embedded_frameworks.empty()) {
-            fs::create_directories(fw_dir);
-            for (const auto& fw : mf.embedded_frameworks) {
-                std::error_code ec;
-                fs::copy(fw, fw_dir / fw.filename(),
-                         fs::copy_options::recursive | fs::copy_options::overwrite_existing | fs::copy_options::copy_symlinks, ec);
-            }
-        }
-        for (const auto& xib : mf.xib_files) {
-            fs::path p(xib);
-            std::string ext = p.extension().string();
-            fs::path out_nib = res_dir / (p.stem().string() + (ext == ".storyboard" ? ".storyboardc" : ".nib"));
-            std::string log;
-            run_cmd({"ibtool", "--compile", out_nib.string(), xib}, &log);
-        }
-        if (!mf.xcassets_dirs.empty()) {
-            std::string log;
-            std::vector<std::string> ac = {"actool", "--compile", res_dir.string(), "--platform", "macosx", "--minimum-deployment-target", "13.0"};
-            for (const auto& a : mf.xcassets_dirs) ac.push_back(a);
-            run_cmd(ac, &log);
-        }
-    }
+    join_res_pool();
 
     std::string sign_log;
-    if (run_cmd({"codesign", "--force", "--deep", "--sign", "-", app_dir.string()}, &sign_log) != 0) {
-        std::fprintf(stderr, "stlc: codesign failed:\n%s\n", sign_log.c_str());
-        return 1;
+    std::vector<std::string> sign_cmd = all_fws_signed.load()
+        ? std::vector<std::string>{"codesign", "--force", "--sign", "-", app_dir.string()}
+        : std::vector<std::string>{"codesign", "--force", "--deep", "--sign", "-", app_dir.string()};
+    if (run_cmd(sign_cmd, &sign_log) != 0) {
+        if (!all_fws_signed.load() || run_cmd({"codesign", "--force", "--deep", "--sign", "-", app_dir.string()}, &sign_log) != 0) {
+            std::fprintf(stderr, "stlc: codesign failed:\n%s\n", sign_log.c_str());
+            return 1;
+        }
     }
     const double dt_bind = elapsed_s(t_bind);
     std::printf("[stlc] Bind+Package+Sign: %.2fs | Total: %.2fs -> %s\n",
