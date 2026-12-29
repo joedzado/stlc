@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -97,7 +98,16 @@ void collect_swift_files(const std::string& dir, std::vector<std::string>& out) 
 bool write_file_if_changed(const char* path, const std::string& data) {
     std::string existing;
     if (read_file(path, existing) && existing == data) return true;
-    return write_file(path, data);
+    static std::atomic<std::uint64_t> seq{0};
+    std::string tmp = std::string(path) + ".tmp." + std::to_string(static_cast<unsigned long long>(::getpid())) + "_" + std::to_string(++seq);
+    if (!write_file(tmp.c_str(), data)) return false;
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return write_file(path, data);
+    }
+    return true;
 }
 
 void print_usage() {
@@ -126,6 +136,7 @@ int main(int argc, char** argv) {
     const char* swift_c_decls = nullptr;
     const char* emit_objc_header = nullptr;
     const char* objc_inc_dirs_file = nullptr;
+    int objc_header_ready_fd = -1;
     std::vector<std::string> objc_reexport_headers;
     std::vector<const char*> bridging_headers;
     std::vector<std::string> manifest_owned;
@@ -152,6 +163,8 @@ int main(int argc, char** argv) {
             bridging_headers.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--emit-objc-header") == 0 && i + 1 < argc) {
             emit_objc_header = argv[++i];
+        } else if (std::strcmp(argv[i], "--objc-header-ready-fd") == 0 && i + 1 < argc) {
+            objc_header_ready_fd = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--objc-inc-dirs") == 0 && i + 1 < argc) {
             objc_inc_dirs_file = argv[++i];
         } else if (std::strcmp(argv[i], "--objc-reexport-header") == 0 && i + 1 < argc) {
@@ -709,12 +722,30 @@ int main(int argc, char** argv) {
         opts.objc_swift_exports = objc_exports.cpp_registration;
     }
     if (emit_objc_header) {
-        const std::string hdr = objc_exports.has_exports
-                                    ? objc_exports.objc_header
-                                    : std::string("#pragma once\n#import <Foundation/Foundation.h>\n");
+        std::string hdr = objc_exports.has_exports
+                              ? objc_exports.objc_header
+                              : std::string("#pragma once\n#import <Foundation/Foundation.h>\n");
+        if (!bridging_headers.empty() && bridging_headers[0] && bridging_headers[0][0]) {
+            const std::string bh_inc = "#import \"" + std::filesystem::path(bridging_headers[0]).filename().string() + "\"\n";
+            if (!hdr.contains(bh_inc)) {
+                const std::string anchor = "#import <Foundation/Foundation.h>\n";
+                if (auto pos = hdr.find(anchor); pos != std::string::npos) {
+                    hdr.insert(pos + anchor.size(), bh_inc);
+                } else {
+                    hdr = bh_inc + hdr;
+                }
+            }
+        }
         if (!write_file_if_changed(emit_objc_header, hdr)) {
             std::fprintf(stderr, "swift2ftlc: cannot write %s\n", emit_objc_header);
+            if (objc_header_ready_fd >= 0) ::close(objc_header_ready_fd);
             return 1;
+        }
+        if (objc_header_ready_fd >= 0) {
+            const char ok_b = '1';
+            (void)::write(objc_header_ready_fd, &ok_b, 1);
+            ::close(objc_header_ready_fd);
+            objc_header_ready_fd = -1;
         }
     }
     if (emit_units_dir) {

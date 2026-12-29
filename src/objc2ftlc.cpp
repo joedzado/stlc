@@ -623,7 +623,7 @@ bool read_file_all(const std::string& path, std::string& out);
 
 // Name anonymous `typedef union { ... } Foo;` and `typedef struct { ... } Foo;`
 // so C++23 cross-TU linkage matches across Obj-C, _inl headers, and Swift units.
-void name_anon_typedefs(std::string& s) {
+void name_anon_typedefs(std::string& s, bool allow_union = true) {
     std::size_t pos = 0;
     while (pos < s.size()) {
         std::size_t td = s.find("typedef", pos);
@@ -639,9 +639,14 @@ void name_anon_typedefs(std::string& s) {
         }
         while (p < s.size() && std::isspace(static_cast<unsigned char>(s[p]))) ++p;
         std::size_t kw_len = 0;
-        if (s.compare(p, 5, "union") == 0 && p + 5 < s.size() &&
+        bool is_struct_kw = false;
+        if (allow_union && s.compare(p, 5, "union") == 0 && p + 5 < s.size() &&
             !std::isalnum(static_cast<unsigned char>(s[p + 5])) && s[p + 5] != '_') {
             kw_len = 5;
+        } else if (s.compare(p, 6, "struct") == 0 && p + 6 < s.size() &&
+                   !std::isalnum(static_cast<unsigned char>(s[p + 6])) && s[p + 6] != '_') {
+            kw_len = 6;
+            is_struct_kw = true;
         } else {
             pos = p;
             continue;
@@ -691,6 +696,10 @@ void name_anon_typedefs(std::string& s) {
         while (r < s.size() && std::isspace(static_cast<unsigned char>(s[r]))) ++r;
         if (id_e > id_s && r < s.size() && s[r] == ';') {
             std::string tname = s.substr(id_s, id_e - id_s);
+            if (is_struct_kw && !s.contains("struct " + tname + ";")) {
+                pos = r + 1;
+                continue;
+            }
             std::string ins = " " + tname;
             s.insert(after_kw, ins);
             pos = r + ins.size() + 1;
@@ -2667,9 +2676,11 @@ struct Transpiler {
         }
         const std::vector<Token>& htoks = *htoks_p;
 
+        const bool has_cxx_only_hdr = is_objcxx && (hdr_src.contains("namespace ") || hdr_src.contains("template<") ||
+                                                    hdr_src.contains("template <") || hdr_src.contains("#ifdef __cplusplus"));
         const bool can_memo = memo_table_ptr && memo_table_ptr->base_state && memo_table_ptr->base_imported &&
                               !sdk_dir_str.empty() && !swift_c_decls && !parse_only && !is_objc_file &&
-                              !is_c_source && !is_objcxx && !no_arc && !in_method_body && current_impl_class.empty();
+                              !is_c_source && !has_cxx_only_hdr && !no_arc && !in_method_body && current_impl_class.empty();
         static thread_local std::unordered_set<std::string> tl_memo_stack;
         static thread_local std::vector<std::vector<std::string>*> tl_cycle_sinks;
         if (can_memo) {
@@ -6412,32 +6423,6 @@ struct Transpiler {
         }
         if (k == TokKind::Ident) {
             std::string_view s = text(i);
-            // In `--swift-c-decls` mode, anonymize non-self-referential `typedef struct/union Tag { ... } Tag;`
-            // so rewritten Obj-C pointer fields (`::ftlc_objc::id`) never trigger tag ODR mismatches against Obj-C TUs.
-            if (!parse_only && swift_c_decls && s == "typedef" && i + 3 < limit &&
-                toks[i + 1].kind == TokKind::Ident && (text(i + 1) == "union" || text(i + 1) == "struct") &&
-                toks[i + 2].kind == TokKind::Ident && toks[i + 3].kind == TokKind::LBrace) {
-                std::size_t close = find_matching(i + 3);
-                if (close + 2 < limit && toks[close + 1].kind == TokKind::Ident &&
-                    text(close + 1) == text(i + 2) && toks[close + 2].kind == TokKind::Semi) {
-                    bool self_ref = false;
-                    for (std::size_t k2 = i + 4; k2 < close; ++k2) {
-                        if (toks[k2].kind == TokKind::Ident && text(k2) == text(i + 2)) { self_ref = true; break; }
-                    }
-                    if (!self_ref) {
-                        typedef_names.insert(std::string(text(close + 1)));
-                        out += "typedef ";
-                        out += text(i + 1);
-                        out += " {";
-                        lower_range(i + 4, close, out, false);
-                        out += trivia(close);
-                        out += "} ";
-                        out += text(close + 1);
-                        out += ';';
-                        return close + 3;
-                    }
-                }
-            }
             // In `--swift-c-decls` mode, skip `typedef ObjCClass [<...>] Alias;` (Swift emits real Obj-C proxy structs instead)
             if (!parse_only && swift_c_decls && s == "typedef" && i + 2 < limit &&
                 toks[i + 1].kind == TokKind::Ident && is_known_objc_class(text(i + 1))) {
@@ -7736,7 +7721,7 @@ struct Transpiler {
         if (has_err) return false;
 
         if (!parse_only) {
-            name_anon_typedefs(body);
+            name_anon_typedefs(body, !swift_c_decls);
 
             if (is_c_source) {
                 // Normalize `extern const char **environ` -> `extern char **environ` to match <unistd.h>
@@ -8399,7 +8384,7 @@ int main(int argc, char** argv) {
                 const bool is_objcxx = path.ends_with(".mm");
                 const bool no_arc = (raw_src.contains("#if __has_feature(objc_arc)\n#error") ||
                                      raw_src.contains("#if __has_feature(objc_arc)\r\n#error"));
-                const bool has_shared_pch = (!shared_pch_header.empty() || !shared_pch_inline.empty()) && !is_c_file && !is_objcxx && !no_arc;
+                const bool has_shared_pch = (!shared_pch_header.empty() || !shared_pch_inline.empty()) && !is_c_file && !no_arc;
                 std::string src = (has_shared_pch || prefix_prepend.empty() || is_c_file)
                                       ? std::move(raw_src)
                                       : (prefix_prepend + raw_src);
@@ -8430,7 +8415,7 @@ int main(int argc, char** argv) {
                 tp.header_index_ptr = &header_index;
                 tp.header_cache_ptr = &header_cache;
                 tp.header_tok_cache_ptr = &header_tok_cache;
-                tp.memo_table_ptr = (!sdk_dir.empty() && !is_c_file && !is_objcxx && !no_arc && (has_shared_pch || prefix_prepend.empty()))
+                tp.memo_table_ptr = (!sdk_dir.empty() && !is_c_file && !no_arc && (has_shared_pch || prefix_prepend.empty()))
                                         ? &memo_table
                                         : nullptr;
                 if (has_shared_pch) {

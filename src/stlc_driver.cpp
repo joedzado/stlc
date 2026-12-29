@@ -54,14 +54,17 @@ std::string extract_id_prefix(const std::string& line) {
     return id;
 }
 
-int run_cmd(const std::vector<std::string>& args, std::string* captured = nullptr) {
+int run_cmd(const std::vector<std::string>& args, std::string* captured = nullptr, int close_in_parent_fd = -1) {
     static std::mutex fork_mu;
     int pipefd[2] = {-1, -1};
     pid_t pid = -1;
     {
         std::lock_guard<std::mutex> lk(fork_mu);
         if (captured) {
-            if (pipe(pipefd) != 0) return 1;
+            if (pipe(pipefd) != 0) {
+                if (close_in_parent_fd >= 0) close(close_in_parent_fd);
+                return 1;
+            }
             fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
             fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
         }
@@ -83,6 +86,9 @@ int run_cmd(const std::vector<std::string>& args, std::string* captured = nullpt
         }
         if (captured) {
             close(pipefd[1]);
+        }
+        if (close_in_parent_fd >= 0) {
+            close(close_in_parent_fd);
         }
     }
     if (pid < 0) {
@@ -852,10 +858,32 @@ int main(int argc, char** argv) {
     }
     const double dt_sdk = elapsed_s(t_sdk);
 
-    // Phase 2: Swift transpilation + bridging C decls + *-Swift.h
+    // Phase 2 & 3: Swift transpilation + overlapped Obj-C batch transpilation via event-driven *-Swift.h ready pipe
     const auto t_trans = std::chrono::steady_clock::now();
     const fs::path bridging_c_decls = sdk_dir / "bridging_c_decls.hpp";
     if (!mf.swift_files.empty()) {
+        // Pre-write secondary *-Swift.h forwarders in parallel while bridging header transpiles
+        std::thread fwd_th([&]() {
+            if (mf.objc_files.empty()) return;
+            std::unordered_set<std::string> seen_sw_hdrs = {swift_hdr_name};
+            for (const auto& of : mf.objc_files) {
+                std::string txt = read_all(of);
+                std::size_t p = 0;
+                while ((p = txt.find("-Swift.h\"", p)) != std::string::npos) {
+                    std::size_t q = txt.rfind('"', p);
+                    if (q != std::string::npos && p - q < 128) {
+                        std::string hn = txt.substr(q + 1, (p + 8) - (q + 1));
+                        if (!hn.contains('/') && seen_sw_hdrs.insert(hn).second) {
+                            fs::path hp = sdk_dir / hn;
+                            if (!fs::exists(hp)) {
+                                write_if_changed(hp, "#pragma once\n#import \"" + swift_hdr_name + "\"\n");
+                            }
+                        }
+                    }
+                    p += 9;
+                }
+            }
+        });
         if (!mf.bridging_header.empty() && fs::exists(mf.bridging_header)) {
             std::string log;
             if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--swift-c-decls",
@@ -863,10 +891,19 @@ int main(int argc, char** argv) {
                          "--inc-dirs-file", inc_dirs_file.string(),
                          "-o", bridging_c_decls.string(),
                          mf.bridging_header}, &log) != 0) {
+                fwd_th.join();
                 std::fprintf(stderr, "stlc: bridging header transpilation failed:\n%s\n", log.c_str());
                 return 1;
             }
         }
+        fwd_th.join();
+
+        int ready_pipe[2] = {-1, -1};
+        const bool overlap_objc = !mf.objc_files.empty() && (::pipe(ready_pipe) == 0);
+        if (overlap_objc) {
+            fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+        }
+
         std::vector<std::string> sw_args = {
             (stlc_bin_dir / "swift2ftlc").string(),
             "--sdk-dir", sdk_dir.string(),
@@ -875,6 +912,10 @@ int main(int argc, char** argv) {
             "--emit-units", gen_swift_dir.string(),
             "--manifest", swift_manifest_file.string()
         };
+        if (overlap_objc) {
+            sw_args.push_back("--objc-header-ready-fd");
+            sw_args.push_back(std::to_string(ready_pipe[1]));
+        }
         if (!mf.bridging_header.empty() && fs::exists(mf.bridging_header)) {
             sw_args.push_back("--bridging-header");
             sw_args.push_back(mf.bridging_header);
@@ -885,49 +926,51 @@ int main(int argc, char** argv) {
             sw_args.push_back("--swift-c-decls");
             sw_args.push_back(bridging_c_decls.filename().string());
         }
-        std::string log;
-        if (run_cmd(sw_args, &log) != 0) {
-            std::fprintf(stderr, "stlc: swift2ftlc failed:\n%s\n", log.c_str());
-            return 1;
-        }
-        // Re-export bridging header from generated *-Swift.h (matches Xcode Swift header behavior)
-        const fs::path swift_hdr_path = sdk_dir / swift_hdr_name;
-        if (!mf.bridging_header.empty() && fs::exists(swift_hdr_path)) {
-            std::string sh = read_all(swift_hdr_path);
-            const std::string bh_inc = "#import \"" + fs::path(mf.bridging_header).filename().string() + "\"\n";
-            if (!sh.contains(bh_inc)) {
-                const std::string anchor = "#import <Foundation/Foundation.h>\n";
-                if (auto pos = sh.find(anchor); pos != std::string::npos) {
-                    sh.insert(pos + anchor.size(), bh_inc);
-                } else {
-                    sh = bh_inc + sh;
-                }
-                write_if_changed(swift_hdr_path, sh);
-            }
-        }
-        // Forward any secondary *-Swift.h imports referenced by Obj-C sources
-        std::unordered_set<std::string> seen_sw_hdrs = {swift_hdr_name};
-        for (const auto& of : mf.objc_files) {
-            std::string txt = read_all(of);
-            std::size_t p = 0;
-            while ((p = txt.find("-Swift.h\"", p)) != std::string::npos) {
-                std::size_t q = txt.rfind('"', p);
-                if (q != std::string::npos && p - q < 128) {
-                    std::string hn = txt.substr(q + 1, (p + 8) - (q + 1));
-                    if (!hn.contains('/') && seen_sw_hdrs.insert(hn).second) {
-                        fs::path hp = sdk_dir / hn;
-                        if (!fs::exists(hp)) {
-                            write_if_changed(hp, "#pragma once\n#import \"" + swift_hdr_name + "\"\n");
-                        }
-                    }
-                }
-                p += 9;
-            }
-        }
-    }
 
-    // Phase 3: Obj-C batch transpilation
-    if (!mf.objc_files.empty()) {
+        if (overlap_objc) {
+            std::string sw_log;
+            int sw_rc = 1;
+            std::thread sw_th([&]() {
+                sw_rc = run_cmd(sw_args, &sw_log, ready_pipe[1]);
+            });
+            char ready_byte = 0;
+            const ssize_t got = ::read(ready_pipe[0], &ready_byte, 1);
+            ::close(ready_pipe[0]);
+
+            int oc_rc = 0;
+            std::string oc_log;
+            if (got == 1) {
+                std::vector<std::string> oc_args = {
+                    (stlc_bin_dir / "objc2ftlc").string(),
+                    "--sdk-dir", sdk_dir.string(),
+                    "--inc-dirs-file", inc_dirs_file.string(),
+                    "-I", sdk_dir.string(),
+                    "--batch-manifest", objc_manifest_file.string(),
+                    "--out-dir", gen_objc_dir.string()
+                };
+                if (!mf.prefix_header.empty() && fs::exists(mf.prefix_header)) {
+                    oc_args.push_back("--prefix-header");
+                    oc_args.push_back(mf.prefix_header);
+                }
+                oc_rc = run_cmd(oc_args, &oc_log);
+            }
+            sw_th.join();
+            if (sw_rc != 0) {
+                std::fprintf(stderr, "stlc: swift2ftlc failed:\n%s\n", sw_log.c_str());
+                return 1;
+            }
+            if (got != 1 || oc_rc != 0) {
+                std::fprintf(stderr, "stlc: objc2ftlc failed:\n%s\n", oc_log.c_str());
+                return 1;
+            }
+        } else {
+            std::string log;
+            if (run_cmd(sw_args, &log) != 0) {
+                std::fprintf(stderr, "stlc: swift2ftlc failed:\n%s\n", log.c_str());
+                return 1;
+            }
+        }
+    } else if (!mf.objc_files.empty()) {
         std::vector<std::string> oc_args = {
             (stlc_bin_dir / "objc2ftlc").string(),
             "--sdk-dir", sdk_dir.string(),
@@ -1150,7 +1193,7 @@ int main(int argc, char** argv) {
         }
 
         std::vector<std::pair<fs::path, fs::path>> sw_jobs;
-        const int eff_shards = (no_link || unit_files.size() >= 64) ? num_shards : 1;
+        const int eff_shards = no_link ? num_shards : 1;
         if (eff_shards > 0 && static_cast<std::size_t>(eff_shards) < unit_files.size()) {
             const fs::path shard_dir = obj_swift_dir / "_shards";
             fs::create_directories(shard_dir);

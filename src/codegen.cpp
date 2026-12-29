@@ -13225,8 +13225,46 @@ struct Codegen {
                         }
                     }
                 };
-                for (const auto& pr : ifc.properties) scan_ret_cls(pr.raw_type);
-                for (const auto& om : ifc.methods) scan_ret_cls(om.ret_type);
+                auto name_may_emit_0arg = [&](const std::string& cls_n, std::string_view nm) -> bool {
+                    if (nm.empty()) return false;
+                    if (used_proxy_idents.empty() || used_proxy_idents.contains(nm)) return true;
+                    std::string san = sanitize_ident(std::string(nm));
+                    if (san != nm && used_proxy_idents.contains(san)) return true;
+                    if (nm.size() >= 2 && std::isupper(static_cast<unsigned char>(nm[0])) &&
+                        std::isupper(static_cast<unsigned char>(nm[1]))) {
+                        return true;
+                    }
+                    for (std::string_view bp : {std::string_view("stringBy"), "dictionaryBy", "arrayBy", "setBy", "URLBy", "urlBy", "dataBy", "dateBy", "new"}) {
+                        if (nm.starts_with(bp) && nm.size() > bp.size()) return true;
+                    }
+                    for (std::string_view suf : {std::string_view("Objects"), "Object", "Point", "Rect", "Size", "Response", "Data", "URL", "Error", "Range", "Animation", "Item", "AtIndex", "On", "AttributedString"}) {
+                        if (nm.size() > suf.size() + 1 && nm.ends_with(suf) &&
+                            used_proxy_idents.contains(nm.substr(0, nm.size() - suf.size()))) {
+                            return true;
+                        }
+                    }
+                    for (std::size_t ci = 1; ci < cls_n.size(); ++ci) {
+                        if (std::isupper(static_cast<unsigned char>(cls_n[ci])) &&
+                            ci + 1 < cls_n.size() && std::islower(static_cast<unsigned char>(cls_n[ci + 1]))) {
+                            std::string_view noun(cls_n.data() + ci, cls_n.size() - ci);
+                            if (noun.size() >= 3 && nm.size() > noun.size() + 1 && nm.ends_with(noun)) {
+                                if (used_proxy_idents.contains(nm.substr(0, nm.size() - noun.size()))) return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+                for (const auto& pr : ifc.properties) {
+                    if (name_may_emit_0arg(ifc.name, pr.name) ||
+                        (!pr.getter_sel.empty() && name_may_emit_0arg(ifc.name, pr.getter_sel))) {
+                        scan_ret_cls(pr.raw_type);
+                    }
+                }
+                for (const auto& om : ifc.methods) {
+                    if (!om.params.empty() || name_may_emit_0arg(ifc.name, om.swift_name)) {
+                        scan_ret_cls(om.ret_type);
+                    }
+                }
             }
         }
         std::vector<std::string> c_imports;
@@ -14930,11 +14968,13 @@ struct Codegen {
                             out += " else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l == static_cast<_L>(" + dc_expr + ");";
                         }
                         out += " else return false; }\n"
+                               "  template <typename _L> requires (!requires { typename std::decay_t<_L>::_is_ftlc_dot; }) friend bool operator!=(const _L& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n"
                                "  template <typename _L> friend bool operator==(const std::optional<_L>& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l->_ftlc_enum_tag; }) return l.has_value() && l->_ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { *l == _L::" + dn + "; }) return l.has_value() && *l == _L::" + dn + ";";
                         if (!dc_expr.empty()) {
                             out += " else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l.has_value() && *l == static_cast<_L>(" + dc_expr + ");";
                         }
-                        out += " else return false; }\n";
+                        out += " else return false; }\n"
+                               "  template <typename _L> friend bool operator!=(const std::optional<_L>& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n";
                         if (called_dots.contains(dn)) {
                             out += "  template <typename... _As> struct _C {\n"
                                    "    using _is_ftlc_dot = void;\n"
