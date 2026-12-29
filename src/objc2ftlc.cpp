@@ -2188,7 +2188,14 @@ struct Transpiler {
             std::size_t de = dp;
             while (de < raw.size() && std::isalpha(static_cast<unsigned char>(raw[de]))) ++de;
             std::string_view dkw = raw.substr(dp, de - dp);
-            if (dkw == "if" || dkw == "ifdef" || dkw == "ifndef") {
+            if (dkw == "pragma") {
+                std::size_t po = de;
+                while (po < raw.size() && (raw[po] == ' ' || raw[po] == '\t')) ++po;
+                if (raw.substr(po, 4) == "once" &&
+                    (po + 4 == raw.size() || !is_ident_cont(static_cast<unsigned char>(raw[po + 4])))) {
+                    if (in_standalone_hdr || !imported_headers->empty()) return;
+                }
+            } else if (dkw == "if" || dkw == "ifdef" || dkw == "ifndef") {
                 preproc_import_stack.push_back(PreprocSnapshot{*imported_headers, emitted_ivar_tags, emitted_class_aliases});
             } else if (dkw == "else" || dkw == "elif") {
                 if (!preproc_import_stack.empty()) {
@@ -2290,9 +2297,22 @@ struct Transpiler {
                         if (!resolved.empty()) {
                             if (inline_objc_header(resolved, out)) return;
                             if (in_standalone_hdr) {
-                                out += "#include \"" + resolved + "\"";
+                                if (is_import) {
+                                    const std::string ig = "__FTLC_IMP_" + std::to_string(std::hash<std::string>{}(resolved));
+                                    out += "#ifndef " + ig + "\n#define " + ig + "\n#include \"" + resolved + "\"\n#endif";
+                                } else {
+                                    out += "#include \"" + resolved + "\"";
+                                }
                                 return;
                             }
+                        }
+                        if (is_import) {
+                            const std::string key = !resolved.empty() ? resolved : rel;
+                            const std::string ig = "__FTLC_IMP_" + std::to_string(std::hash<std::string>{}(key));
+                            out += "#ifndef " + ig + "\n#define " + ig + "\n#include ";
+                            out += !resolved.empty() ? ("\"" + resolved + "\"") : std::string(raw.substr(p));
+                            out += "\n#endif";
+                            return;
                         }
                     }
                     out += "#include ";

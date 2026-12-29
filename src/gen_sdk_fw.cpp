@@ -259,6 +259,8 @@ int main(int argc, char** argv) {
     const fs::path sdk(argv[1]);
     const fs::path project_root(argv[2]);
     const fs::path out_dir(argv[3]);
+    const fs::path exe_dir = fs::weakly_canonical(argv[0]).parent_path();
+    const fs::path stlc_root = exe_dir.parent_path();
     fs::create_directories(out_dir);
 
     const std::vector<std::string> sys_fws = {
@@ -1230,6 +1232,120 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Harvest identifiers referenced in project_root (+ stlc include/codegen) in parallel so AppleSDK_c_types.hpp
+    // only emits C/Obj-C constants, typedefs, and extern shims the project can actually reference (~50x smaller C++ parse).
+    std::unordered_set<std::string> proj_idents;
+    std::unordered_set<std::string> proj_dot_idents;
+    bool has_proj_filter = false;
+    {
+        std::vector<fs::path> scan_files;
+        auto want_ext = [](const fs::path& p) {
+            const std::string ext = p.extension().string();
+            return ext == ".h" || ext == ".hpp" || ext == ".c" || ext == ".cc" || ext == ".cpp" ||
+                   ext == ".m" || ext == ".mm" || ext == ".pch" || ext == ".swift";
+        };
+        std::error_code ec;
+        std::size_t proj_src_count = 0;
+        if (fs::exists(project_root, ec)) {
+            for (auto it = fs::recursive_directory_iterator(project_root, fs::directory_options::skip_permission_denied, ec);
+                 !ec && it != fs::recursive_directory_iterator(); ++it) {
+                if (it->is_directory(ec)) {
+                    const std::string dn = it->path().filename().string();
+                    if (dn == ".git" || dn == "build" || dn == ".build" || dn == ".perf" ||
+                        dn == "ModernTests" || dn == "PerformanceTests" || dn == "tests" || dn == "Tests" ||
+                        dn == "docs" || dn == "submodules" || dn.ends_with(".xcassets") || dn.ends_with(".app")) {
+                        it.disable_recursion_pending();
+                    }
+                    continue;
+                }
+                if (it->is_regular_file(ec) && want_ext(it->path())) {
+                    scan_files.push_back(it->path());
+                    ++proj_src_count;
+                }
+            }
+        }
+        if (proj_src_count > 0) {
+            has_proj_filter = true;
+            const fs::path inc_dir = stlc_root / "include";
+            if (fs::exists(inc_dir, ec)) {
+                for (auto it = fs::recursive_directory_iterator(inc_dir, fs::directory_options::skip_permission_denied, ec);
+                     !ec && it != fs::recursive_directory_iterator(); ++it) {
+                    if (it->is_regular_file(ec) && want_ext(it->path())) scan_files.push_back(it->path());
+                }
+            }
+            for (const char* extra_rel : {"src/codegen.cpp", "src/macos_dylib_shims.cpp"}) {
+                fs::path ep = stlc_root / extra_rel;
+                if (fs::exists(ep, ec)) scan_files.push_back(std::move(ep));
+            }
+            const unsigned snt = std::max<unsigned>(1, std::min<unsigned>(nt, static_cast<unsigned>(scan_files.size())));
+            std::vector<std::unordered_set<std::string>> t_ids(snt);
+            std::vector<std::unordered_set<std::string>> t_dots(snt);
+            std::atomic<std::size_t> snext{0};
+            std::vector<std::thread> spool;
+            spool.reserve(snt);
+            for (unsigned t = 0; t < snt; ++t) {
+                spool.emplace_back([&, t]() {
+                    auto& lids = t_ids[t];
+                    auto& ldots = t_dots[t];
+                    lids.reserve(4096);
+                    ldots.reserve(1024);
+                    while (true) {
+                        const std::size_t fi = snext.fetch_add(1, std::memory_order_relaxed);
+                        if (fi >= scan_files.size()) break;
+                        const bool is_swift = (scan_files[fi].extension() == ".swift");
+                        const std::string txt = read_all(scan_files[fi]);
+                        const std::size_t n = txt.size();
+                        std::size_t i = 0;
+                        while (i < n) {
+                            const unsigned char c = static_cast<unsigned char>(txt[i]);
+                            if (is_id_start(c)) {
+                                const bool had_dot = (is_swift && i > 0 && txt[i - 1] == '.');
+                                const std::size_t s = i++;
+                                while (i < n && is_id_cont(static_cast<unsigned char>(txt[i]))) ++i;
+                                const std::size_t len = i - s;
+                                if (len >= 2 && len <= 96) {
+                                    std::string tok(txt.data() + s, len);
+                                    if (had_dot) ldots.insert(tok);
+                                    lids.insert(std::move(tok));
+                                }
+                            } else {
+                                ++i;
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto& th : spool) th.join();
+            std::size_t total_ids = 0, total_dots = 0;
+            for (unsigned t = 0; t < snt; ++t) {
+                total_ids += t_ids[t].size();
+                total_dots += t_dots[t].size();
+            }
+            proj_idents.reserve(total_ids);
+            proj_dot_idents.reserve(total_dots);
+            for (unsigned t = 0; t < snt; ++t) {
+                for (auto& s : t_ids[t]) proj_idents.insert(std::move(s));
+                for (auto& s : t_dots[t]) proj_dot_idents.insert(std::move(s));
+            }
+        }
+    }
+    auto strip_enum_prefix = [](const std::string& ename, const std::string& raw_case) -> std::string {
+        std::string s = raw_case;
+        if (s.starts_with(ename)) {
+            s = s.substr(ename.size());
+            if (!s.empty() && s[0] == '_') s = s.substr(1);
+        } else if (s.starts_with("k" + ename)) {
+            s = s.substr(ename.size() + 1);
+            if (!s.empty() && s[0] == '_') s = s.substr(1);
+        }
+        if (s.empty()) return raw_case;
+        if (std::isupper(static_cast<unsigned char>(s[0])) &&
+            (s.size() == 1 || !std::isupper(static_cast<unsigned char>(s[1])))) {
+            s[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
+        }
+        return s;
+    };
+
     // Write all SDK table and C++ header files in parallel using buffered fwrite
     {
         std::string cls_buf;
@@ -1299,13 +1415,57 @@ int main(int argc, char** argv) {
             sw_gen_buf += "using " + st + " = ::ftlc_bridge::NSStringName;\n";
         }
 
+        std::unordered_set<std::string> kept_ec_set;
+        if (has_proj_filter) {
+            std::vector<std::string> ec_work;
+            kept_ec_set.reserve(1024);
+            for (const auto& ec : enum_consts) {
+                if (proj_idents.contains(ec)) {
+                    kept_ec_set.insert(ec);
+                    ec_work.push_back(ec);
+                }
+            }
+            if (!proj_dot_idents.empty()) {
+                for (const auto& [ename, clist] : sdk_enum_members) {
+                    for (const auto& cn : clist) {
+                        if (enum_consts.contains(cn) && !kept_ec_set.contains(cn)) {
+                            if (proj_dot_idents.contains(strip_enum_prefix(ename, cn))) {
+                                kept_ec_set.insert(cn);
+                                ec_work.push_back(cn);
+                            }
+                        }
+                    }
+                }
+            }
+            while (!ec_work.empty()) {
+                std::string cur = std::move(ec_work.back());
+                ec_work.pop_back();
+                auto vit = enum_values.find(cur);
+                if (vit == enum_values.end()) continue;
+                const std::string& rhs = vit->second;
+                std::size_t i = 0;
+                while (i < rhs.size()) {
+                    if (is_id_start(static_cast<unsigned char>(rhs[i]))) {
+                        std::size_t s = i++;
+                        while (i < rhs.size() && is_id_cont(static_cast<unsigned char>(rhs[i]))) ++i;
+                        std::string dep(rhs.data() + s, i - s);
+                        if (enum_consts.contains(dep) && kept_ec_set.insert(dep).second) {
+                            ec_work.push_back(std::move(dep));
+                        }
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+        }
+
         std::string c_types_buf;
-        c_types_buf.reserve(enum_consts.size() * 80 + all_ex.size() * 180 + 4096);
+        c_types_buf.reserve((has_proj_filter ? kept_ec_set.size() : enum_consts.size()) * 80 + 8192);
         c_types_buf += "#pragma once\n"
                        "// Auto-generated shared SDK C/Obj-C typedefs, enums, and extern symbols (identical in Obj-C and Swift).\n"
                        "#include \"ftlc_objc.hpp\"\n\n";
         for (const auto& st : all_st) {
-            if (is_cpp_keyword(st) || !defined_names.insert(st).second) continue;
+            if ((has_proj_filter && !proj_idents.contains(st)) || is_cpp_keyword(st) || !defined_names.insert(st).second) continue;
             c_types_buf += "using " + st + " = ::ftlc_objc::id;\n";
         }
         c_types_buf += "\n";
@@ -1313,12 +1473,17 @@ int main(int argc, char** argv) {
         std::vector<std::pair<std::string, std::string>> all_et(enum_types.begin(), enum_types.end());
         std::sort(all_et.begin(), all_et.end());
         for (const auto& [en, ut] : all_et) {
-            if (is_cpp_keyword(en) || !defined_names.insert(en).second) continue;
+            if ((has_proj_filter && !proj_idents.contains(en)) || is_cpp_keyword(en) || !defined_names.insert(en).second) continue;
             c_types_buf += "using " + en + " = " + ut + ";\n";
         }
         c_types_buf += "\n";
 
-        std::vector<std::string> all_ec(enum_consts.begin(), enum_consts.end());
+        std::vector<std::string> all_ec;
+        if (has_proj_filter) {
+            all_ec.assign(kept_ec_set.begin(), kept_ec_set.end());
+        } else {
+            all_ec.assign(enum_consts.begin(), enum_consts.end());
+        }
         std::sort(all_ec.begin(), all_ec.end());
         for (const auto& ec : all_ec) {
             if (is_cpp_keyword(ec) || !defined_names.insert(ec).second) continue;
@@ -1332,7 +1497,7 @@ int main(int argc, char** argv) {
                        "}\n"
                        "}  // namespace ftlc_sdk_sym\n\n";
         for (const auto& ex : all_ex) {
-            if (is_cpp_keyword(ex) || !defined_names.insert(ex).second) continue;
+            if ((has_proj_filter && !proj_idents.contains(ex)) || is_cpp_keyword(ex) || !defined_names.insert(ex).second) continue;
             c_types_buf += "inline ::ftlc_objc::id& __ftlc_sym_" + ex + "() { "
                            "static ::ftlc_objc::id& ref = ::ftlc_sdk_sym::load_id(\"" + ex + "\"); return ref; }\n"
                            "#define " + ex + " (__ftlc_sym_" + ex + "())\n";
@@ -1340,7 +1505,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> all_eb(extern_void_id_blocks.begin(), extern_void_id_blocks.end());
         std::sort(all_eb.begin(), all_eb.end());
         for (const auto& eb : all_eb) {
-            if (is_cpp_keyword(eb) || !defined_names.insert(eb).second) continue;
+            if ((has_proj_filter && !proj_idents.contains(eb)) || is_cpp_keyword(eb) || !defined_names.insert(eb).second) continue;
             c_types_buf += "inline ::ftlc_objc::Block<void(::ftlc_objc::id)> " + eb + " = nullptr;\n";
         }
 

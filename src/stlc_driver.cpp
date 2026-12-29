@@ -103,12 +103,27 @@ int run_cmd(const std::vector<std::string>& args, std::string* captured = nullpt
 }
 
 std::string detect_macos_sdk() {
+    for (const char* cand : {
+             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+             "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"}) {
+        if (fs::exists(cand)) return cand;
+    }
     std::string out;
     if (run_cmd({"xcrun", "--sdk", "macosx", "--show-sdk-path"}, &out) == 0) {
         while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
         if (!out.empty() && fs::exists(out)) return out;
     }
     return "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+}
+
+std::string resolve_xcode_usr_tool(const char* name) {
+    for (const char* dir : {
+             "/Applications/Xcode.app/Contents/Developer/usr/bin/",
+             "/Library/Developer/CommandLineTools/usr/bin/"}) {
+        std::string cand = std::string(dir) + name;
+        if (::access(cand.c_str(), X_OK) == 0) return cand;
+    }
+    return name;
 }
 
 struct PbxManifest {
@@ -140,7 +155,13 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
     struct TargetInfo {
         std::string name;
         std::string product_type;
+        std::string cfg_list_id;
         std::vector<std::string> phases;
+    };
+    struct BuildCfg {
+        std::string bridging;
+        std::string prefix;
+        std::string plist;
     };
 
     std::unordered_map<std::string, Node> groups;
@@ -150,31 +171,61 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
     std::unordered_map<std::string, std::string> build_file_to_ref;
     std::unordered_map<std::string, std::vector<std::string>> phase_files;
     std::unordered_map<std::string, std::string> phase_isa;
+    std::unordered_map<std::string, std::vector<std::string>> cfg_list_configs;
+    std::unordered_map<std::string, BuildCfg> build_cfgs;
+    std::string project_cfg_list_id;
+    std::string fallback_bridging, fallback_prefix, fallback_plist;
     std::vector<TargetInfo> targets;
     std::vector<std::string> local_swift_pkg_paths;
 
+    auto norm_setting_path = [&](std::string v, bool must_exist) -> std::string {
+        if (v.empty()) return {};
+        auto replace_var = [&](const std::string& var) {
+            std::size_t pos = 0;
+            while ((pos = v.find(var, pos)) != std::string::npos) {
+                v.replace(pos, var.size(), root.string());
+                pos += root.string().size();
+            }
+        };
+        replace_var("$(SRCROOT)");
+        replace_var("${SRCROOT}");
+        replace_var("$(PROJECT_DIR)");
+        replace_var("${PROJECT_DIR}");
+        if (v.contains("$(") || v.contains("${")) return {};
+        fs::path fp = fs::path(v).is_absolute() ? fs::path(v) : (root / v);
+        if (must_exist && !fs::exists(fp)) return {};
+        return fp.lexically_normal().string();
+    };
+
     std::istringstream iss(pbx);
     std::string line, cur_id, cur_isa;
-    bool in_files_list = false, in_phases_list = false, in_children_list = false;
+    bool in_files_list = false, in_phases_list = false, in_children_list = false, in_cfgs_list = false;
     TargetInfo cur_target;
     Node cur_group;
 
     while (std::getline(iss, line)) {
-        if (out.bridging_header.empty() && line.contains("SWIFT_OBJC_BRIDGING_HEADER = ")) {
+        if (line.contains("SWIFT_OBJC_BRIDGING_HEADER = ")) {
             auto p = line.find("SWIFT_OBJC_BRIDGING_HEADER = ") + 29;
-            std::string v = trim_quotes(line.substr(p));
-            if (!v.empty() && !v.contains("$(")) out.bridging_header = (root / v).lexically_normal().string();
+            std::string v = norm_setting_path(trim_quotes(line.substr(p)), true);
+            if (!v.empty()) {
+                if (fallback_bridging.empty()) fallback_bridging = v;
+                if (cur_isa == "XCBuildConfiguration" && !cur_id.empty()) build_cfgs[cur_id].bridging = v;
+            }
         }
-        if (out.prefix_header.empty() && line.contains("GCC_PREFIX_HEADER = ")) {
+        if (line.contains("GCC_PREFIX_HEADER = ")) {
             auto p = line.find("GCC_PREFIX_HEADER = ") + 20;
-            std::string v = trim_quotes(line.substr(p));
-            if (!v.empty() && !v.contains("$(")) out.prefix_header = (root / v).lexically_normal().string();
+            std::string v = norm_setting_path(trim_quotes(line.substr(p)), true);
+            if (!v.empty()) {
+                if (fallback_prefix.empty()) fallback_prefix = v;
+                if (cur_isa == "XCBuildConfiguration" && !cur_id.empty()) build_cfgs[cur_id].prefix = v;
+            }
         }
-        if (out.info_plist.empty() && line.contains("INFOPLIST_FILE = ")) {
+        if (line.contains("INFOPLIST_FILE = ")) {
             auto p = line.find("INFOPLIST_FILE = ") + 17;
-            std::string v = trim_quotes(line.substr(p));
-            if (!v.empty() && !v.contains("$(") && fs::exists(root / v)) {
-                out.info_plist = (root / v).lexically_normal().string();
+            std::string v = norm_setting_path(trim_quotes(line.substr(p)), true);
+            if (!v.empty()) {
+                if (fallback_plist.empty()) fallback_plist = v;
+                if (cur_isa == "XCBuildConfiguration" && !cur_id.empty()) build_cfgs[cur_id].plist = v;
             }
         }
         if (line.contains("isa = PBXBuildFile;")) {
@@ -201,9 +252,48 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
         if (line.size() > 2 && line[0] == '\t' && line[1] == '\t' && line[2] != '\t' && line.contains("= {")) {
             cur_id = extract_id_prefix(line);
             cur_isa.clear();
-            in_files_list = in_phases_list = in_children_list = false;
+            in_files_list = in_phases_list = in_children_list = in_cfgs_list = false;
             cur_target = {};
             cur_group = {};
+            continue;
+        }
+        if (line.contains("isa = XCBuildConfiguration;")) {
+            cur_isa = "XCBuildConfiguration";
+            continue;
+        }
+        if (cur_isa == "XCBuildConfiguration") {
+            if (line == "\t\t};") cur_isa.clear();
+            continue;
+        }
+        if (line.contains("isa = XCConfigurationList;")) {
+            cur_isa = "XCConfigurationList";
+            continue;
+        }
+        if (cur_isa == "XCConfigurationList") {
+            if (line.contains("buildConfigurations = (")) { in_cfgs_list = true; continue; }
+            if (in_cfgs_list) {
+                if (line.contains(");")) { in_cfgs_list = false; continue; }
+                std::string cid = trim_quotes(line);
+                if (auto c = cid.find("/*"); c != std::string::npos) cid = trim_quotes(cid.substr(0, c));
+                if (!cid.empty() && cid.back() == ',') cid.pop_back();
+                if (!cid.empty()) cfg_list_configs[cur_id].push_back(cid);
+                continue;
+            }
+            if (line == "\t\t};") cur_isa.clear();
+            continue;
+        }
+        if (line.contains("isa = PBXProject;")) {
+            cur_isa = "PBXProject";
+            continue;
+        }
+        if (cur_isa == "PBXProject") {
+            if (line.contains("buildConfigurationList = ")) {
+                std::string cid = trim_quotes(line.substr(line.find("buildConfigurationList = ") + 25));
+                if (auto c = cid.find("/*"); c != std::string::npos) cid = trim_quotes(cid.substr(0, c));
+                project_cfg_list_id = cid;
+                continue;
+            }
+            if (line == "\t\t};") cur_isa.clear();
             continue;
         }
         if (line.contains("isa = PBXGroup;") || line.contains("isa = PBXVariantGroup;")) {
@@ -280,6 +370,12 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
                 cur_target.product_type = trim_quotes(line.substr(line.find("productType = ") + 14));
                 continue;
             }
+            if (line.contains("\t\t\tbuildConfigurationList = ")) {
+                std::string cid = trim_quotes(line.substr(line.find("buildConfigurationList = ") + 25));
+                if (auto c = cid.find("/*"); c != std::string::npos) cid = trim_quotes(cid.substr(0, c));
+                cur_target.cfg_list_id = cid;
+                continue;
+            }
             if (line == "\t\t};") {
                 if (!cur_target.name.empty()) targets.push_back(std::move(cur_target));
                 cur_isa.clear();
@@ -326,14 +422,24 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
         return full.lexically_normal().string();
     };
 
-    // Auto-select targets if none specified: pick primary application target
+    // Auto-select targets if none specified: pick primary application target (preferring xcodeproj stem)
+    const std::string proj_stem = pbx_path.parent_path().stem().string();
     std::unordered_set<std::string> active_targets = wanted_targets;
     if (active_targets.empty()) {
         for (const auto& t : targets) {
-            if (t.product_type == "com.apple.product-type.application") {
+            if (t.product_type == "com.apple.product-type.application" && t.name == proj_stem) {
                 active_targets.insert(t.name);
                 if (out.product_name.empty()) out.product_name = t.name;
                 break;
+            }
+        }
+        if (active_targets.empty()) {
+            for (const auto& t : targets) {
+                if (t.product_type == "com.apple.product-type.application") {
+                    active_targets.insert(t.name);
+                    if (out.product_name.empty()) out.product_name = t.name;
+                    break;
+                }
             }
         }
         if (active_targets.empty() && !targets.empty()) {
@@ -342,12 +448,62 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
         }
     } else if (out.product_name.empty()) {
         for (const auto& t : targets) {
-            if (active_targets.contains(t.name) && t.product_type == "com.apple.product-type.application") {
+            if (active_targets.contains(t.name) && t.product_type == "com.apple.product-type.application" && t.name == proj_stem) {
                 out.product_name = t.name;
                 break;
             }
         }
+        if (out.product_name.empty()) {
+            for (const auto& t : targets) {
+                if (active_targets.contains(t.name) && t.product_type == "com.apple.product-type.application") {
+                    out.product_name = t.name;
+                    break;
+                }
+            }
+        }
         if (out.product_name.empty()) out.product_name = *active_targets.begin();
+    }
+
+    // Resolve build settings scoped to active_targets (App target -> non-ThirdParty active targets -> PBXProject -> rest)
+    {
+        std::vector<std::string> ordered_cfg_lists;
+        for (const auto& t : targets) {
+            if (active_targets.contains(t.name) && t.product_type == "com.apple.product-type.application" && t.name == out.product_name) {
+                if (!t.cfg_list_id.empty()) ordered_cfg_lists.push_back(t.cfg_list_id);
+            }
+        }
+        for (const auto& t : targets) {
+            if (active_targets.contains(t.name) && t.product_type == "com.apple.product-type.application" && t.name != out.product_name) {
+                if (!t.cfg_list_id.empty()) ordered_cfg_lists.push_back(t.cfg_list_id);
+            }
+        }
+        std::vector<std::string> third_party_cfg_lists;
+        for (const auto& t : targets) {
+            if (!active_targets.contains(t.name) || t.product_type == "com.apple.product-type.application" || t.cfg_list_id.empty()) continue;
+            bool is_tp = false;
+            for (const auto& cid : cfg_list_configs[t.cfg_list_id]) {
+                const auto& bc = build_cfgs[cid];
+                if (bc.prefix.contains("/ThirdParty/") || bc.bridging.contains("/ThirdParty/")) { is_tp = true; break; }
+            }
+            if (is_tp) third_party_cfg_lists.push_back(t.cfg_list_id);
+            else ordered_cfg_lists.push_back(t.cfg_list_id);
+        }
+        if (!project_cfg_list_id.empty()) ordered_cfg_lists.push_back(project_cfg_list_id);
+        for (auto& id : third_party_cfg_lists) ordered_cfg_lists.push_back(std::move(id));
+
+        for (const auto& clid : ordered_cfg_lists) {
+            auto it = cfg_list_configs.find(clid);
+            if (it == cfg_list_configs.end()) continue;
+            for (const auto& cid : it->second) {
+                const auto& bc = build_cfgs[cid];
+                if (out.bridging_header.empty() && !bc.bridging.empty()) out.bridging_header = bc.bridging;
+                if (out.prefix_header.empty() && !bc.prefix.empty()) out.prefix_header = bc.prefix;
+                if (out.info_plist.empty() && !bc.plist.empty()) out.info_plist = bc.plist;
+            }
+        }
+        if (out.bridging_header.empty()) out.bridging_header = fallback_bridging;
+        if (out.prefix_header.empty()) out.prefix_header = fallback_prefix;
+        if (out.info_plist.empty()) out.info_plist = fallback_plist;
     }
 
     std::unordered_set<std::string> seen;
@@ -532,6 +688,7 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+    xcodeproj = fs::weakly_canonical(xcodeproj);
 
     const fs::path pbx_path = fs::is_directory(xcodeproj) ? (xcodeproj / "project.pbxproj") : xcodeproj;
     const fs::path repo_root = fs::is_directory(xcodeproj) ? xcodeproj.parent_path() : xcodeproj.parent_path().parent_path();
@@ -622,18 +779,20 @@ int main(int argc, char** argv) {
             std::size_t idx;
         };
         std::vector<ResTask> rtasks;
-        for (std::size_t i = 0; i < mf.embedded_frameworks.size(); ++i) rtasks.push_back({2, i});
         if (!mf.xcassets_dirs.empty()) rtasks.push_back({1, 0});
         for (std::size_t i = 0; i < mf.xib_files.size(); ++i) rtasks.push_back({0, i});
+        for (std::size_t i = 0; i < mf.embedded_frameworks.size(); ++i) rtasks.push_back({2, i});
 
         if (!rtasks.empty()) {
+            const std::string ibtool_bin = resolve_xcode_usr_tool("ibtool");
+            const std::string actool_bin = resolve_xcode_usr_tool("actool");
             unsigned rnt = std::thread::hardware_concurrency();
             if (rnt == 0) rnt = 8;
             if (rnt > rtasks.size()) rnt = static_cast<unsigned>(rtasks.size());
             auto next_rt = std::make_shared<std::atomic<std::size_t>>(0);
             auto rtasks_sp = std::make_shared<std::vector<ResTask>>(std::move(rtasks));
             for (unsigned t = 0; t < rnt; ++t) {
-                res_pool.emplace_back([&, next_rt, rtasks_sp]() {
+                res_pool.emplace_back([&, next_rt, rtasks_sp, ibtool_bin, actool_bin]() {
                     while (true) {
                         std::size_t ti = next_rt->fetch_add(1, std::memory_order_relaxed);
                         if (ti >= rtasks_sp->size()) break;
@@ -644,10 +803,10 @@ int main(int argc, char** argv) {
                             std::string ext = p.extension().string();
                             fs::path out_nib = res_dir / (p.stem().string() + (ext == ".storyboard" ? ".storyboardc" : ".nib"));
                             std::string log;
-                            run_cmd({"ibtool", "--compile", out_nib.string(), xib}, &log);
+                            run_cmd({ibtool_bin, "--compile", out_nib.string(), xib}, &log);
                         } else if (rt.kind == 1) {
                             std::string log;
-                            std::vector<std::string> ac = {"actool", "--compile", res_dir.string(), "--platform", "macosx", "--minimum-deployment-target", "13.0"};
+                            std::vector<std::string> ac = {actool_bin, "--compile", res_dir.string(), "--platform", "macosx", "--minimum-deployment-target", "13.0"};
                             for (const auto& a : mf.xcassets_dirs) ac.push_back(a);
                             run_cmd(ac, &log);
                         } else if (rt.kind == 2) {
@@ -660,8 +819,9 @@ int main(int argc, char** argv) {
                                 fs::copy(fw, dst,
                                          fs::copy_options::recursive | fs::copy_options::overwrite_existing | fs::copy_options::copy_symlinks, ec);
                             }
-                            std::string vlog;
-                            if (run_cmd({"codesign", "-v", "--strict", dst.string()}, &vlog) != 0) {
+                            const bool has_sig = fs::exists(dst / "Versions/Current/_CodeSignature/CodeResources", ec) ||
+                                                 fs::exists(dst / "_CodeSignature/CodeResources", ec);
+                            if (!has_sig) {
                                 std::string slog;
                                 if (run_cmd({"codesign", "--force", "--deep", "--sign", "-", dst.string()}, &slog) != 0) {
                                     all_fws_signed.store(false, std::memory_order_relaxed);
@@ -990,7 +1150,8 @@ int main(int argc, char** argv) {
         }
 
         std::vector<std::pair<fs::path, fs::path>> sw_jobs;
-        if (num_shards > 0 && static_cast<std::size_t>(num_shards) < unit_files.size()) {
+        const int eff_shards = no_link ? num_shards : 1;
+        if (eff_shards > 0 && static_cast<std::size_t>(eff_shards) < unit_files.size()) {
             const fs::path shard_dir = obj_swift_dir / "_shards";
             fs::create_directories(shard_dir);
             std::vector<std::pair<std::uintmax_t, std::size_t>> sized;
@@ -999,8 +1160,8 @@ int main(int argc, char** argv) {
                 sized.emplace_back(fs::file_size(unit_files[i], ec), i);
             }
             std::sort(sized.rbegin(), sized.rend());
-            std::vector<std::uintmax_t> load(static_cast<std::size_t>(num_shards), 0);
-            std::vector<std::vector<std::size_t>> bins(static_cast<std::size_t>(num_shards));
+            std::vector<std::uintmax_t> load(static_cast<std::size_t>(eff_shards), 0);
+            std::vector<std::vector<std::size_t>> bins(static_cast<std::size_t>(eff_shards));
             for (const auto& [sz, idx] : sized) {
                 std::size_t best = 0;
                 for (std::size_t b = 1; b < load.size(); ++b) {
@@ -1009,9 +1170,9 @@ int main(int argc, char** argv) {
                 bins[best].push_back(idx);
                 load[best] += sz + 64;
             }
-            sw_jobs.resize(static_cast<std::size_t>(num_shards));
-            swift_srcs.resize(static_cast<std::size_t>(num_shards));
-            swift_objs.resize(static_cast<std::size_t>(num_shards));
+            sw_jobs.resize(static_cast<std::size_t>(eff_shards));
+            swift_srcs.resize(static_cast<std::size_t>(eff_shards));
+            swift_objs.resize(static_cast<std::size_t>(eff_shards));
             auto build_one_shard = [&](int s) {
                 auto& bin = bins[static_cast<std::size_t>(s)];
                 std::sort(bin.begin(), bin.end());
@@ -1041,18 +1202,18 @@ int main(int argc, char** argv) {
                 swift_srcs[su] = src;
                 swift_objs[su] = obj;
             };
-            if (num_shards < 8 || unit_files.size() < 64) {
-                for (int s = 0; s < num_shards; ++s) build_one_shard(s);
+            if (eff_shards < 8 || unit_files.size() < 64) {
+                for (int s = 0; s < eff_shards; ++s) build_one_shard(s);
             } else {
                 std::atomic<int> snext{0};
-                const unsigned snt = std::min<unsigned>(nt, static_cast<unsigned>(num_shards));
+                const unsigned snt = std::min<unsigned>(nt, static_cast<unsigned>(eff_shards));
                 std::vector<std::thread> spool;
                 spool.reserve(snt);
                 for (unsigned t = 0; t < snt; ++t) {
                     spool.emplace_back([&]() {
                         while (true) {
                             int s = snext.fetch_add(1, std::memory_order_relaxed);
-                            if (s >= num_shards) break;
+                            if (s >= eff_shards) break;
                             build_one_shard(s);
                         }
                     });
