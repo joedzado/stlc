@@ -14956,16 +14956,11 @@ struct Codegen {
                         const std::string dc_expr = (dc_it != dot_c_int_enum.end()) ? dc_it->second : std::string{};
                         const std::string st_ok = "(((requires { _T::" + dn + "; } && !requires { &_T::" + dn + "; }) || (requires { &_T::" + dn + "; } && !std::is_member_object_pointer_v<decltype(&_T::" + dn + ")>)) && !requires { _T::" + dn + "(); } && std::is_convertible_v<decltype(_T::" + dn + "), _T>)";
                         const std::string st_fn = "(requires { _T::" + dn + "(); })";
+                        const std::string has_st = "(requires { _T::_static_" + dn + "(); } || requires { _T::_static_" + dn + "; } || " + st_ok + " || " + st_fn + ")";
                         out += "struct _d_" + dn + " {\n"
                                "  using _is_ftlc_dot = void;\n"
-                               "  template <typename _T> requires requires { _T::_static_" + dn + "(); } operator _T() const { return _T::_static_" + dn + "(); }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && requires { _T::_static_" + dn + "; }) operator _T() const { return _T::_static_" + dn + "; }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_ok + ") operator _T() const { return _T::" + dn + "; }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_fn + ") operator _T() const { static thread_local bool _in = false; if (_in) return _T{}; _in = true; auto _r = _T::" + dn + "(); _in = false; return _r; }\n"
-                               "  template <typename _T> requires requires { _T::_static_" + dn + "(); } operator std::optional<_T>() const { return _T::_static_" + dn + "(); }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && requires { _T::_static_" + dn + "; }) operator std::optional<_T>() const { return _T::_static_" + dn + "; }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_ok + ") operator std::optional<_T>() const { return _T::" + dn + "; }\n"
-                               "  template <typename _T> requires (!requires { _T::_static_" + dn + "(); } && !requires { _T::_static_" + dn + "; } && " + st_fn + ") operator std::optional<_T>() const { return _T::" + dn + "(); }\n";
+                               "  template <typename _T> requires " + has_st + " operator _T() const { if constexpr (requires { _T::_static_" + dn + "(); }) return _T::_static_" + dn + "(); else if constexpr (requires { _T::_static_" + dn + "; }) return _T::_static_" + dn + "; else if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else { static thread_local bool _in = false; if (_in) return _T{}; _in = true; auto _r = _T::" + dn + "(); _in = false; return _r; } }\n"
+                               "  template <typename _T> requires " + has_st + " operator std::optional<_T>() const { if constexpr (requires { _T::_static_" + dn + "(); }) return _T::_static_" + dn + "(); else if constexpr (requires { _T::_static_" + dn + "; }) return _T::_static_" + dn + "; else if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else return _T::" + dn + "(); }\n";
                         if (dn == "none") {
                             out += "  template <typename _T> requires (!requires { _T::none; } && !requires { _T::none(); }) operator std::optional<_T>() const { return std::nullopt; }\n";
                         } else if (dn == "infinity") {
