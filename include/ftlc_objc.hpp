@@ -243,7 +243,7 @@ inline id make_objc_block(void* native_invoke_ptr, Fn&& fn) {
 }
 
 extern "C" __attribute__((noinline)) inline void __ftlc_apple_blk_noop(void*) {}
-FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_apple_blk_noop, __ftlc_apple_blk_noop(reinterpret_cast<void*>(_v)))
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_apple_blk_noop, __ftlc_apple_blk_noop(reinterpret_cast<void*>(_v)))
 
 inline void* make_apple_noop_block() {
     static const BlockDescriptor desc{0, sizeof(BlockHeader)};
@@ -292,7 +292,7 @@ struct StrongId {
 };
 
 template <typename T>
-inline auto wrap_msg_arg(T v) {
+[[gnu::always_inline]] inline auto wrap_msg_arg(T v) {
     using D = std::decay_t<T>;
     if constexpr (std::is_same_v<D, StrongId>) {
         return v.p;
@@ -315,21 +315,21 @@ template <typename T>
 struct MsgArgHolder {
     static constexpr bool is_blk = false;
     T val;
-    T abi_arg(bool) const { return val; }
+    [[gnu::always_inline]] T abi_arg(bool) const { return val; }
 };
 
 template <typename Sig>
 struct MsgArgHolder<Block<Sig>> {
     static constexpr bool is_blk = true;
     Block<Sig> val;
-    const void* abi_arg(bool is_local) const {
+    [[gnu::always_inline]] const void* abi_arg(bool is_local) const {
         if (!val) return nullptr;
         return is_local ? static_cast<const void*>(&val) : make_apple_noop_block();
     }
 };
 
 template <typename T>
-inline auto hold_msg_arg(T v) {
+[[gnu::always_inline]] inline auto hold_msg_arg(T v) {
     auto w = wrap_msg_arg(std::move(v));
     return MsgArgHolder<decltype(w)>{std::move(w)};
 }
@@ -1139,6 +1139,16 @@ inline bool should_skip_empty_xpc_iface(id receiver, SEL selector) {
     return false;
 }
 
+template <typename A0, typename... Rest>
+[[gnu::always_inline]] inline const A0& pack_arg0(const A0& a0, const Rest&...) {
+    return a0;
+}
+
+template <typename A0, typename A1, typename... Rest>
+[[gnu::always_inline]] inline const A1& pack_arg1(const A0&, const A1& a1, const Rest&...) {
+    return a1;
+}
+
 template <typename Ret = id, typename... Args>
 inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
     if (!receiver) {
@@ -1155,13 +1165,12 @@ inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
         static SEL s_ins = sel("insertObject:atIndex:");
         static SEL s_sok = sel("setObject:forKey:");
         if (selector == s_ins || selector == s_sok) {
-            auto tup = std::tuple<Args...>(args...);
-            auto a0 = std::get<0>(tup);
+            const auto& a0 = pack_arg0(args...);
             if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
                 if (!a0) { if constexpr (!std::is_void_v<Ret>) return Ret{}; else return; }
             }
             if (selector == s_sok) {
-                auto a1 = std::get<1>(tup);
+                const auto& a1 = pack_arg1(args...);
                 if constexpr (std::is_pointer_v<std::decay_t<decltype(a1)>> || std::is_same_v<std::decay_t<decltype(a1)>, std::nullptr_t>) {
                     if (!a1) { if constexpr (!std::is_void_v<Ret>) return Ret{}; else return; }
                 }
@@ -1172,7 +1181,7 @@ inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
         static SEL s_add = sel("addObject:");
         static SEL s_st = sel("setTitle:");
         if (selector == s_add || selector == s_st) {
-            auto a0 = std::get<0>(std::tuple<Args...>(args...));
+            const auto& a0 = pack_arg0(args...);
             if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
                 if (!a0) { if constexpr (!std::is_void_v<Ret>) return Ret{}; else return; }
             }
@@ -1192,7 +1201,7 @@ inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
     if constexpr (std::is_same_v<Ret, id> && sizeof...(Args) == 1) {
         static SEL s_aba = sel("arrayByAddingObject:");
         if (selector == s_aba) {
-            auto a0 = std::get<0>(std::tuple<Args...>(args...));
+            const auto& a0 = pack_arg0(args...);
             if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
                 if (!a0) return receiver;
             }
@@ -1205,7 +1214,7 @@ template <typename H>
 inline bool try_apple_block_collection_op(id receiver, SEL selector, const H& h);
 
 template <typename Ret = id, typename... Holders>
-inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
+[[gnu::always_inline]] inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
     bool local = true;
     if constexpr ((Holders::is_blk || ...)) {
         local = is_local_imp(lookup_imp(receiver, selector));
@@ -1219,17 +1228,17 @@ inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
 }
 
 template <typename Ret = id, typename... Args>
-inline Ret msg_send(id receiver, SEL selector, Args... args) {
+[[gnu::always_inline]] inline Ret msg_send(id receiver, SEL selector, Args... args) {
     return msg_send_held<Ret>(receiver, selector, hold_msg_arg(std::move(args))...);
 }
 
 template <typename Ret = id, typename... Args>
-inline Ret msg_send(const void* receiver, SEL selector, Args... args) {
+[[gnu::always_inline]] inline Ret msg_send(const void* receiver, SEL selector, Args... args) {
     return msg_send<Ret>(const_cast<id>(receiver), selector, args...);
 }
 
 template <typename Ret = id, typename... Args>
-inline Ret msg_send(const StrongId& receiver, SEL selector, Args... args) {
+[[gnu::always_inline]] inline Ret msg_send(const StrongId& receiver, SEL selector, Args... args) {
     return msg_send<Ret>(receiver.p, selector, args...);
 }
 
@@ -2261,9 +2270,14 @@ inline bool is_synth_imp(void* imp) {
     return false;
 }
 
+template <typename F>
+inline void synth_copy_assign(void* d, const void* s) {
+    *static_cast<F*>(d) = *static_cast<const F*>(s);
+}
+
 template <typename FieldT, bool IsCopy>
-inline SynthPropEntry make_synth_prop(const char* getter_sel, const char* setter_sel,
-                                      void* (*base_fn)(const void*), std::uint32_t offset) {
+constexpr SynthPropEntry make_synth_prop(const char* getter_sel, const char* setter_sel,
+                                         void* (*base_fn)(const void*), std::uint32_t offset) {
     using RawT = std::remove_reference_t<FieldT>;
     using F = std::remove_cv_t<RawT>;
     if constexpr (std::is_array_v<F>) {
@@ -2304,7 +2318,7 @@ inline SynthPropEntry make_synth_prop(const char* getter_sel, const char* setter
             sk = SynthSetKind::Struct;
             if constexpr (!std::is_trivially_copyable_v<F>) {
                 if constexpr (!std::is_const_v<RawT> && std::is_copy_assignable_v<F>) {
-                    copy_fn = +[](void* d, const void* s) { *static_cast<F*>(d) = *static_cast<const F*>(s); };
+                    copy_fn = &synth_copy_assign<F>;
                 } else {
                     eff_set = nullptr;
                 }
@@ -2344,6 +2358,10 @@ inline void register_synth_props(Class cls, const SynthPropEntry* entries, std::
     ::ftlc_objc::make_synth_prop<decltype((ivp)->fld), is_cpy>( \
         get_s, set_s, base_fn, \
         static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&reinterpret_cast<const volatile char&>((ivp)->fld)) - 0x1000ULL))
+
+#define FTLC_SYNTH_PROP_CX(get_s, set_s, base_fn, IvStruct, fld, is_cpy) \
+    ::ftlc_objc::make_synth_prop<decltype(std::declval<IvStruct>().fld), is_cpy>( \
+        get_s, set_s, base_fn, static_cast<std::uint32_t>(__builtin_offsetof(IvStruct, fld)))
 
 template <typename T, typename U>
 inline T bridge_cast(U val) {
@@ -2551,19 +2569,8 @@ inline id ns_dict(Args&&... args) {
 
 }  // namespace ftlc_objc
 
-// Cached function-local Class / SEL lookups (avoid hitting libobjc hash tables in hot loops).
-#define FTLC_CLASS(name_literal)                                 \
-    ([]() -> ::ftlc_objc::Class {                                \
-        static ::ftlc_objc::Class cached =                       \
-            ::ftlc_objc::get_class(name_literal);                \
-        return cached;                                           \
-    }())
-
-#define FTLC_SEL(name_literal)                                   \
-    ([]() -> ::ftlc_objc::SEL {                                  \
-        static ::ftlc_objc::SEL cached =                         \
-            ::ftlc_objc::sel(name_literal);                      \
-        return cached;                                           \
-    }())
+// Direct Class / SEL lookups (avoids 100k+ static local variables / lambdas / guards in large projects).
+#define FTLC_CLASS(name_literal) (::ftlc_objc::get_class(name_literal))
+#define FTLC_SEL(name_literal)   (::ftlc_objc::sel(name_literal))
 
 #endif  // FTLC_OBJC_HPP

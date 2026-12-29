@@ -478,7 +478,7 @@ extern "C" __attribute__((noinline)) inline void __ftlc_gcd_trampoline(void* ctx
     try { (*fn)(); } catch (...) {}
     delete fn;
 }
-FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_gcd_trampoline, __ftlc_gcd_trampoline(reinterpret_cast<void*>(_v)))
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_gcd_trampoline, __ftlc_gcd_trampoline(reinterpret_cast<void*>(_v)))
 
 template <typename F>
 inline void dispatch_async(dispatch_queue_t, F&& block) {
@@ -497,7 +497,7 @@ extern "C" __attribute__((noinline)) inline void __ftlc_gcd_sync_trampoline(void
     auto* fn = static_cast<std::function<void()>*>(ctx);
     try { (*fn)(); } catch (...) {}
 }
-FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_gcd_sync_trampoline, __ftlc_gcd_sync_trampoline(reinterpret_cast<void*>(_v)))
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_gcd_sync_trampoline, __ftlc_gcd_sync_trampoline(reinterpret_cast<void*>(_v)))
 
 template <typename F>
 inline void dispatch_sync(dispatch_queue_t q, F&& block) {
@@ -612,13 +612,13 @@ extern "C" __attribute__((noinline)) inline void __ftlc_ds_event_trampoline(void
     auto* ctx = static_cast<__ftlc_DispatchSourceCtx*>(p);
     try { if (ctx->event_fn) ctx->event_fn(); } catch (...) {}
 }
-FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_ds_event_trampoline, __ftlc_ds_event_trampoline(reinterpret_cast<void*>(_v)))
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_ds_event_trampoline, __ftlc_ds_event_trampoline(reinterpret_cast<void*>(_v)))
 extern "C" __attribute__((noinline)) inline void __ftlc_ds_cancel_trampoline(void* p) {
     if (!p) return;
     auto* ctx = static_cast<__ftlc_DispatchSourceCtx*>(p);
     try { if (ctx->cancel_fn) ctx->cancel_fn(); } catch (...) {}
 }
-FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_ds_cancel_trampoline, __ftlc_ds_cancel_trampoline(reinterpret_cast<void*>(_v)))
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_ds_cancel_trampoline, __ftlc_ds_cancel_trampoline(reinterpret_cast<void*>(_v)))
 
 inline dispatch_source_t dispatch_source_create(dispatch_source_type_t type, std::uintptr_t handle, unsigned long mask, dispatch_queue_t) {
     dispatch_queue_t mq = dispatch_get_main_queue();

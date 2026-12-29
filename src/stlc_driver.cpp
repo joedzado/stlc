@@ -1353,6 +1353,7 @@ int main(int argc, char** argv) {
         "-I" + sdk_dir.string(),
         "-I" + gen_swift_dir.string()
     };
+    if (std::getenv("STLC_TIME")) link_args.push_back("--time");
     for (const auto& d : defines) link_args.push_back("-D" + d);
     for (const auto& d : mf.inc_dirs) {
         link_args.push_back("-I");
@@ -1441,6 +1442,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double dt_link = elapsed_s(t_link);
+    if (std::getenv("STLC_TIME") && !link_log.empty()) std::fprintf(stderr, "%s\n", link_log.c_str());
     std::printf("[stlc] Link: %.2fs -> %s\n", dt_link, bin_path.c_str());
 
     // Phase 7: ftlc-bind + join overlapped resource workers + codesign

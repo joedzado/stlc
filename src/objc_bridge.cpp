@@ -1693,14 +1693,14 @@ SwiftObjCExport emit_swift_objc_exports(
                                         cpp += "    if (!_cached) _cached = ::ftlc_objc::msg_send<::ftlc_objc::id>(_self, ::ftlc_objc::sel(\"new\"));\n";
                                         cpp += "    return _cached;\n}\n";
                                     } else {
-                                        cpp += "    try {\n        return [&]<typename _C = " + qual_cls + ">() -> " + pabi + " {\n";
+                                        cpp += "    try {\n        return [&]<typename _C = " + qual_cls + ">() [[gnu::always_inline]] -> " + pabi + " {\n";
                                         cpp += "            if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "()); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "());\n";
                                         cpp += "            else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
                                         cpp += "        }();\n    } catch (...) { return " + pabi + "{}; }\n}\n";
                                     }
                                 } else if (!b.has_getter) {
                                     cpp += "    auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
-                                    cpp += "    return [&](auto& _o) -> " + pabi + " {\n";
+                                    cpp += "    return [&](auto& _o) [[gnu::always_inline]] -> " + pabi + " {\n";
                                     cpp += "        if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + ");\n";
                                     cpp += "        else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
                                     cpp += "    }(_inst);\n}\n";
@@ -1710,7 +1710,7 @@ SwiftObjCExport emit_swift_objc_exports(
                                     cpp += "    struct _ReGuard { ::ftlc_objc::id& r; ::ftlc_objc::id prev; ~_ReGuard() { r = prev; } } _rg{_in_self, _in_self};\n";
                                     cpp += "    _in_self = _self;\n";
                                     cpp += "    try {\n        auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
-                                    cpp += "        return [&](auto& _o) -> " + pabi + " {\n";
+                                    cpp += "        return [&](auto& _o) [[gnu::always_inline]] -> " + pabi + " {\n";
                                     cpp += "            if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "()); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "());\n";
                                     cpp += "            else if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + ");\n";
                                     cpp += "            else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
@@ -1742,7 +1742,7 @@ SwiftObjCExport emit_swift_objc_exports(
                                 if (emitted_imps.insert(simp).second) {
                                     cpp += "extern \"C\" __attribute__((noinline)) void " + simp + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd, " + pabi + " _val) {\n";
                                     cpp += "    auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
-                                    cpp += "    [&](auto& _o) {\n";
+                                    cpp += "    [&](auto& _o) [[gnu::always_inline]] {\n";
                                     cpp += "        if constexpr (requires { ::ftlc_bridge::set_swift_prop(_o." + cpp_prop + ", _val); }) ::ftlc_bridge::set_swift_prop(_o." + cpp_prop + ", _val);\n";
                                     cpp += "        else __ftlc_sw_pset_" + kind + "(_self, _cmd, _val);\n";
                                     cpp += "    }(_inst);\n}\n";
@@ -1874,7 +1874,7 @@ SwiftObjCExport emit_swift_objc_exports(
                                 args_str += ip_exprs[pi];
                             }
                             cpp += ") {\n    _self = __ftlc_sw_init_self(_self, _cmd);\n    if (!_self) return nullptr;\n";
-                            cpp += "    try {\n        [&]<typename _C = " + qual_cls + ">() {\n";
+                            cpp += "    try {\n        [&]<typename _C = " + qual_cls + ">() [[gnu::always_inline]] {\n";
                             cpp += "            if constexpr (requires { _C(" + args_str + "); }) {\n";
                             cpp += "                ::ftlc_bridge::swift_instance<_C>(_self) = _C(" + args_str + ");\n";
                             cpp += "                ::ftlc_bridge::bind_self(::ftlc_bridge::swift_instance<_C>(_self), _self);\n";
@@ -2151,16 +2151,16 @@ SwiftObjCExport emit_swift_objc_exports(
 
             if (ret.is_void) {
                 if (is_static) {
-                    cpp += "    try { [&]<typename _C = " + qual_cls + ">() { if constexpr (requires { " + call + "; }) { " + call + "; } }(); } catch (...) {}\n";
+                    cpp += "    try { [&]<typename _C = " + qual_cls + ">() [[gnu::always_inline]] { if constexpr (requires { " + call + "; }) { " + call + "; } }(); } catch (...) {}\n";
                 } else {
-                    cpp += "    try { [&](auto& _o) { if constexpr (requires { " + call + "; }) { " + call + "; } }(_inst); } catch (...) {}\n";
+                    cpp += "    try { [&](auto& _o) [[gnu::always_inline]] { if constexpr (requires { " + call + "; }) { " + call + "; } }(_inst); } catch (...) {}\n";
                 }
             } else if (ret_is_swift_cls) {
                 cpp += "    try {\n";
                 if (is_static) {
-                    cpp += "        return [&]<typename _C = " + qual_cls + ">() -> ::ftlc_objc::id {\n";
+                    cpp += "        return [&]<typename _C = " + qual_cls + ">() [[gnu::always_inline]] -> ::ftlc_objc::id {\n";
                 } else {
-                    cpp += "        return [&](auto& _o) -> ::ftlc_objc::id {\n";
+                    cpp += "        return [&](auto& _o) [[gnu::always_inline]] -> ::ftlc_objc::id {\n";
                 }
                 cpp += "            if constexpr (requires { " + call + "; }) {\n";
                 cpp += "                auto _res = " + call + ";\n";
@@ -2175,9 +2175,9 @@ SwiftObjCExport emit_swift_objc_exports(
                 cpp += "    return nullptr;\n";
             } else {
                 if (is_static) {
-                    cpp += "    try { return [&]<typename _C = " + qual_cls + ">() -> " + ret_abi + " { if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + "); return " + ret_abi + "{}; }(); } catch (...) {}\n";
+                    cpp += "    try { return [&]<typename _C = " + qual_cls + ">() [[gnu::always_inline]] -> " + ret_abi + " { if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + "); return " + ret_abi + "{}; }(); } catch (...) {}\n";
                 } else {
-                    cpp += "    try { return [&](auto& _o) -> " + ret_abi + " { if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + "); return " + ret_abi + "{}; }(_inst); } catch (...) {}\n";
+                    cpp += "    try { return [&](auto& _o) [[gnu::always_inline]] -> " + ret_abi + " { if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + "); return " + ret_abi + "{}; }(_inst); } catch (...) {}\n";
                 }
                 cpp += "    return " + ret_abi + "{};\n";
             }
@@ -2223,6 +2223,28 @@ SwiftObjCExport emit_swift_objc_exports(
         };
         for (std::size_t i = 0; i < class_regs.size(); ++i) dfs(dfs, i);
 
+        auto shared_imp_code = [](const std::string& imp) -> int {
+            if (imp == "__ftlc_sw_noop_void") return 1;
+            if (imp == "__ftlc_sw_noop_id") return 2;
+            if (imp == "__ftlc_sw_noop_i64") return 3;
+            if (imp == "__ftlc_sw_noop_f64") return 4;
+            if (imp == "__ftlc_sw_noop_f32") return 5;
+            if (imp == "__ftlc_sw_init_self") return 6;
+            if (imp == "__ftlc_sw_factory_self") return 7;
+            if (imp == "__ftlc_sw_run_blk0") return 8;
+            if (imp == "__ftlc_sw_pass_comp2_4") return 9;
+            if (imp == "__ftlc_sw_pget_id") return 10;
+            if (imp == "__ftlc_sw_pset_id") return 11;
+            if (imp == "__ftlc_sw_pget_i64") return 12;
+            if (imp == "__ftlc_sw_pset_i64") return 13;
+            if (imp == "__ftlc_sw_pget_i8") return 14;
+            if (imp == "__ftlc_sw_pset_i8") return 15;
+            if (imp == "__ftlc_sw_pget_f64") return 16;
+            if (imp == "__ftlc_sw_pset_f64") return 17;
+            if (imp == "__ftlc_sw_pget_f32") return 18;
+            if (imp == "__ftlc_sw_pset_f32") return 19;
+            return 0;
+        };
         // Emit chunked noinline registration batches so __ftl_global_init stays tiny.
         constexpr std::size_t kBatchSize = 64;
         std::size_t batch_idx = 0;
@@ -2234,7 +2256,20 @@ SwiftObjCExport emit_swift_objc_exports(
                 const auto& cr = class_regs[order[k]];
                 cpp += "    {\n";
                 cpp += "        ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + cr.objc_name + "\", \"" + cr.super_objc + "\");\n";
+                std::size_t shared_n = 0;
+                for (const auto& r : cr.regs) if (emit_units_mode && shared_imp_code(r.imp_name) > 0) ++shared_n;
+                if (shared_n > 0) {
+                    cpp += "        static constexpr __FtlcSwSharedReg _sr[] = {\n";
+                    for (const auto& r : cr.regs) {
+                        int sc = shared_imp_code(r.imp_name);
+                        if (sc > 0) {
+                            cpp += "            {\"" + r.sel + "\", " + std::to_string(sc) + ", " + (r.is_class ? "1" : "0") + "},\n";
+                        }
+                    }
+                    cpp += "        };\n        __ftlc_sw_reg_shared(_c, _sr, " + std::to_string(shared_n) + ");\n";
+                }
                 for (const auto& r : cr.regs) {
+                    if (emit_units_mode && shared_imp_code(r.imp_name) > 0) continue;
                     cpp += r.is_class ? "        ::ftlc_objc::add_class_method(_c, \""
                                       : "        ::ftlc_objc::add_method(_c, \"";
                     cpp += r.sel + "\", __ftlc_np_" + r.imp_name + "());\n";
@@ -2258,7 +2293,25 @@ SwiftObjCExport emit_swift_objc_exports(
                 for (std::size_t k = start; k < end; ++k) {
                     const std::string& cname = ext_names[k];
                     cpp += "    if (::ftlc_objc::Class _c = ::ftlc_objc::get_class(\"" + cname + "\")) {\n";
-                    for (const auto& r : objc_ext_regs[cname]) {
+                    const auto& eregs = objc_ext_regs[cname];
+                    std::size_t shared_n = 0;
+                    for (const auto& r : eregs) if (emit_units_mode && shared_imp_code(r.imp_name) > 0) ++shared_n;
+                    if (shared_n > 0) {
+                        cpp += "        static constexpr __FtlcSwSharedReg _sr[] = {\n";
+                        for (const auto& r : eregs) {
+                            int sc = shared_imp_code(r.imp_name);
+                            if (sc > 0) {
+                                const bool is_fb = r.imp_name.starts_with("__ftlc_sw_noop_") ||
+                                                   r.imp_name.starts_with("__ftlc_sw_pget") ||
+                                                   r.imp_name.starts_with("__ftlc_sw_pset");
+                                const int mode = (is_fb ? 0 : 2) + (r.is_class ? 1 : 0);
+                                cpp += "            {\"" + r.sel + "\", " + std::to_string(sc) + ", " + std::to_string(mode) + "},\n";
+                            }
+                        }
+                        cpp += "        };\n        __ftlc_sw_reg_shared(_c, _sr, " + std::to_string(shared_n) + ");\n";
+                    }
+                    for (const auto& r : eregs) {
+                        if (emit_units_mode && shared_imp_code(r.imp_name) > 0) continue;
                         const bool is_fb = r.imp_name.starts_with("__ftlc_sw_noop_") ||
                                            r.imp_name.starts_with("__ftlc_sw_pget") ||
                                            r.imp_name.starts_with("__ftlc_sw_pset");
@@ -2385,6 +2438,38 @@ FTLC_SW_PROP_PAIR(CGSize, CGSize, CGSize{})
 FTLC_SW_PROP_PAIR(CGPoint, CGPoint, CGPoint{})
 FTLC_SW_PROP_PAIR(NSRange, NSRange, NSRange{})
 #undef FTLC_SW_PROP_PAIR
+
+struct __FtlcSwSharedReg {
+    const char* sel;
+    std::uint8_t code;
+    std::uint8_t mode;
+};
+static void __ftlc_sw_reg_shared(::ftlc_objc::Class cls, const __FtlcSwSharedReg* entries, std::size_t n) {
+    if (!cls || !entries || n == 0) return;
+    void* const imps[20] = {
+        nullptr,
+        __ftlc_np___ftlc_sw_noop_void(), __ftlc_np___ftlc_sw_noop_id(),
+        __ftlc_np___ftlc_sw_noop_i64(), __ftlc_np___ftlc_sw_noop_f64(),
+        __ftlc_np___ftlc_sw_noop_f32(), __ftlc_np___ftlc_sw_init_self(),
+        __ftlc_np___ftlc_sw_factory_self(), __ftlc_np___ftlc_sw_run_blk0(),
+        __ftlc_np___ftlc_sw_pass_comp2_4(),
+        __ftlc_np___ftlc_sw_pget_id(), __ftlc_np___ftlc_sw_pset_id(),
+        __ftlc_np___ftlc_sw_pget_i64(), __ftlc_np___ftlc_sw_pset_i64(),
+        __ftlc_np___ftlc_sw_pget_i8(), __ftlc_np___ftlc_sw_pset_i8(),
+        __ftlc_np___ftlc_sw_pget_f64(), __ftlc_np___ftlc_sw_pset_f64(),
+        __ftlc_np___ftlc_sw_pget_f32(), __ftlc_np___ftlc_sw_pset_f32(),
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        void* imp = (entries[i].code < 20) ? imps[entries[i].code] : nullptr;
+        if (!imp) continue;
+        switch (entries[i].mode) {
+            case 0: ::ftlc_objc::add_method(cls, entries[i].sel, imp); break;
+            case 1: ::ftlc_objc::add_class_method(cls, entries[i].sel, imp); break;
+            case 2: ::ftlc_objc::replace_method(cls, entries[i].sel, imp); break;
+            case 3: ::ftlc_objc::replace_class_method(cls, entries[i].sel, imp); break;
+        }
+    }
+}
 
 )";
         }

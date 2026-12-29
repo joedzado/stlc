@@ -9265,6 +9265,20 @@ struct Codegen {
                         if (current_type_stack.size() <= 1) {
                             out_of_line_statics.push_back(
                                 "inline const " + struct_name + " " + struct_name + "::" + cname + "{};\n");
+                        } else if (current_generic_params.empty() && !generic_types.contains(struct_name)) {
+                            bool gen_enclosing = false;
+                            std::string qual;
+                            for (const auto& anc : current_type_stack) {
+                                if (generic_types.contains(anc)) { gen_enclosing = true; break; }
+                                if (!qual.empty()) qual += "::";
+                                qual += anc;
+                            }
+                            if (!gen_enclosing) {
+                                if (qual.empty()) qual = struct_name;
+                                else if (current_type_stack.back() != struct_name) qual += "::" + struct_name;
+                                deferred_out_of_line.push_back(
+                                    "inline const " + qual + " " + qual + "::" + cname + "{};\n");
+                            }
                         }
                     } else {
                         indent();

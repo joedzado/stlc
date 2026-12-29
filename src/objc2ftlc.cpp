@@ -2676,8 +2676,14 @@ struct Transpiler {
         }
         const std::vector<Token>& htoks = *htoks_p;
 
-        const bool has_cxx_only_hdr = is_objcxx && (hdr_src.contains("namespace ") || hdr_src.contains("template<") ||
-                                                    hdr_src.contains("template <") || hdr_src.contains("#ifdef __cplusplus"));
+        const bool has_cxx_only_hdr = hdr_src.contains("namespace ") || hdr_src.contains("template<") ||
+                                      hdr_src.contains("template <") || hdr_src.contains("#ifdef __cplusplus") ||
+                                      hdr_src.contains("#if __cplusplus") || hdr_src.contains("public:") ||
+                                      hdr_src.contains("private:");
+        if (has_cxx_only_hdr && in_standalone_hdr && !is_objcxx) {
+            has_err = true;
+            return false;
+        }
         const bool can_memo = memo_table_ptr && memo_table_ptr->base_state && memo_table_ptr->base_imported &&
                               !sdk_dir_str.empty() && !swift_c_decls && !parse_only && !is_objc_file &&
                               !is_c_source && !has_cxx_only_hdr && !no_arc && !in_method_body && current_impl_class.empty();
@@ -2844,10 +2850,30 @@ struct Transpiler {
                         } else if (htp.needs_runtime || hbody.contains("::ftlc_objc::")) {
                             file_txt += "#include \"ftlc_objc.hpp\"\n";
                         }
+                        std::string lead_incs;
+                        std::size_t body_pos = 0;
+                        while (body_pos < hbody.size()) {
+                            std::size_t nl = hbody.find('\n', body_pos);
+                            std::size_t next_pos = (nl == std::string::npos) ? hbody.size() : nl + 1;
+                            std::string_view ln(hbody.data() + body_pos, (nl == std::string::npos ? hbody.size() : nl) - body_pos);
+                            std::size_t s = 0;
+                            while (s < ln.size() && (ln[s] == ' ' || ln[s] == '\t' || ln[s] == '\r')) ++s;
+                            std::string_view tr = ln.substr(s);
+                            if (tr.empty() || tr.starts_with("//") || tr.starts_with("#include ")) {
+                                if (tr.starts_with("#include ")) {
+                                    lead_incs.append(tr);
+                                    lead_incs.push_back('\n');
+                                }
+                                body_pos = next_pos;
+                                continue;
+                            }
+                            break;
+                        }
+                        file_txt += lead_incs;
                         for (const auto& ca : htp.emitted_class_aliases) {
                             file_txt += "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing " + ca + " = void;\n#endif\n";
                         }
-                        file_txt += hbody;
+                        file_txt.append(hbody, body_pos, hbody.size() - body_pos);
                         file_txt += "\n#endif\n";
                         if (write_shared_hdr_atomic(hfpath, file_txt)) {
                             ent->hfname = hfname;
@@ -5626,17 +5652,17 @@ struct Transpiler {
                     }
                     if (!impl_synth_props.empty()) {
                         for (std::size_t ai = 0; ai < impl_synth_accessors.size(); ++ai) {
-                            out += "    auto* _ivp" + std::to_string(ai) +
-                                   " = reinterpret_cast<std::remove_reference_t<decltype(" +
-                                   impl_synth_accessors[ai] + "(nullptr))>*>(0x1000ULL);\n";
+                            out += "    using _IvT" + std::to_string(ai) +
+                                   " = std::remove_reference_t<decltype(" +
+                                   impl_synth_accessors[ai] + "(nullptr))>;\n";
                         }
-                        out += "    const ::ftlc_objc::SynthPropEntry _sp[] = {\n";
+                        out += "    static constexpr ::ftlc_objc::SynthPropEntry _sp[] = {\n";
                         for (const auto& sp : impl_synth_props) {
                             const std::size_t ai = intern_synth_acc(sp.accessor);
                             const std::string gs = sp.getter.empty() ? "nullptr" : ("\"" + sp.getter + "\"");
                             const std::string ss = sp.setter.empty() ? "nullptr" : ("\"" + sp.setter + "\"");
-                            out += "        FTLC_SYNTH_PROP(" + gs + ", " + ss + ", __ftlc_ivb_" + reg_id + "_" +
-                                   std::to_string(ai) + ", _ivp" + std::to_string(ai) + ", " + sp.iv_n + ", " +
+                            out += "        FTLC_SYNTH_PROP_CX(" + gs + ", " + ss + ", __ftlc_ivb_" + reg_id + "_" +
+                                   std::to_string(ai) + ", _IvT" + std::to_string(ai) + ", " + sp.iv_n + ", " +
                                    (sp.is_copy ? "true" : "false") + "),\n";
                         }
                         out += "    };\n    ::ftlc_objc::register_synth_props(_c, _sp, " +
@@ -8406,7 +8432,7 @@ int main(int argc, char** argv) {
                 ptp.lower_range(0, ptoks.empty() ? 0 : ptoks.size() - 1, pbody, true);
                 if (!ptp.has_err && ptp.file_reg_entries.empty()) {
                     name_anon_typedefs(pbody);
-                    if (pbody.size() >= 2048) {
+                    if (!pbody.empty()) {
                         std::string pch_txt = "#pragma once\n";
                         if ((ptp.needs_runtime || pbody.contains("::ftlc_objc::")) &&
                             !ptp.emitted_fw_headers.contains("fw/Foundation.hpp") &&
