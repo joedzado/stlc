@@ -280,8 +280,8 @@ int openpty(int*, int*, char*, struct termios*, struct winsize*);
 #define restrict __restrict__
 #endif
 #ifndef htonll
-#define htonll(x) __builtin_bswap64(static_cast<uint64_t>(x))
-#define ntohll(x) __builtin_bswap64(static_cast<uint64_t>(x))
+#define htonll(x) __builtin_bswap64((uint64_t)(x))
+#define ntohll(x) __builtin_bswap64((uint64_t)(x))
 #endif
 #ifdef __cplusplus
 #include <type_traits>
@@ -348,7 +348,11 @@ inline T atomic_fetch_sub_explicit(T* obj, U val, M order) { return __atomic_fet
 #define _Null_unspecified
 #endif
 #ifndef CG_EXTERN
+#ifdef __cplusplus
 #define CG_EXTERN extern "C"
+#else
+#define CG_EXTERN extern
+#endif
 #endif
 #ifndef CG_EXTERN_C_BEGIN
 #define CG_EXTERN_C_BEGIN

@@ -677,7 +677,7 @@ int main(int argc, char** argv) {
     std::printf("[stlc] SDK %.2fs | Transpile %.2fs\n", dt_sdk, dt_trans);
     std::fflush(stdout);
 
-    // Phase 4: Parallel compile Obj-C/C + macos_dylib_shims.cpp
+    // Phase 4: Prepare / compile Obj-C/C + macos_dylib_shims.cpp
     const auto t_objc = std::chrono::steady_clock::now();
     std::vector<std::string> objc_base = {
         "ftlc", "-std=c++23", opt_flag, "-w",
@@ -720,7 +720,9 @@ int main(int argc, char** argv) {
     for (std::size_t ci = 0; ci < mf.c_files.size(); ++ci) {
         fs::path cf(mf.c_files[ci]);
         bool native_c = false;
+        std::string csrc_txt;
         if (cf.extension() == ".c") {
+            csrc_txt = read_all(cf);
             fs::path hdr = cf;
             hdr.replace_extension(".h");
             if (fs::exists(hdr)) {
@@ -729,10 +731,23 @@ int main(int argc, char** argv) {
             } else {
                 native_c = true;
             }
+            // Pre-normalize `#import` -> `#include` in native C files so direct whole-program ftlc accepts them
+            if (native_c && csrc_txt.contains("#import")) {
+                std::size_t p = 0;
+                while ((p = csrc_txt.find("#import", p)) != std::string::npos) {
+                    csrc_txt.replace(p, 7, "#include");
+                    p += 8;
+                }
+                fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
+                fs::create_directories(c_tmp_dir);
+                fs::path tmp_c = c_tmp_dir / ("c_norm_" + std::to_string(ci) + "_" + cf.stem().string() + ".c");
+                write_if_changed(tmp_c, csrc_txt);
+                cf = tmp_c;
+            }
         }
         objc_jobs.push_back(CompileJob{cf, obj_objc_dir / ("c_" + std::to_string(ci) + "_" + cf.stem().string() + ".o"), native_c, !native_c && cf.extension() == ".c"});
     }
-    // Also compile macos_dylib_shims.cpp
+    // Also include macos_dylib_shims.cpp
     const fs::path shims_o = obj_objc_dir / "zzzz_macos_dylib_shims.o";
     objc_jobs.push_back(CompileJob{src_root / "macos_dylib_shims.cpp", shims_o, false});
 
@@ -743,69 +758,67 @@ int main(int argc, char** argv) {
     std::mutex err_mu;
     std::vector<std::string> objc_errs;
 
-    auto objc_worker = [&]() {
-        while (true) {
-            std::size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= objc_jobs.size()) break;
-            if (objc_jobs[idx].via_objc2ftlc) {
-                fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
-                fs::create_directories(c_tmp_dir);
-                fs::path tmp_cpp = c_tmp_dir / ("c_cpp_" + std::to_string(idx) + ".cpp");
-                std::string tlog;
-                bool ok = false;
-                if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--sdk-dir", sdk_dir.string(),
-                             "--inc-dirs-file", inc_dirs_file.string(), "-I", sdk_dir.string(),
-                             "-o", tmp_cpp.string(), objc_jobs[idx].src.string()}, &tlog) == 0) {
-                    auto fargs = objc_base;
-                    fargs.push_back("-c");
-                    fargs.push_back(tmp_cpp.string());
-                    fargs.push_back("-o");
-                    fargs.push_back(objc_jobs[idx].obj.string());
-                    std::string flog;
-                    if (run_cmd(fargs, &flog) == 0) ok = true;
-                    else tlog = flog;
-                }
-                if (!ok) {
-                    ++fail_objc;
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (objc_errs.size() < 10) {
-                        objc_errs.push_back(objc_jobs[idx].src.filename().string() + ":\n" + tlog.substr(0, 600));
-                    }
-                }
-                continue;
+    if (!no_link) {
+        // Direct whole-program mode: FTLC `.o` files serialize raw C++ source and re-parse at link time.
+        // Only transpile any non-extern-"C" `.c` files via objc2ftlc; skip all redundant `ftlc -c` passes!
+        for (std::size_t idx = 0; idx < objc_jobs.size(); ++idx) {
+            if (!objc_jobs[idx].via_objc2ftlc) continue;
+            fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
+            fs::create_directories(c_tmp_dir);
+            fs::path tmp_cpp = c_tmp_dir / ("c_cpp_" + std::to_string(idx) + ".cpp");
+            std::string tlog;
+            if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--sdk-dir", sdk_dir.string(),
+                         "--inc-dirs-file", inc_dirs_file.string(), "-I", sdk_dir.string(),
+                         "-o", tmp_cpp.string(), objc_jobs[idx].src.string()}, &tlog) == 0) {
+                objc_jobs[idx].src = tmp_cpp;
+                objc_jobs[idx].via_objc2ftlc = false;
+                objc_jobs[idx].is_native_c = false;
+            } else {
+                std::fprintf(stderr, "%s:\n%s\n", objc_jobs[idx].src.filename().c_str(), tlog.c_str());
+                return 1;
             }
-            auto args = objc_jobs[idx].is_native_c ? c_base : objc_base;
-            args.push_back("-c");
-            args.push_back(objc_jobs[idx].src.string());
-            args.push_back("-o");
-            args.push_back(objc_jobs[idx].obj.string());
-            std::string log;
-            if (run_cmd(args, &log) != 0) {
-                // Fallback for .c files: first try rewriting `#import` -> `#include` in native C,
-                // then fall back to objc2ftlc C++23 transpilation if needed.
-                bool ok = false;
-                if (objc_jobs[idx].is_native_c) {
-                    if (log.contains("#import")) {
-                        std::string csrc = read_all(objc_jobs[idx].src);
-                        std::size_t p = 0;
-                        while ((p = csrc.find("#import", p)) != std::string::npos) {
-                            csrc.replace(p, 7, "#include");
-                            p += 8;
-                        }
-                        fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
-                        fs::create_directories(c_tmp_dir);
-                        fs::path tmp_c = c_tmp_dir / ("c_norm_" + std::to_string(idx) + ".c");
-                        write_if_changed(tmp_c, csrc);
-                        auto cargs = c_base;
-                        cargs.push_back("-c");
-                        cargs.push_back(tmp_c.string());
-                        cargs.push_back("-o");
-                        cargs.push_back(objc_jobs[idx].obj.string());
-                        std::string clog;
-                        if (run_cmd(cargs, &clog) == 0) ok = true;
-                        else log = clog;
+        }
+    } else {
+        auto objc_worker = [&]() {
+            while (true) {
+                std::size_t idx = next_job.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= objc_jobs.size()) break;
+                if (objc_jobs[idx].via_objc2ftlc) {
+                    fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
+                    fs::create_directories(c_tmp_dir);
+                    fs::path tmp_cpp = c_tmp_dir / ("c_cpp_" + std::to_string(idx) + ".cpp");
+                    std::string tlog;
+                    bool ok = false;
+                    if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--sdk-dir", sdk_dir.string(),
+                                 "--inc-dirs-file", inc_dirs_file.string(), "-I", sdk_dir.string(),
+                                 "-o", tmp_cpp.string(), objc_jobs[idx].src.string()}, &tlog) == 0) {
+                        auto fargs = objc_base;
+                        fargs.push_back("-c");
+                        fargs.push_back(tmp_cpp.string());
+                        fargs.push_back("-o");
+                        fargs.push_back(objc_jobs[idx].obj.string());
+                        std::string flog;
+                        if (run_cmd(fargs, &flog) == 0) ok = true;
+                        else tlog = flog;
                     }
                     if (!ok) {
+                        ++fail_objc;
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (objc_errs.size() < 10) {
+                            objc_errs.push_back(objc_jobs[idx].src.filename().string() + ":\n" + tlog.substr(0, 600));
+                        }
+                    }
+                    continue;
+                }
+                auto args = objc_jobs[idx].is_native_c ? c_base : objc_base;
+                args.push_back("-c");
+                args.push_back(objc_jobs[idx].src.string());
+                args.push_back("-o");
+                args.push_back(objc_jobs[idx].obj.string());
+                std::string log;
+                if (run_cmd(args, &log) != 0) {
+                    bool ok = false;
+                    if (objc_jobs[idx].is_native_c) {
                         fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
                         fs::create_directories(c_tmp_dir);
                         fs::path tmp_cpp = c_tmp_dir / ("c_fallback_" + std::to_string(idx) + ".cpp");
@@ -823,33 +836,32 @@ int main(int argc, char** argv) {
                             else log = flog;
                         }
                     }
-                }
-                if (!ok) {
-                    ++fail_objc;
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (objc_errs.size() < 10) {
-                        objc_errs.push_back(objc_jobs[idx].src.filename().string() + ":\n" + log.substr(0, 600));
+                    if (!ok) {
+                        ++fail_objc;
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (objc_errs.size() < 10) {
+                            objc_errs.push_back(objc_jobs[idx].src.filename().string() + ":\n" + log.substr(0, 600));
+                        }
                     }
                 }
             }
-        }
-    };
-    {
+        };
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < nt; ++t) pool.emplace_back(objc_worker);
         for (auto& th : pool) th.join();
-    }
-    const double dt_objc = elapsed_s(t_objc);
-    std::printf("[stlc] Obj-C/C compile: %zu/%zu OK in %.2fs\n",
-                objc_jobs.size() - static_cast<std::size_t>(fail_objc.load()), objc_jobs.size(), dt_objc);
-    if (fail_objc.load() > 0) {
-        for (const auto& e : objc_errs) std::fprintf(stderr, "%s\n", e.c_str());
-        return 1;
+        const double dt_objc = elapsed_s(t_objc);
+        std::printf("[stlc] Obj-C/C compile: %zu/%zu OK in %.2fs\n",
+                    objc_jobs.size() - static_cast<std::size_t>(fail_objc.load()), objc_jobs.size(), dt_objc);
+        if (fail_objc.load() > 0) {
+            for (const auto& e : objc_errs) std::fprintf(stderr, "%s\n", e.c_str());
+            return 1;
+        }
     }
 
-    // Phase 5: Parallel sharded Swift compile
+    // Phase 5: Prepare Swift shards (and compile `-c` only when `--no-link` is requested)
     const auto t_swift = std::chrono::steady_clock::now();
     std::vector<fs::path> swift_objs;
+    std::vector<fs::path> swift_srcs;
     if (!mf.swift_files.empty()) {
         std::vector<fs::path> unit_files;
         for (const auto& ent : fs::directory_iterator(gen_swift_dir)) {
@@ -858,6 +870,11 @@ int main(int argc, char** argv) {
             }
         }
         std::sort(unit_files.begin(), unit_files.end());
+
+        std::string extra_inc_prefix;
+        for (const auto& h : extra_headers) {
+            extra_inc_prefix += "#include \"" + fs::weakly_canonical(h).string() + "\"\n";
+        }
 
         std::vector<std::pair<fs::path, fs::path>> sw_jobs;
         if (num_shards > 0 && static_cast<std::size_t>(num_shards) < unit_files.size()) {
@@ -882,7 +899,7 @@ int main(int argc, char** argv) {
             for (int s = 0; s < num_shards; ++s) {
                 auto& bin = bins[static_cast<std::size_t>(s)];
                 std::sort(bin.begin(), bin.end());
-                std::string body = "#include \"swift_decls.hpp\"\n";
+                std::string body = extra_inc_prefix + "#include \"swift_decls.hpp\"\n";
                 for (std::size_t idx : bin) {
                     std::string fname = unit_files[idx].filename().string();
                     std::string content = read_all(unit_files[idx]);
@@ -903,77 +920,79 @@ int main(int argc, char** argv) {
                 fs::path obj = obj_swift_dir / (std::string(namebuf) + ".o");
                 write_if_changed(src, body);
                 sw_jobs.emplace_back(src, obj);
+                swift_srcs.push_back(src);
                 swift_objs.push_back(obj);
             }
         } else {
             for (const auto& f : unit_files) {
                 fs::path obj = obj_swift_dir / (f.stem().string() + ".o");
                 sw_jobs.emplace_back(f, obj);
+                swift_srcs.push_back(f);
                 swift_objs.push_back(obj);
             }
         }
 
-        std::vector<std::string> sw_base = {
-            "ftlc", "-std=c++23", opt_flag, "-w",
-            "-DSWIFTRT_PURE_STDLIB=1", "-DFTLC_SWIFT_OBJC_CLASSES=1",
-            "-include", (inc_root / "darwin_compat.h").string(),
-            "-I" + (inc_root / "darwin").string(),
-            "-I" + inc_root.string(),
-            "-I" + sdk_dir.string(),
-            "-I" + gen_swift_dir.string()
-        };
-        for (const auto& d : defines) sw_base.push_back("-D" + d);
-        for (const auto& h : extra_headers) {
-            sw_base.push_back("-include");
-            sw_base.push_back(h);
-        }
-        for (const auto& d : mf.inc_dirs) {
-            sw_base.push_back("-I");
-            sw_base.push_back(d);
-        }
+        if (no_link) {
+            std::vector<std::string> sw_base = {
+                "ftlc", "-std=c++23", opt_flag, "-w",
+                "-DSWIFTRT_PURE_STDLIB=1", "-DFTLC_SWIFT_OBJC_CLASSES=1",
+                "-include", (inc_root / "darwin_compat.h").string(),
+                "-I" + (inc_root / "darwin").string(),
+                "-I" + inc_root.string(),
+                "-I" + sdk_dir.string(),
+                "-I" + gen_swift_dir.string()
+            };
+            for (const auto& d : defines) sw_base.push_back("-D" + d);
+            for (const auto& h : extra_headers) {
+                sw_base.push_back("-include");
+                sw_base.push_back(h);
+            }
+            for (const auto& d : mf.inc_dirs) {
+                sw_base.push_back("-I");
+                sw_base.push_back(d);
+            }
 
-        std::atomic<std::size_t> next_sw{0};
-        std::atomic<int> fail_sw{0};
-        std::vector<std::string> sw_errs;
-        auto sw_worker = [&]() {
-            while (true) {
-                std::size_t idx = next_sw.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= sw_jobs.size()) break;
-                auto args = sw_base;
-                args.push_back("-c");
-                args.push_back(sw_jobs[idx].first.string());
-                args.push_back("-o");
-                args.push_back(sw_jobs[idx].second.string());
-                std::string log;
-                if (run_cmd(args, &log) != 0) {
-                    ++fail_sw;
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (sw_errs.size() < 10) {
-                        sw_errs.push_back(sw_jobs[idx].first.filename().string() + ":\n" + log.substr(0, 800));
+            std::atomic<std::size_t> next_sw{0};
+            std::atomic<int> fail_sw{0};
+            std::vector<std::string> sw_errs;
+            auto sw_worker = [&]() {
+                while (true) {
+                    std::size_t idx = next_sw.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= sw_jobs.size()) break;
+                    auto args = sw_base;
+                    args.push_back("-c");
+                    args.push_back(sw_jobs[idx].first.string());
+                    args.push_back("-o");
+                    args.push_back(sw_jobs[idx].second.string());
+                    std::string log;
+                    if (run_cmd(args, &log) != 0) {
+                        ++fail_sw;
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (sw_errs.size() < 10) {
+                            sw_errs.push_back(sw_jobs[idx].first.filename().string() + ":\n" + log.substr(0, 800));
+                        }
                     }
                 }
-            }
-        };
-        {
+            };
             std::vector<std::thread> pool;
             for (unsigned t = 0; t < nt; ++t) pool.emplace_back(sw_worker);
             for (auto& th : pool) th.join();
+            const double dt_swift = elapsed_s(t_swift);
+            std::printf("[stlc] Swift compile: %zu/%zu shards OK in %.2fs\n",
+                        sw_jobs.size() - static_cast<std::size_t>(fail_sw.load()), sw_jobs.size(), dt_swift);
+            if (fail_sw.load() > 0) {
+                for (const auto& e : sw_errs) std::fprintf(stderr, "%s\n", e.c_str());
+                return 1;
+            }
+            std::printf("[stlc] Done (--no-link) in %.2fs\n", elapsed_s(t_start));
+            return 0;
         }
-        const double dt_swift = elapsed_s(t_swift);
-        std::printf("[stlc] Swift compile: %zu/%zu shards OK in %.2fs\n",
-                    sw_jobs.size() - static_cast<std::size_t>(fail_sw.load()), sw_jobs.size(), dt_swift);
-        if (fail_sw.load() > 0) {
-            for (const auto& e : sw_errs) std::fprintf(stderr, "%s\n", e.c_str());
-            return 1;
-        }
-    }
-
-    if (no_link) {
+    } else if (no_link) {
         std::printf("[stlc] Done (--no-link) in %.2fs\n", elapsed_s(t_start));
         return 0;
     }
 
-    // Phase 6: Whole-program link -> .app bundle
+    // Phase 6: Direct whole-program compile + link -> .app bundle
     const auto t_link = std::chrono::steady_clock::now();
     const fs::path app_dir = out_dir / (mf.product_name + ".app");
     const fs::path macos_dir = app_dir / "Contents/MacOS";
@@ -988,12 +1007,24 @@ int main(int argc, char** argv) {
     }
 
     // Link order guarantees static constructors run in dependency order:
-    // 1. macos_dylib_shims.o (dlopen system + embedded frameworks)
-    // 2. Non-category Obj-C/C .o files, topologically sorted so every superclass registers before its subclasses
-    // 3. Category Obj-C .o files (*+*.o, attach categories to registered classes)
-    // 4. Swift shard .o files (register Swift @objc classes & methods)
-    std::vector<std::string> link_args = {"ftlc", "-std=c++23", opt_flag};
-    link_args.push_back(shims_o.string());
+    // 1. macos_dylib_shims.cpp (dlopen system + embedded frameworks)
+    // 2. Non-category Obj-C/C sources, topologically sorted so every superclass registers before its subclasses
+    // 3. Category Obj-C sources (*+*.cpp, attach categories to registered classes)
+    // 4. Swift shard .cpp sources (register Swift @objc classes & methods)
+    std::vector<std::string> link_args = {
+        "ftlc", opt_flag, "-w",
+        "-include", (inc_root / "darwin_compat.h").string(),
+        "-I" + (inc_root / "darwin").string(),
+        "-I" + inc_root.string(),
+        "-I" + sdk_dir.string(),
+        "-I" + gen_swift_dir.string()
+    };
+    for (const auto& d : defines) link_args.push_back("-D" + d);
+    for (const auto& d : mf.inc_dirs) {
+        link_args.push_back("-I");
+        link_args.push_back(d);
+    }
+    link_args.push_back((src_root / "macos_dylib_shims.cpp").string());
     std::vector<const CompileJob*> non_cat;
     for (const auto& j : objc_jobs) {
         if (j.obj != shims_o && !j.obj.filename().string().contains('+')) {
@@ -1034,16 +1065,16 @@ int main(int argc, char** argv) {
                 if (it != cls_owner.end() && it->second != i) self(self, it->second);
             }
             vis[i] = 2;
-            link_args.push_back(non_cat[i]->obj.string());
+            link_args.push_back(non_cat[i]->src.string());
         };
         for (std::size_t i = 0; i < non_cat.size(); ++i) visit(visit, i);
     }
     for (const auto& j : objc_jobs) {
         if (j.obj != shims_o && j.obj.filename().string().contains('+')) {
-            link_args.push_back(j.obj.string());
+            link_args.push_back(j.src.string());
         }
     }
-    for (const auto& o : swift_objs) link_args.push_back(o.string());
+    for (const auto& s : swift_srcs) link_args.push_back(s.string());
     link_args.push_back("-o");
     link_args.push_back(bin_path.string());
 
