@@ -9,9 +9,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -714,6 +717,9 @@ struct Transpiler {
     const std::unordered_map<std::string, std::string>* sdk_super_ptr = nullptr;
     const std::unordered_map<std::string, std::string>* header_index_ptr = nullptr;
     const std::unordered_map<std::string, std::string>* header_cache_ptr = nullptr;
+    const std::unordered_map<std::string, std::vector<Token>>* header_tok_cache_ptr = nullptr;
+    std::string prepend_pch_include;
+    bool in_standalone_hdr = false;
     std::unordered_set<std::string> emitted_fw_headers;
     std::vector<std::string> required_frameworks;
     std::unordered_set<std::string> required_fw_set;
@@ -735,93 +741,98 @@ struct Transpiler {
     bool has_err = false;
     bool needs_runtime = false;
     std::size_t impl_serial = 0;
-    std::unordered_map<std::string, std::string> selector_ret_types = {
-        {"UTF8String", "const char*"},
-        {"fileSystemRepresentation", "const char*"},
-        {"characterAtIndex:", "unsigned short"},
-        {"count", "unsigned long"},
-        {"length", "unsigned long"},
-        {"hash", "unsigned long"},
-        {"location", "unsigned long"},
-        {"indexOfObject:", "unsigned long"},
-        {"modifierFlags", "unsigned long"},
-        {"compare:", "long"},
-        {"type", "long"},
-        {"tag", "long"},
-        {"state", "long"},
-        {"intValue", "int"},
-        {"integerValue", "long"},
-        {"integerForKey:", "long"},
-        {"unsignedIntegerValue", "unsigned long"},
-        {"longLongValue", "long long"},
-        {"unsignedLongLongValue", "unsigned long long"},
-        {"doubleValue", "double"},
-        {"doubleForKey:", "double"},
-        {"floatValue", "float"},
-        {"floatForKey:", "float"},
-        {"timestamp", "double"},
-        {"timeIntervalSinceNow", "double"},
-        {"timeIntervalSinceReferenceDate", "double"},
-        {"boolValue", "signed char"},
-        {"boolForKey:", "signed char"},
-        {"isEqual:", "signed char"},
-        {"isEqualToString:", "signed char"},
-        {"isKindOfClass:", "signed char"},
-        {"isMemberOfClass:", "signed char"},
-        {"respondsToSelector:", "signed char"},
-        {"conformsToProtocol:", "signed char"},
-        {"containsObject:", "signed char"},
-        {"frame", "NSRect"},
-        {"bounds", "NSRect"},
-        {"visibleRect", "NSRect"},
-        {"size", "NSSize"},
-        {"origin", "NSPoint"},
-        {"range", "NSRange"},
-        {"rangeOfString:", "NSRange"},
-        {"objectAtIndex:", "::ftlc_objc::id"},
-        {"objectForKey:", "::ftlc_objc::id"},
-        {"objectAtIndexedSubscript:", "::ftlc_objc::id"},
-        {"objectForKeyedSubscript:", "::ftlc_objc::id"},
-        {"firstObject", "::ftlc_objc::id"},
-        {"lastObject", "::ftlc_objc::id"},
-        {"nextObject", "::ftlc_objc::id"},
-        {"allObjects", "::ftlc_objc::id"},
-        {"allKeys", "::ftlc_objc::id"},
-        {"allValues", "::ftlc_objc::id"},
-        {"copy", "::ftlc_objc::id"},
-        {"mutableCopy", "::ftlc_objc::id"},
-        {"stringValue", "::ftlc_objc::id"},
-        {"description", "::ftlc_objc::id"},
-        {"class", "::ftlc_objc::id"},
-        {"superclass", "::ftlc_objc::id"},
-        {"self", "::ftlc_objc::id"},
-        {"delegate", "::ftlc_objc::id"},
-        {"window", "::ftlc_objc::id"},
-        {"view", "::ftlc_objc::id"},
-        {"superview", "::ftlc_objc::id"},
-        {"contentView", "::ftlc_objc::id"},
-        {"screen", "::ftlc_objc::id"},
-        {"sharedInstance", "::ftlc_objc::id"},
-        {"defaultCenter", "::ftlc_objc::id"},
-        {"standardUserDefaults", "::ftlc_objc::id"},
-        {"mainBundle", "::ftlc_objc::id"},
-        {"sharedApplication", "::ftlc_objc::id"},
-        {"value", "::ftlc_objc::id"},
-        {"identifier", "::ftlc_objc::id"},
-        {"target", "::ftlc_objc::id"},
-        {"name", "::ftlc_objc::id"},
-        {"title", "::ftlc_objc::id"},
-        {"label", "::ftlc_objc::id"},
-        {"representedObject", "::ftlc_objc::id"},
-        {"anyObject", "::ftlc_objc::id"},
-        {"key", "::ftlc_objc::id"},
-        {"bytes", "::ftlc_objc::AnyVoidPtr"},
-        {"mutableBytes", "::ftlc_objc::AnyVoidPtr"},
-    };
+    std::unordered_map<std::string, std::string> selector_ret_types;
+    static std::string_view lookup_builtin_sel_ret(std::string_view sel) {
+        static const std::unordered_map<std::string_view, std::string_view> kBuiltin = {
+            {"UTF8String", "const char*"},
+            {"fileSystemRepresentation", "const char*"},
+            {"characterAtIndex:", "unsigned short"},
+            {"count", "unsigned long"},
+            {"length", "unsigned long"},
+            {"hash", "unsigned long"},
+            {"location", "unsigned long"},
+            {"indexOfObject:", "unsigned long"},
+            {"modifierFlags", "unsigned long"},
+            {"compare:", "long"},
+            {"type", "long"},
+            {"tag", "long"},
+            {"state", "long"},
+            {"intValue", "int"},
+            {"integerValue", "long"},
+            {"integerForKey:", "long"},
+            {"unsignedIntegerValue", "unsigned long"},
+            {"longLongValue", "long long"},
+            {"unsignedLongLongValue", "unsigned long long"},
+            {"doubleValue", "double"},
+            {"doubleForKey:", "double"},
+            {"floatValue", "float"},
+            {"floatForKey:", "float"},
+            {"timestamp", "double"},
+            {"timeIntervalSinceNow", "double"},
+            {"timeIntervalSinceReferenceDate", "double"},
+            {"boolValue", "signed char"},
+            {"boolForKey:", "signed char"},
+            {"isEqual:", "signed char"},
+            {"isEqualToString:", "signed char"},
+            {"isKindOfClass:", "signed char"},
+            {"isMemberOfClass:", "signed char"},
+            {"respondsToSelector:", "signed char"},
+            {"conformsToProtocol:", "signed char"},
+            {"containsObject:", "signed char"},
+            {"frame", "NSRect"},
+            {"bounds", "NSRect"},
+            {"visibleRect", "NSRect"},
+            {"size", "NSSize"},
+            {"origin", "NSPoint"},
+            {"range", "NSRange"},
+            {"rangeOfString:", "NSRange"},
+            {"objectAtIndex:", "::ftlc_objc::id"},
+            {"objectForKey:", "::ftlc_objc::id"},
+            {"objectAtIndexedSubscript:", "::ftlc_objc::id"},
+            {"objectForKeyedSubscript:", "::ftlc_objc::id"},
+            {"firstObject", "::ftlc_objc::id"},
+            {"lastObject", "::ftlc_objc::id"},
+            {"nextObject", "::ftlc_objc::id"},
+            {"allObjects", "::ftlc_objc::id"},
+            {"allKeys", "::ftlc_objc::id"},
+            {"allValues", "::ftlc_objc::id"},
+            {"copy", "::ftlc_objc::id"},
+            {"mutableCopy", "::ftlc_objc::id"},
+            {"stringValue", "::ftlc_objc::id"},
+            {"description", "::ftlc_objc::id"},
+            {"class", "::ftlc_objc::id"},
+            {"superclass", "::ftlc_objc::id"},
+            {"self", "::ftlc_objc::id"},
+            {"delegate", "::ftlc_objc::id"},
+            {"window", "::ftlc_objc::id"},
+            {"view", "::ftlc_objc::id"},
+            {"superview", "::ftlc_objc::id"},
+            {"contentView", "::ftlc_objc::id"},
+            {"screen", "::ftlc_objc::id"},
+            {"sharedInstance", "::ftlc_objc::id"},
+            {"defaultCenter", "::ftlc_objc::id"},
+            {"standardUserDefaults", "::ftlc_objc::id"},
+            {"mainBundle", "::ftlc_objc::id"},
+            {"sharedApplication", "::ftlc_objc::id"},
+            {"value", "::ftlc_objc::id"},
+            {"identifier", "::ftlc_objc::id"},
+            {"target", "::ftlc_objc::id"},
+            {"name", "::ftlc_objc::id"},
+            {"title", "::ftlc_objc::id"},
+            {"label", "::ftlc_objc::id"},
+            {"representedObject", "::ftlc_objc::id"},
+            {"anyObject", "::ftlc_objc::id"},
+            {"key", "::ftlc_objc::id"},
+            {"bytes", "::ftlc_objc::AnyVoidPtr"},
+            {"mutableBytes", "::ftlc_objc::AnyVoidPtr"},
+        };
+        auto it = kBuiltin.find(sel);
+        return it != kBuiltin.end() ? it->second : std::string_view{};
+    }
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret_class;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret_elem;
-    std::unordered_set<std::string> void_ret_funcs = {"malloc", "calloc", "realloc", "reallocf", "alloca"};
+    std::unordered_set<std::string> void_ret_funcs;
     std::unordered_set<std::string> objc_ret_funcs;
     std::unordered_map<std::string, std::string> struct_objc_fields;
     std::unordered_map<std::string, std::vector<std::string>> struct_type_objc_fields;
@@ -848,7 +859,7 @@ struct Transpiler {
     std::unordered_map<std::string, std::string> objc_var_class = {{"NSApp", "NSApplication"}};
     std::unordered_map<std::string, std::string> objc_ptr_array_vars;
     std::unordered_map<std::string, std::string> objc_ret_blocks;
-    std::unordered_set<std::string> block_typedefs = {"dispatch_block_t", "NSComparator"};
+    std::unordered_set<std::string> block_typedefs;
     bool is_block_val_type(std::string_view t) const {
         while (!t.empty() && t.front() == ' ') t.remove_prefix(1);
         while (!t.empty() && t.back() == ' ') t.remove_suffix(1);
@@ -858,6 +869,7 @@ struct Transpiler {
         }
         if (t.ends_with("*") || t.ends_with("&") || t.ends_with("]")) return false;
         if (t.starts_with("::ftlc_objc::Block<")) return true;
+        if (t == "dispatch_block_t" || t == "NSComparator") return true;
         return block_typedefs.contains(std::string(t));
     }
     std::unordered_map<std::string, std::string> pending_param_var_class;
@@ -939,6 +951,273 @@ struct Transpiler {
     std::unordered_set<std::string> local_shadow_vars;
     std::unordered_map<std::string, std::string> objc_elem_class;
     int brace_depth = 0;
+
+    struct HdrState {
+        std::unordered_set<std::string> emitted_fw_headers;
+        std::vector<std::string> required_frameworks;
+        std::unordered_set<std::string> required_fw_set;
+        std::unordered_set<std::string> declared_classes;
+        std::unordered_set<std::string> nsstring_macros;
+        std::unordered_map<std::string, std::string> selector_ret_types;
+        std::unordered_map<std::string, std::string> selector_ret_class;
+        std::unordered_map<std::string, std::vector<std::string>> selector_param_types;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret_class;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_selector_ret_elem;
+        std::unordered_set<std::string> void_ret_funcs;
+        std::unordered_set<std::string> objc_ret_funcs;
+        std::unordered_map<std::string, std::string> struct_objc_fields;
+        std::unordered_map<std::string, std::vector<std::string>> struct_type_objc_fields;
+        std::unordered_map<std::string, std::string> objc_method_macros;
+        std::unordered_map<std::string, FuncMacroDef> objc_func_method_macros;
+        std::unordered_set<std::string> macro_used_idents;
+        std::unordered_set<std::string> emitted_class_aliases;
+        std::unordered_set<std::string> emitted_ivar_tags;
+        std::unordered_set<std::string> typedef_names;
+        std::unordered_set<std::string> block_typedefs;
+        std::unordered_map<std::string, std::string> class_super;
+        std::unordered_map<std::string, std::string> class_alias_macros;
+        std::unordered_map<std::string, std::vector<std::string>> class_protocols;
+        std::unordered_map<std::string, std::unordered_set<std::string>> class_generic_params;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivars;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivar_accessor;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivar_objc_class;
+        std::unordered_map<std::string, std::vector<PropInfo>> class_props;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_prop_ivars;
+        std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_prop_ivar_objc_class;
+        bool needs_runtime = false;
+    };
+
+    struct MemoHdrEntry {
+        bool ok = false;
+        std::string hfname;
+        std::string inline_body;
+        std::unordered_set<std::string> sub_imported;
+        std::vector<std::string> cycle_deps;
+        HdrState delta;
+    };
+
+    struct MemoHdrTable {
+        std::mutex mu;
+        std::unordered_map<std::string, std::shared_ptr<const MemoHdrEntry>> entries;
+        const HdrState* base_state = nullptr;
+        const std::unordered_set<std::string>* base_imported = nullptr;
+        std::string pch_include;
+        std::string pch_inline;
+    };
+    MemoHdrTable* memo_table_ptr = nullptr;
+
+    void save_hdr_state(HdrState& s) const {
+        s.emitted_fw_headers = emitted_fw_headers;
+        s.required_frameworks = required_frameworks;
+        s.required_fw_set = required_fw_set;
+        s.declared_classes = declared_classes;
+        s.nsstring_macros = nsstring_macros;
+        s.selector_ret_types = selector_ret_types;
+        s.selector_ret_class = selector_ret_class;
+        s.selector_param_types = selector_param_types;
+        s.class_selector_ret = class_selector_ret;
+        s.class_selector_ret_class = class_selector_ret_class;
+        s.class_selector_ret_elem = class_selector_ret_elem;
+        s.void_ret_funcs = void_ret_funcs;
+        s.objc_ret_funcs = objc_ret_funcs;
+        s.struct_objc_fields = struct_objc_fields;
+        s.struct_type_objc_fields = struct_type_objc_fields;
+        s.objc_method_macros = objc_method_macros;
+        s.objc_func_method_macros = objc_func_method_macros;
+        s.macro_used_idents = macro_used_idents;
+        s.emitted_class_aliases = emitted_class_aliases;
+        s.emitted_ivar_tags = emitted_ivar_tags;
+        s.typedef_names = typedef_names;
+        s.block_typedefs = block_typedefs;
+        s.class_super = class_super;
+        s.class_alias_macros = class_alias_macros;
+        s.class_protocols = class_protocols;
+        s.class_generic_params = class_generic_params;
+        s.class_ivars = class_ivars;
+        s.class_ivar_accessor = class_ivar_accessor;
+        s.class_ivar_objc_class = class_ivar_objc_class;
+        s.class_props = class_props;
+        s.class_prop_ivars = class_prop_ivars;
+        s.class_prop_ivar_objc_class = class_prop_ivar_objc_class;
+        s.needs_runtime = needs_runtime;
+    }
+
+    void load_hdr_state(const HdrState& s) {
+        emitted_fw_headers = s.emitted_fw_headers;
+        required_frameworks = s.required_frameworks;
+        required_fw_set = s.required_fw_set;
+        declared_classes = s.declared_classes;
+        nsstring_macros = s.nsstring_macros;
+        selector_ret_types = s.selector_ret_types;
+        selector_ret_class = s.selector_ret_class;
+        selector_param_types = s.selector_param_types;
+        class_selector_ret = s.class_selector_ret;
+        class_selector_ret_class = s.class_selector_ret_class;
+        class_selector_ret_elem = s.class_selector_ret_elem;
+        void_ret_funcs = s.void_ret_funcs;
+        objc_ret_funcs = s.objc_ret_funcs;
+        struct_objc_fields = s.struct_objc_fields;
+        struct_type_objc_fields = s.struct_type_objc_fields;
+        objc_method_macros = s.objc_method_macros;
+        objc_func_method_macros = s.objc_func_method_macros;
+        macro_used_idents = s.macro_used_idents;
+        emitted_class_aliases = s.emitted_class_aliases;
+        emitted_ivar_tags = s.emitted_ivar_tags;
+        typedef_names = s.typedef_names;
+        block_typedefs = s.block_typedefs;
+        class_super = s.class_super;
+        class_alias_macros = s.class_alias_macros;
+        class_protocols = s.class_protocols;
+        class_generic_params = s.class_generic_params;
+        class_ivars = s.class_ivars;
+        class_ivar_accessor = s.class_ivar_accessor;
+        class_ivar_objc_class = s.class_ivar_objc_class;
+        class_props = s.class_props;
+        class_prop_ivars = s.class_prop_ivars;
+        class_prop_ivar_objc_class = s.class_prop_ivar_objc_class;
+        needs_runtime = s.needs_runtime;
+    }
+
+    void extract_hdr_delta(const HdrState& b, HdrState& d) const {
+        auto diff_set = [](const std::unordered_set<std::string>& cur,
+                           const std::unordered_set<std::string>& base,
+                           std::unordered_set<std::string>& out) {
+            for (const auto& k : cur) if (!base.contains(k)) out.insert(k);
+        };
+        auto diff_map = [](const std::unordered_map<std::string, std::string>& cur,
+                           const std::unordered_map<std::string, std::string>& base,
+                           std::unordered_map<std::string, std::string>& out) {
+            for (const auto& [k, v] : cur) {
+                auto it = base.find(k);
+                if (it == base.end() || it->second != v) out.emplace(k, v);
+            }
+        };
+        auto diff_map2 = [](const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& cur,
+                            const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& base,
+                            std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& out) {
+            for (const auto& [k1, m] : cur) {
+                auto bit = base.find(k1);
+                if (bit == base.end()) { out.emplace(k1, m); continue; }
+                for (const auto& [k2, v] : m) {
+                    auto it2 = bit->second.find(k2);
+                    if (it2 == bit->second.end() || it2->second != v) out[k1][k2] = v;
+                }
+            }
+        };
+        diff_set(emitted_fw_headers, b.emitted_fw_headers, d.emitted_fw_headers);
+        for (const auto& fw : required_frameworks) {
+            if (!b.required_fw_set.contains(fw)) {
+                d.required_frameworks.push_back(fw);
+                d.required_fw_set.insert(fw);
+            }
+        }
+        diff_set(declared_classes, b.declared_classes, d.declared_classes);
+        diff_set(nsstring_macros, b.nsstring_macros, d.nsstring_macros);
+        diff_map(selector_ret_types, b.selector_ret_types, d.selector_ret_types);
+        diff_map(selector_ret_class, b.selector_ret_class, d.selector_ret_class);
+        for (const auto& [k, v] : selector_param_types) {
+            auto it = b.selector_param_types.find(k);
+            if (it == b.selector_param_types.end() || it->second != v) d.selector_param_types.emplace(k, v);
+        }
+        diff_map2(class_selector_ret, b.class_selector_ret, d.class_selector_ret);
+        diff_map2(class_selector_ret_class, b.class_selector_ret_class, d.class_selector_ret_class);
+        diff_map2(class_selector_ret_elem, b.class_selector_ret_elem, d.class_selector_ret_elem);
+        diff_set(void_ret_funcs, b.void_ret_funcs, d.void_ret_funcs);
+        diff_set(objc_ret_funcs, b.objc_ret_funcs, d.objc_ret_funcs);
+        diff_map(struct_objc_fields, b.struct_objc_fields, d.struct_objc_fields);
+        for (const auto& [k, v] : struct_type_objc_fields) {
+            if (!b.struct_type_objc_fields.contains(k)) d.struct_type_objc_fields.emplace(k, v);
+        }
+        diff_map(objc_method_macros, b.objc_method_macros, d.objc_method_macros);
+        for (const auto& [k, v] : objc_func_method_macros) {
+            if (!b.objc_func_method_macros.contains(k)) d.objc_func_method_macros.emplace(k, v);
+        }
+        diff_set(macro_used_idents, b.macro_used_idents, d.macro_used_idents);
+        d.emitted_class_aliases = emitted_class_aliases;
+        d.emitted_ivar_tags = emitted_ivar_tags;
+        diff_set(typedef_names, b.typedef_names, d.typedef_names);
+        diff_set(block_typedefs, b.block_typedefs, d.block_typedefs);
+        diff_map(class_super, b.class_super, d.class_super);
+        diff_map(class_alias_macros, b.class_alias_macros, d.class_alias_macros);
+        for (const auto& [k, v] : class_protocols) {
+            auto it = b.class_protocols.find(k);
+            if (it == b.class_protocols.end() || it->second.size() != v.size()) d.class_protocols[k] = v;
+        }
+        for (const auto& [k, v] : class_generic_params) {
+            if (!b.class_generic_params.contains(k)) d.class_generic_params.emplace(k, v);
+        }
+        diff_map2(class_ivars, b.class_ivars, d.class_ivars);
+        diff_map2(class_ivar_accessor, b.class_ivar_accessor, d.class_ivar_accessor);
+        diff_map2(class_ivar_objc_class, b.class_ivar_objc_class, d.class_ivar_objc_class);
+        for (const auto& [cls, plist] : class_props) {
+            auto bit = b.class_props.find(cls);
+            std::size_t start_i = (bit == b.class_props.end()) ? 0 : bit->second.size();
+            if (start_i < plist.size()) {
+                auto& dst = d.class_props[cls];
+                dst.insert(dst.end(), plist.begin() + static_cast<std::ptrdiff_t>(start_i), plist.end());
+            }
+        }
+        diff_map2(class_prop_ivars, b.class_prop_ivars, d.class_prop_ivars);
+        diff_map2(class_prop_ivar_objc_class, b.class_prop_ivar_objc_class, d.class_prop_ivar_objc_class);
+        d.needs_runtime = needs_runtime;
+    }
+
+    void apply_hdr_delta(const HdrState& d) {
+        for (const auto& k : d.emitted_fw_headers) emitted_fw_headers.insert(k);
+        for (const auto& fw : d.required_frameworks) {
+            if (required_fw_set.insert(fw).second) required_frameworks.push_back(fw);
+        }
+        for (const auto& k : d.declared_classes) declared_classes.insert(k);
+        for (const auto& k : d.nsstring_macros) nsstring_macros.insert(k);
+        for (const auto& [k, v] : d.selector_ret_types) selector_ret_types[k] = v;
+        for (const auto& [k, v] : d.selector_ret_class) selector_ret_class[k] = v;
+        for (const auto& [k, v] : d.selector_param_types) record_sel_float_params(k, v);
+        auto merge_map2 = [](const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& src_m,
+                             std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& dst_m) {
+            for (const auto& [k1, m] : src_m) {
+                auto& dm = dst_m[k1];
+                for (const auto& [k2, v] : m) dm[k2] = v;
+            }
+        };
+        merge_map2(d.class_selector_ret, class_selector_ret);
+        merge_map2(d.class_selector_ret_class, class_selector_ret_class);
+        merge_map2(d.class_selector_ret_elem, class_selector_ret_elem);
+        for (const auto& k : d.void_ret_funcs) void_ret_funcs.insert(k);
+        for (const auto& k : d.objc_ret_funcs) objc_ret_funcs.insert(k);
+        for (const auto& [k, v] : d.struct_objc_fields) struct_objc_fields[k] = v;
+        for (const auto& [k, v] : d.struct_type_objc_fields) struct_type_objc_fields[k] = v;
+        for (const auto& [k, v] : d.objc_method_macros) objc_method_macros[k] = v;
+        for (const auto& [k, v] : d.objc_func_method_macros) objc_func_method_macros[k] = v;
+        for (const auto& k : d.macro_used_idents) macro_used_idents.insert(k);
+        for (const auto& k : d.emitted_class_aliases) emitted_class_aliases.insert(k);
+        for (const auto& k : d.emitted_ivar_tags) emitted_ivar_tags.insert(k);
+        for (const auto& k : d.typedef_names) typedef_names.insert(k);
+        for (const auto& k : d.block_typedefs) block_typedefs.insert(k);
+        for (const auto& [k, v] : d.class_super) class_super[k] = v;
+        for (const auto& [k, v] : d.class_alias_macros) class_alias_macros[k] = v;
+        for (const auto& [k, v] : d.class_protocols) {
+            auto& dp = class_protocols[k];
+            for (const auto& pr : v) {
+                if (std::find(dp.begin(), dp.end(), pr) == dp.end()) dp.push_back(pr);
+            }
+        }
+        for (const auto& [k, v] : d.class_generic_params) class_generic_params[k] = v;
+        merge_map2(d.class_ivars, class_ivars);
+        merge_map2(d.class_ivar_accessor, class_ivar_accessor);
+        merge_map2(d.class_ivar_objc_class, class_ivar_objc_class);
+        for (const auto& [cls, plist] : d.class_props) {
+            auto& dp = class_props[cls];
+            for (const auto& pr : plist) {
+                bool exists = false;
+                for (const auto& e : dp) if (e.name == pr.name) { exists = true; break; }
+                if (!exists) dp.push_back(pr);
+            }
+        }
+        merge_map2(d.class_prop_ivars, class_prop_ivars);
+        merge_map2(d.class_prop_ivar_objc_class, class_prop_ivar_objc_class);
+        if (d.needs_runtime) needs_runtime = true;
+    }
 
     struct IvarLookup {
         bool found = false;
@@ -1435,6 +1714,7 @@ struct Transpiler {
     }
 
     std::string lookup_sel_ret(const std::string& sel) const {
+        if (std::string_view b = lookup_builtin_sel_ret(sel); !b.empty()) return std::string(b);
         if (auto it = selector_ret_types.find(sel); it != selector_ret_types.end()) return it->second;
         if (sdk_selectors_ptr) {
             if (auto it = sdk_selectors_ptr->find(sel); it != sdk_selectors_ptr->end()) return it->second;
@@ -2004,6 +2284,10 @@ struct Transpiler {
                         }
                         if (!resolved.empty()) {
                             if (inline_objc_header(resolved, out)) return;
+                            if (in_standalone_hdr) {
+                                out += "#include \"" + resolved + "\"";
+                                return;
+                            }
                         }
                     }
                     out += "#include ";
@@ -2255,36 +2539,140 @@ struct Transpiler {
         if (!parse_only) out += raw;
     }
 
+    static bool write_shared_hdr_atomic(const std::string& path, const std::string& data) {
+        {
+            FILE* ef = std::fopen(path.c_str(), "rb");
+            if (ef) {
+                struct stat est {};
+                if (fstat(fileno(ef), &est) == 0 && static_cast<std::size_t>(est.st_size) == data.size()) {
+                    std::string cur(data.size(), '\0');
+                    const std::size_t n = data.empty() ? 0 : std::fread(cur.data(), 1, data.size(), ef);
+                    std::fclose(ef);
+                    if (n == data.size() && cur == data) return true;
+                } else {
+                    std::fclose(ef);
+                }
+            }
+        }
+        static std::atomic<std::uint64_t> tmp_seq{0};
+        std::string tmp = path + ".tmp." + std::to_string(++tmp_seq);
+        FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        const std::size_t put = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), f);
+        std::fclose(f);
+        if (put != data.size()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        return true;
+    }
+
     bool inline_objc_header(const std::string& resolved, std::string& out) {
         const bool is_reinclude_m = resolved.ends_with(".m") || resolved.ends_with(".mm");
         if (!is_reinclude_m && imported_headers && !imported_headers->insert(resolved).second) {
             return true;
         }
-        std::string hdr_src;
-        bool got = false;
+        const std::string* hdr_src_p = nullptr;
+        std::string local_hdr_src;
         if (header_cache_ptr) {
             if (auto cit = header_cache_ptr->find(resolved); cit != header_cache_ptr->end()) {
-                hdr_src = cit->second;
-                got = true;
+                hdr_src_p = &cit->second;
             }
         }
-        if (!got) got = read_file_all(resolved, hdr_src);
+        if (!hdr_src_p) {
+            FILE* f = std::fopen(resolved.c_str(), "rb");
+            if (f) {
+                struct stat st {};
+                if (fstat(fileno(f), &st) == 0 && st.st_size >= 0) {
+                    local_hdr_src.resize(static_cast<std::size_t>(st.st_size));
+                    if (st.st_size > 0) {
+                        local_hdr_src.resize(std::fread(local_hdr_src.data(), 1, static_cast<std::size_t>(st.st_size), f));
+                    }
+                    hdr_src_p = &local_hdr_src;
+                }
+                std::fclose(f);
+            }
+        }
+        if (!hdr_src_p) return false;
+        const std::string& hdr_src = *hdr_src_p;
         const bool is_objc_file = resolved.ends_with(".m") || resolved.ends_with(".mm") || resolved.ends_with(".pch");
-        if (got &&
-            (is_objc_file ||
-             hdr_src.contains("@interface") ||
-             hdr_src.contains("@protocol") ||
-             hdr_src.contains("@property") ||
-             hdr_src.contains("@class") ||
-             hdr_src.contains("#import") ||
-             hdr_src.contains("#include \"") ||
-             hdr_src.contains("@\"") ||
-             hdr_src.contains("NS_INLINE") ||
-             hdr_src.contains("NS_ENUM") ||
-             hdr_src.contains("NS_OPTIONS"))) {
+        const bool needs_lower =
+            is_objc_file ||
+            hdr_src.contains("@interface") ||
+            hdr_src.contains("@protocol") ||
+            hdr_src.contains("@property") ||
+            hdr_src.contains("@class") ||
+            hdr_src.contains("#import") ||
+            hdr_src.contains("#include \"") ||
+            hdr_src.contains("@\"") ||
+            hdr_src.contains("NS_INLINE") ||
+            hdr_src.contains("NS_ENUM") ||
+            hdr_src.contains("NS_OPTIONS") ||
+            hdr_src.contains("NS_CLOSED_ENUM");
+        if (!needs_lower) return false;
+
+        const std::vector<Token>* htoks_p = nullptr;
+        std::vector<Token> local_htoks;
+        if (header_tok_cache_ptr) {
+            if (auto tit = header_tok_cache_ptr->find(resolved); tit != header_tok_cache_ptr->end()) {
+                htoks_p = &tit->second;
+            }
+        }
+        if (!htoks_p) {
             Lexer hlex{hdr_src};
-            std::vector<Token> htoks;
-            if (hlex.tokenize(htoks)) {
+            if (!hlex.tokenize(local_htoks)) return false;
+            htoks_p = &local_htoks;
+        }
+        const std::vector<Token>& htoks = *htoks_p;
+
+        const bool can_memo = memo_table_ptr && memo_table_ptr->base_state && memo_table_ptr->base_imported &&
+                              !sdk_dir_str.empty() && !swift_c_decls && !parse_only && !is_objc_file &&
+                              !is_c_source && !is_objcxx && !no_arc && !in_method_body && current_impl_class.empty();
+        static thread_local std::unordered_set<std::string> tl_memo_stack;
+        static thread_local std::unordered_set<std::string> tl_disk_required;
+        static thread_local std::vector<std::vector<std::string>*> tl_cycle_sinks;
+        if (can_memo) {
+            if (tl_memo_stack.contains(resolved)) {
+                if (imported_headers) imported_headers->erase(resolved);
+                if (!tl_cycle_sinks.empty()) tl_cycle_sinks.back()->push_back(resolved);
+                tl_disk_required.insert(resolved);
+                const std::size_t chval = std::hash<std::string>{}(resolved);
+                out += "\n#include \"_inl_" + std::to_string(chval) + ".hpp\"\n";
+                return true;
+            }
+            std::shared_ptr<const MemoHdrEntry> cached;
+            {
+                std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
+                auto mit = memo_table_ptr->entries.find(resolved);
+                if (mit != memo_table_ptr->entries.end()) cached = mit->second;
+            }
+            if (cached && cached->ok) {
+                apply_hdr_delta(cached->delta);
+                if (imported_headers) {
+                    for (const auto& si : cached->sub_imported) imported_headers->insert(si);
+                }
+                for (const auto& cd : cached->cycle_deps) {
+                    std::string dummy_inc;
+                    inline_objc_header(cd, dummy_inc);
+                }
+                if (!cached->hfname.empty()) {
+                    out += "\n#include \"" + cached->hfname + "\"\n";
+                } else {
+                    out += cached->inline_body;
+                }
+                return true;
+            }
+            if (!cached) {
+                std::vector<std::string> my_cycle_deps;
+                tl_memo_stack.insert(resolved);
+                tl_cycle_sinks.push_back(&my_cycle_deps);
                 Transpiler htp{hdr_src, htoks};
                 htp.sdk_classes_ptr = sdk_classes_ptr;
                 htp.sdk_dir_str = sdk_dir_str;
@@ -2300,122 +2688,233 @@ struct Transpiler {
                 htp.sdk_super_ptr = sdk_super_ptr;
                 htp.header_index_ptr = header_index_ptr;
                 htp.header_cache_ptr = header_cache_ptr;
-                htp.is_objcxx = is_objcxx;
-                htp.swift_c_decls = swift_c_decls;
-                htp.emitted_fw_headers = std::move(emitted_fw_headers);
-                htp.required_frameworks = std::move(required_frameworks);
-                htp.required_fw_set = std::move(required_fw_set);
-                htp.declared_classes = std::move(declared_classes);
-                htp.nsstring_macros = std::move(nsstring_macros);
-                htp.no_arc = no_arc;
-                htp.selector_ret_types = std::move(selector_ret_types);
-                htp.selector_ret_class = std::move(selector_ret_class);
-                htp.selector_param_types = std::move(selector_param_types);
-                htp.class_selector_ret = std::move(class_selector_ret);
-                htp.class_selector_ret_class = std::move(class_selector_ret_class);
-                htp.class_selector_ret_elem = std::move(class_selector_ret_elem);
-                htp.void_ret_funcs = std::move(void_ret_funcs);
-                htp.objc_ret_funcs = std::move(objc_ret_funcs);
-                htp.struct_objc_fields = std::move(struct_objc_fields);
-                htp.struct_type_objc_fields = std::move(struct_type_objc_fields);
-                htp.objc_method_macros = std::move(objc_method_macros);
-                htp.objc_func_method_macros = std::move(objc_func_method_macros);
-                htp.macro_used_idents = std::move(macro_used_idents);
-                htp.emitted_class_aliases = std::move(emitted_class_aliases);
-                htp.emitted_ivar_tags = std::move(emitted_ivar_tags);
-                htp.typedef_names = std::move(typedef_names);
-                htp.block_typedefs = std::move(block_typedefs);
-                htp.class_super = std::move(class_super);
-                htp.class_alias_macros = class_alias_macros;
-                htp.class_protocols = std::move(class_protocols);
-                htp.class_generic_params = std::move(class_generic_params);
-                htp.class_ivars = std::move(class_ivars);
-                htp.class_ivar_accessor = std::move(class_ivar_accessor);
-                htp.class_ivar_objc_class = std::move(class_ivar_objc_class);
-                htp.class_props = std::move(class_props);
-                htp.class_prop_ivars = std::move(class_prop_ivars);
-                htp.class_prop_ivar_objc_class = std::move(class_prop_ivar_objc_class);
-                htp.include_dirs = include_dirs;
-                std::unordered_set<std::string> local_imp;
-                std::unordered_set<std::string> saved_ivar_tags;
-                if (!sdk_dir_str.empty() && hdr_src.contains("namespace ")) {
-                    local_imp.insert(resolved);
-                    htp.imported_headers = &local_imp;
-                    saved_ivar_tags = std::move(htp.emitted_ivar_tags);
-                    htp.emitted_ivar_tags.clear();
-                } else {
-                    htp.imported_headers = imported_headers;
+                htp.header_tok_cache_ptr = header_tok_cache_ptr;
+                htp.memo_table_ptr = memo_table_ptr;
+                htp.in_standalone_hdr = true;
+                htp.load_hdr_state(*memo_table_ptr->base_state);
+                htp.emitted_ivar_tags.clear();
+                htp.emitted_class_aliases.clear();
+                std::vector<std::string> hdirs;
+                if (auto sl = resolved.find_last_of('/'); sl != std::string::npos) {
+                    hdirs.push_back(resolved.substr(0, sl));
                 }
-                htp.needs_runtime = needs_runtime;
-                htp.current_impl_class = current_impl_class;
-                htp.in_method_body = in_method_body;
+                for (const auto& d : include_dirs) hdirs.push_back(d);
+                htp.include_dirs = std::move(hdirs);
+                std::unordered_set<std::string> local_imp = *memo_table_ptr->base_imported;
+                local_imp.insert(resolved);
+                htp.imported_headers = &local_imp;
                 htp.prescan_local_selectors();
                 std::string hbody;
+                hbody.reserve(hdr_src.size() + 256);
                 htp.lower_range(0, htoks.empty() ? 0 : htoks.size() - 1, hbody, false);
-                emitted_fw_headers = std::move(htp.emitted_fw_headers);
-                required_frameworks = std::move(htp.required_frameworks);
-                required_fw_set = std::move(htp.required_fw_set);
-                declared_classes = std::move(htp.declared_classes);
-                nsstring_macros = std::move(htp.nsstring_macros);
-                selector_ret_types = std::move(htp.selector_ret_types);
-                selector_ret_class = std::move(htp.selector_ret_class);
-                selector_param_types = std::move(htp.selector_param_types);
-                class_selector_ret = std::move(htp.class_selector_ret);
-                class_selector_ret_class = std::move(htp.class_selector_ret_class);
-                class_selector_ret_elem = std::move(htp.class_selector_ret_elem);
-                void_ret_funcs = std::move(htp.void_ret_funcs);
-                objc_ret_funcs = std::move(htp.objc_ret_funcs);
-                struct_objc_fields = std::move(htp.struct_objc_fields);
-                struct_type_objc_fields = std::move(htp.struct_type_objc_fields);
-                objc_method_macros = std::move(htp.objc_method_macros);
-                objc_func_method_macros = std::move(htp.objc_func_method_macros);
-                macro_used_idents = std::move(htp.macro_used_idents);
-                emitted_class_aliases = std::move(htp.emitted_class_aliases);
-                emitted_ivar_tags = std::move(htp.emitted_ivar_tags);
-                for (const auto& t : saved_ivar_tags) emitted_ivar_tags.insert(t);
-                typedef_names = std::move(htp.typedef_names);
-                block_typedefs = std::move(htp.block_typedefs);
-                class_super = std::move(htp.class_super);
-                class_protocols = std::move(htp.class_protocols);
-                class_generic_params = std::move(htp.class_generic_params);
-                class_ivars = std::move(htp.class_ivars);
-                class_ivar_accessor = std::move(htp.class_ivar_accessor);
-                class_ivar_objc_class = std::move(htp.class_ivar_objc_class);
-                class_props = std::move(htp.class_props);
-                class_prop_ivars = std::move(htp.class_prop_ivars);
-                class_prop_ivar_objc_class = std::move(htp.class_prop_ivar_objc_class);
-                for (auto& re : htp.file_reg_entries) file_reg_entries.push_back(std::move(re));
-                needs_runtime = needs_runtime || htp.needs_runtime;
-                if (!htp.has_err) {
-                    if (is_objc_file) {
-                        out += hbody;
-                    } else {
-                        std::size_t hval = std::hash<std::string>{}(resolved);
-                        std::string guard = "__FTLC_INL_" + std::to_string(hval);
-                        if (!sdk_dir_str.empty() && hbody.contains("namespace ")) {
-                            std::string hfname = "_inl_" + std::to_string(hval) + ".hpp";
-                            std::string hfpath = sdk_dir_str + "/" + hfname;
-                            static std::unordered_set<std::string> written_inl;
-                            if (written_inl.insert(hfpath).second) {
-                                name_anon_typedefs(hbody);
-                                std::ofstream hof(hfpath);
-                                if (hof) {
-                                    hof << "#ifndef " << guard << "\n#define " << guard << "\n";
-                                    for (const auto& ca : emitted_class_aliases) {
-                                        hof << "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing " << ca << " = void;\n#endif\n";
-                                    }
-                                    hof << hbody << "\n#endif\n";
-                                }
-                            }
-                            out += "\n#include \"" + hfname + "\"\n";
-                            return true;
-                        }
-                        out += "\n#ifndef " + guard + "\n#define " + guard + "\n";
-                        out += hbody;
-                        out += "\n#endif\n";
+                tl_cycle_sinks.pop_back();
+                tl_memo_stack.erase(resolved);
+
+                const bool must_disk = (tl_disk_required.erase(resolved) > 0);
+                if (!htp.has_err && htp.file_reg_entries.empty()) {
+                    name_anon_typedefs(hbody);
+                    const std::size_t hval = std::hash<std::string>{}(resolved);
+                    const std::string guard = "__FTLC_INL_" + std::to_string(hval);
+                    const bool use_disk_hdr = must_disk || !my_cycle_deps.empty() || hbody.size() >= 4096 || hbody.contains("namespace ");
+                    auto ent = std::make_shared<MemoHdrEntry>();
+                    ent->ok = true;
+                    ent->cycle_deps = std::move(my_cycle_deps);
+                    htp.extract_hdr_delta(*memo_table_ptr->base_state, ent->delta);
+                    for (const auto& li : local_imp) {
+                        if (!memo_table_ptr->base_imported->contains(li)) ent->sub_imported.insert(li);
                     }
-                    return true;
+                    bool ready_ok = false;
+                    if (use_disk_hdr) {
+                        const std::string hfname = "_inl_" + std::to_string(hval) + ".hpp";
+                        const std::string hfpath = sdk_dir_str + "/" + hfname;
+                        std::string file_txt;
+                        file_txt.reserve(hbody.size() + 512);
+                        file_txt += "#ifndef " + guard + "\n#define " + guard + "\n";
+                        if (!memo_table_ptr->pch_include.empty()) {
+                            file_txt += "#include \"" + memo_table_ptr->pch_include + "\"\n";
+                        } else if (!memo_table_ptr->pch_inline.empty()) {
+                            file_txt += memo_table_ptr->pch_inline;
+                        } else if (htp.needs_runtime || hbody.contains("::ftlc_objc::")) {
+                            file_txt += "#include \"ftlc_objc.hpp\"\n";
+                        }
+                        for (const auto& ca : htp.emitted_class_aliases) {
+                            file_txt += "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing " + ca + " = void;\n#endif\n";
+                        }
+                        file_txt += hbody;
+                        file_txt += "\n#endif\n";
+                        if (write_shared_hdr_atomic(hfpath, file_txt)) {
+                            ent->hfname = hfname;
+                            ready_ok = true;
+                        }
+                    } else {
+                        std::string inl_txt;
+                        inl_txt.reserve(hbody.size() + 256);
+                        inl_txt += "\n#ifndef " + guard + "\n#define " + guard + "\n";
+                        for (const auto& ca : htp.emitted_class_aliases) {
+                            inl_txt += "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing " + ca + " = void;\n#endif\n";
+                        }
+                        inl_txt += hbody;
+                        inl_txt += "\n#endif\n";
+                        ent->inline_body = std::move(inl_txt);
+                        ready_ok = true;
+                    }
+                    if (ready_ok) {
+                        {
+                            std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
+                            memo_table_ptr->entries.try_emplace(resolved, ent);
+                        }
+                        apply_hdr_delta(ent->delta);
+                        if (imported_headers) {
+                            for (const auto& si : ent->sub_imported) imported_headers->insert(si);
+                        }
+                        for (const auto& cd : ent->cycle_deps) {
+                            std::string dummy_inc;
+                            inline_objc_header(cd, dummy_inc);
+                        }
+                        if (!ent->hfname.empty()) {
+                            out += "\n#include \"" + ent->hfname + "\"\n";
+                        } else {
+                            out += ent->inline_body;
+                        }
+                        return true;
+                    }
+                } else {
+                    auto bad = std::make_shared<MemoHdrEntry>();
+                    bad->ok = false;
+                    std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
+                    memo_table_ptr->entries.try_emplace(resolved, bad);
                 }
+            }
+        }
+
+        {
+            Transpiler htp{hdr_src, htoks};
+            htp.sdk_classes_ptr = sdk_classes_ptr;
+            htp.sdk_dir_str = sdk_dir_str;
+            htp.project_classes_ptr = project_classes_ptr;
+            htp.project_enum_types_ptr = project_enum_types_ptr;
+            htp.sdk_extern_ids_ptr = sdk_extern_ids_ptr;
+            htp.sdk_selectors_ptr = sdk_selectors_ptr;
+            htp.sdk_class_selectors_ptr = sdk_class_selectors_ptr;
+            htp.sdk_class_ret_class_ptr = sdk_class_ret_class_ptr;
+            htp.project_class_ret_elem_ptr = project_class_ret_elem_ptr;
+            htp.sdk_ret_class_ptr = sdk_ret_class_ptr;
+            htp.project_class_protocols_ptr = project_class_protocols_ptr;
+            htp.sdk_super_ptr = sdk_super_ptr;
+            htp.header_index_ptr = header_index_ptr;
+            htp.header_cache_ptr = header_cache_ptr;
+            htp.header_tok_cache_ptr = header_tok_cache_ptr;
+            htp.memo_table_ptr = memo_table_ptr;
+            htp.is_objcxx = is_objcxx;
+            htp.swift_c_decls = swift_c_decls;
+            htp.emitted_fw_headers = std::move(emitted_fw_headers);
+            htp.required_frameworks = std::move(required_frameworks);
+            htp.required_fw_set = std::move(required_fw_set);
+            htp.declared_classes = std::move(declared_classes);
+            htp.nsstring_macros = std::move(nsstring_macros);
+            htp.no_arc = no_arc;
+            htp.selector_ret_types = std::move(selector_ret_types);
+            htp.selector_ret_class = std::move(selector_ret_class);
+            htp.selector_param_types = std::move(selector_param_types);
+            htp.class_selector_ret = std::move(class_selector_ret);
+            htp.class_selector_ret_class = std::move(class_selector_ret_class);
+            htp.class_selector_ret_elem = std::move(class_selector_ret_elem);
+            htp.void_ret_funcs = std::move(void_ret_funcs);
+            htp.objc_ret_funcs = std::move(objc_ret_funcs);
+            htp.struct_objc_fields = std::move(struct_objc_fields);
+            htp.struct_type_objc_fields = std::move(struct_type_objc_fields);
+            htp.objc_method_macros = std::move(objc_method_macros);
+            htp.objc_func_method_macros = std::move(objc_func_method_macros);
+            htp.macro_used_idents = std::move(macro_used_idents);
+            htp.emitted_class_aliases = std::move(emitted_class_aliases);
+            htp.emitted_ivar_tags = std::move(emitted_ivar_tags);
+            htp.typedef_names = std::move(typedef_names);
+            htp.block_typedefs = std::move(block_typedefs);
+            htp.class_super = std::move(class_super);
+            htp.class_alias_macros = class_alias_macros;
+            htp.class_protocols = std::move(class_protocols);
+            htp.class_generic_params = std::move(class_generic_params);
+            htp.class_ivars = std::move(class_ivars);
+            htp.class_ivar_accessor = std::move(class_ivar_accessor);
+            htp.class_ivar_objc_class = std::move(class_ivar_objc_class);
+            htp.class_props = std::move(class_props);
+            htp.class_prop_ivars = std::move(class_prop_ivars);
+            htp.class_prop_ivar_objc_class = std::move(class_prop_ivar_objc_class);
+            htp.include_dirs = include_dirs;
+            std::unordered_set<std::string> local_imp;
+            std::unordered_set<std::string> saved_ivar_tags;
+            if (!sdk_dir_str.empty() && hdr_src.contains("namespace ")) {
+                local_imp.insert(resolved);
+                htp.imported_headers = &local_imp;
+                saved_ivar_tags = std::move(htp.emitted_ivar_tags);
+                htp.emitted_ivar_tags.clear();
+            } else {
+                htp.imported_headers = imported_headers;
+            }
+            htp.needs_runtime = needs_runtime;
+            htp.current_impl_class = current_impl_class;
+            htp.in_method_body = in_method_body;
+            htp.prescan_local_selectors();
+            std::string hbody;
+            htp.lower_range(0, htoks.empty() ? 0 : htoks.size() - 1, hbody, false);
+            emitted_fw_headers = std::move(htp.emitted_fw_headers);
+            required_frameworks = std::move(htp.required_frameworks);
+            required_fw_set = std::move(htp.required_fw_set);
+            declared_classes = std::move(htp.declared_classes);
+            nsstring_macros = std::move(htp.nsstring_macros);
+            selector_ret_types = std::move(htp.selector_ret_types);
+            selector_ret_class = std::move(htp.selector_ret_class);
+            selector_param_types = std::move(htp.selector_param_types);
+            class_selector_ret = std::move(htp.class_selector_ret);
+            class_selector_ret_class = std::move(htp.class_selector_ret_class);
+            class_selector_ret_elem = std::move(htp.class_selector_ret_elem);
+            void_ret_funcs = std::move(htp.void_ret_funcs);
+            objc_ret_funcs = std::move(htp.objc_ret_funcs);
+            struct_objc_fields = std::move(htp.struct_objc_fields);
+            struct_type_objc_fields = std::move(htp.struct_type_objc_fields);
+            objc_method_macros = std::move(htp.objc_method_macros);
+            objc_func_method_macros = std::move(htp.objc_func_method_macros);
+            macro_used_idents = std::move(htp.macro_used_idents);
+            emitted_class_aliases = std::move(htp.emitted_class_aliases);
+            emitted_ivar_tags = std::move(htp.emitted_ivar_tags);
+            for (const auto& t : saved_ivar_tags) emitted_ivar_tags.insert(t);
+            typedef_names = std::move(htp.typedef_names);
+            block_typedefs = std::move(htp.block_typedefs);
+            class_super = std::move(htp.class_super);
+            class_protocols = std::move(htp.class_protocols);
+            class_generic_params = std::move(htp.class_generic_params);
+            class_ivars = std::move(htp.class_ivars);
+            class_ivar_accessor = std::move(htp.class_ivar_accessor);
+            class_ivar_objc_class = std::move(htp.class_ivar_objc_class);
+            class_props = std::move(htp.class_props);
+            class_prop_ivars = std::move(htp.class_prop_ivars);
+            class_prop_ivar_objc_class = std::move(htp.class_prop_ivar_objc_class);
+            for (auto& re : htp.file_reg_entries) file_reg_entries.push_back(std::move(re));
+            needs_runtime = needs_runtime || htp.needs_runtime;
+            if (!htp.has_err) {
+                if (is_objc_file) {
+                    out += hbody;
+                } else {
+                    std::size_t hval = std::hash<std::string>{}(resolved);
+                    std::string guard = "__FTLC_INL_" + std::to_string(hval);
+                    if (!sdk_dir_str.empty() && hbody.contains("namespace ")) {
+                        std::string hfname = "_inl_" + std::to_string(hval) + ".hpp";
+                        std::string hfpath = sdk_dir_str + "/" + hfname;
+                        name_anon_typedefs(hbody);
+                        std::string file_txt = "#ifndef " + guard + "\n#define " + guard + "\n";
+                        for (const auto& ca : emitted_class_aliases) {
+                            file_txt += "#ifndef FTLC_SWIFT_OBJC_CLASSES\nusing " + ca + " = void;\n#endif\n";
+                        }
+                        file_txt += hbody + "\n#endif\n";
+                        write_shared_hdr_atomic(hfpath, file_txt);
+                        out += "\n#include \"" + hfname + "\"\n";
+                        return true;
+                    }
+                    out += "\n#ifndef " + guard + "\n#define " + guard + "\n";
+                    out += hbody;
+                    out += "\n#endif\n";
+                }
+                return true;
             }
         }
         return false;
@@ -3746,7 +4245,7 @@ struct Transpiler {
             }
             if (emitted_ivar_tags.insert(tag).second) {
                 needs_runtime = true;
-                out += "\nstruct __ftlc_iv_" + tag + " {\n";
+                out += "\n#ifndef __FTLC_IVG_" + tag + "\n#define __FTLC_IVG_" + tag + "\nstruct __ftlc_iv_" + tag + " {\n";
                 for (const auto& ivf : iface_block_ivars) {
                     if (ivf.pp_endifs > 0) out += ivf.pp_guard;
                     const std::string fty = (ivf.type == "::ftlc_objc::id" && ivf.dims.empty()) ? "::ftlc_objc::StrongId" : ivf.type;
@@ -3757,7 +4256,7 @@ struct Transpiler {
                     "static inline __ftlc_iv_" + tag + "& " + acc + "(const void* self) {\n"
                     "    auto* p = reinterpret_cast<__ftlc_iv_" + tag + "*>(::ftlc_objc::get_associated_object(const_cast<void*>(self), &__ftlc_ivk_" + tag + "));\n"
                     "    if (!p) { p = new __ftlc_iv_" + tag + "{}; ::ftlc_objc::set_associated_object(const_cast<void*>(self), &__ftlc_ivk_" + tag + ", p, 0); }\n"
-                    "    return *p;\n}\n";
+                    "    return *p;\n}\n#endif\n";
             }
         }
 
@@ -5896,7 +6395,8 @@ struct Transpiler {
             // Wrap calls to C `void*`-returning allocator functions (`malloc`/`calloc`/`realloc`/`alloca`/etc.) in `.m` files
             if (!parse_only && !is_objcxx && brace_depth > 0 &&
                 i + 1 < limit && toks[i + 1].kind == TokKind::LParen &&
-                void_ret_funcs.contains(std::string(s))) {
+                (s == "malloc" || s == "calloc" || s == "realloc" || s == "reallocf" || s == "alloca" ||
+                 void_ret_funcs.contains(std::string(s)))) {
                 bool prev_member = (i > 0) && (toks[i - 1].kind == TokKind::Dot ||
                                                toks[i - 1].kind == TokKind::Arrow ||
                                                toks[i - 1].kind == TokKind::ColonColon ||
@@ -7192,6 +7692,9 @@ struct Transpiler {
                 }
                 final_out += '\n';
             }
+            if (!prepend_pch_include.empty()) {
+                final_out += prepend_pch_include;
+            }
             if ((is_c_source && body.contains("::ftlc_objc::")) ||
                 ((needs_runtime || body.contains("::ftlc_objc::")) &&
                  !emitted_fw_headers.contains("fw/Foundation.hpp") &&
@@ -7239,19 +7742,30 @@ struct Transpiler {
 };
 
 bool read_file_all(const std::string& path, std::string& out) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    out = ss.str();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    struct stat st {};
+    if (fstat(fileno(f), &st) == 0 && st.st_size >= 0) {
+        out.resize(static_cast<std::size_t>(st.st_size));
+        if (st.st_size > 0) {
+            out.resize(std::fread(out.data(), 1, static_cast<std::size_t>(st.st_size), f));
+        }
+        std::fclose(f);
+        return true;
+    }
+    char buf[8192];
+    out.clear();
+    while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) out.append(buf, n);
+    std::fclose(f);
     return true;
 }
 
 bool write_file_all(const std::string& path, const std::string& data) {
-    std::ofstream out(path, std::ios::binary);
-    if (!out) return false;
-    out.write(data.data(), static_cast<std::streamsize>(data.size()));
-    return out.good();
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const std::size_t put = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    return put == data.size();
 }
 
 }  // namespace
@@ -7389,9 +7903,10 @@ int main(int argc, char** argv) {
         while (std::getline(iss, ln)) if (!ln.empty()) files.push_back(ln);
         std::filesystem::create_directories(out_dir);
 
-        // Pre-index all headers (.h/.m/.mm) in include_dirs and preload their contents once
+        // Pre-index all headers (.h/.m/.mm) in include_dirs and preload+pre-tokenize .h contents in parallel
         std::unordered_map<std::string, std::string> header_index;
-        std::unordered_map<std::string, std::string> header_cache;
+        std::vector<std::string> hdr_paths;
+        std::unordered_set<std::string> seen_hdr_paths;
         for (const auto& dir : include_dirs) {
             std::error_code ec;
             for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
@@ -7400,22 +7915,110 @@ int main(int argc, char** argv) {
                 if (ext == ".h" || ext == ".m" || ext == ".mm") {
                     std::string bn = ent.path().filename().string();
                     std::string full = ent.path().string();
-                    bool inserted = false;
                     auto it_h = header_index.find(bn);
                     if (it_h == header_index.end()) {
                         header_index.emplace(bn, full);
-                        inserted = true;
                     } else if (it_h->second.contains("/ThirdParty/") && !full.contains("/ThirdParty/")) {
                         it_h->second = full;
-                        inserted = true;
                     }
-                    if (inserted || !header_cache.contains(full)) {
-                        std::string content;
-                        if (read_file_all(full, content)) header_cache.emplace(full, std::move(content));
+                    if (ext == ".h" && seen_hdr_paths.insert(full).second) {
+                        hdr_paths.push_back(std::move(full));
                     }
                 }
             }
         }
+        unsigned hw_nt = std::thread::hardware_concurrency();
+        if (hw_nt == 0) hw_nt = 8;
+        struct PreHdrSlot {
+            std::string src;
+            std::vector<Token> toks;
+            bool has_toks = false;
+            bool has_iface_proto = false;
+            std::vector<std::string> classes;
+            std::vector<std::string> enums;
+        };
+        std::vector<PreHdrSlot> pre_slots(hdr_paths.size());
+        if (!hdr_paths.empty()) {
+            const unsigned pnt = (hdr_paths.size() < 64) ? 1u : std::min<unsigned>(hw_nt, static_cast<unsigned>(hdr_paths.size()));
+            std::atomic<std::size_t> hnext{0};
+            auto h_fn = [&]() {
+                while (true) {
+                    const std::size_t hi = hnext.fetch_add(1, std::memory_order_relaxed);
+                    if (hi >= hdr_paths.size()) break;
+                    auto& sl = pre_slots[hi];
+                    if (!read_file_all(hdr_paths[hi], sl.src)) continue;
+                    const bool has_ip = sl.src.contains("@interface") || sl.src.contains("@protocol");
+                    const bool need_tok = has_ip || sl.src.contains("@property") || sl.src.contains("@class") ||
+                                          sl.src.contains("#import") || sl.src.contains("#include \"") ||
+                                          sl.src.contains("@\"") || sl.src.contains("NS_INLINE") ||
+                                          sl.src.contains("NS_ENUM") || sl.src.contains("NS_OPTIONS") ||
+                                          sl.src.contains("NS_CLOSED_ENUM");
+                    if (!need_tok) continue;
+                    Lexer hlex{sl.src};
+                    if (!hlex.tokenize(sl.toks)) { sl.toks.clear(); continue; }
+                    sl.has_toks = true;
+                    sl.has_iface_proto = has_ip;
+                    if (!has_ip && !sl.src.contains("@class") && !sl.src.contains("NS_ENUM") &&
+                        !sl.src.contains("NS_OPTIONS") && !sl.src.contains("NS_CLOSED_ENUM")) {
+                        continue;
+                    }
+                    for (std::size_t ti = 0; ti + 1 < sl.toks.size(); ++ti) {
+                        if (sl.toks[ti].kind == TokKind::AtIdent) {
+                            std::string_view atw(sl.src.data() + sl.toks[ti].offset, sl.toks[ti].length);
+                            if (atw == "@interface" && sl.toks[ti + 1].kind == TokKind::Ident) {
+                                sl.classes.emplace_back(sl.src.substr(sl.toks[ti + 1].offset, sl.toks[ti + 1].length));
+                            } else if (atw == "@class") {
+                                std::size_t tj = ti + 1;
+                                while (tj < sl.toks.size() && sl.toks[tj].kind != TokKind::Semi) {
+                                    if (sl.toks[tj].kind == TokKind::Ident) {
+                                        sl.classes.emplace_back(sl.src.substr(sl.toks[tj].offset, sl.toks[tj].length));
+                                    }
+                                    ++tj;
+                                }
+                            }
+                        } else if (sl.toks[ti].kind == TokKind::Ident && ti + 5 < sl.toks.size()) {
+                            std::string_view iw(sl.src.data() + sl.toks[ti].offset, sl.toks[ti].length);
+                            if ((iw == "NS_ENUM" || iw == "NS_OPTIONS" || iw == "NS_CLOSED_ENUM") &&
+                                sl.toks[ti + 1].kind == TokKind::LParen) {
+                                std::size_t tj = ti + 2;
+                                while (tj < sl.toks.size() && sl.toks[tj].kind != TokKind::Comma && sl.toks[tj].kind != TokKind::RParen) ++tj;
+                                if (tj + 1 < sl.toks.size() && sl.toks[tj].kind == TokKind::Comma && sl.toks[tj + 1].kind == TokKind::Ident) {
+                                    sl.enums.emplace_back(sl.src.substr(sl.toks[tj + 1].offset, sl.toks[tj + 1].length));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if (pnt == 1) {
+                h_fn();
+            } else {
+                std::vector<std::thread> hpool;
+                hpool.reserve(pnt);
+                for (unsigned t = 0; t < pnt; ++t) hpool.emplace_back(h_fn);
+                for (auto& th : hpool) th.join();
+            }
+        }
+        std::unordered_map<std::string, std::string> header_cache;
+        std::unordered_map<std::string, std::vector<Token>> header_tok_cache;
+        header_cache.reserve(hdr_paths.size());
+        header_tok_cache.reserve(hdr_paths.size());
+        std::unordered_set<std::string> project_classes;
+        std::unordered_set<std::string> project_enum_types;
+        std::vector<std::string> pass2_hdrs;
+        pass2_hdrs.reserve(hdr_paths.size());
+        for (std::size_t hi = 0; hi < hdr_paths.size(); ++hi) {
+            auto& sl = pre_slots[hi];
+            if (sl.src.empty()) continue;
+            for (auto& cn : sl.classes) project_classes.insert(std::move(cn));
+            for (auto& en : sl.enums) project_enum_types.insert(std::move(en));
+            if (sl.has_iface_proto && sl.has_toks) pass2_hdrs.push_back(hdr_paths[hi]);
+            if (sl.has_toks) header_tok_cache.emplace(hdr_paths[hi], std::move(sl.toks));
+            header_cache.emplace(hdr_paths[hi], std::move(sl.src));
+        }
+        pre_slots.clear();
+        pre_slots.shrink_to_fit();
+
         // Project-wide pre-scan of cached headers to populate universal C/Cocoa scalar/struct selector return types
         // (avoids void* mismatches when a selector is declared in a category/Swift/unimported header).
         auto is_universal_c_type = [](const std::string& t) {
@@ -7425,95 +8028,86 @@ int main(int argc, char** argv) {
                    t == "NSRect" || t == "NSSize" || t == "NSPoint" || t == "NSRange" ||
                    t == "CGRect" || t == "CGSize" || t == "CGPoint";
         };
-        std::unordered_set<std::string> project_classes;
-        std::unordered_set<std::string> project_enum_types;
-        // Pass 1: discover all project-wide `@interface`, `@class`, and `NS_ENUM`/`NS_OPTIONS` names
-        for (const auto& [hpath, hsrc] : header_cache) {
-            if (!hpath.ends_with(".h")) continue;
-            if (!hsrc.contains("@interface") && !hsrc.contains("@protocol") &&
-                !hsrc.contains("@class") && !hsrc.contains("NS_ENUM") && !hsrc.contains("NS_OPTIONS")) continue;
-            Lexer hlex{hsrc};
-            std::vector<Token> htoks;
-            if (!hlex.tokenize(htoks)) continue;
-            for (std::size_t ti = 0; ti + 1 < htoks.size(); ++ti) {
-                if (htoks[ti].kind == TokKind::AtIdent) {
-                    std::string_view atw = std::string_view(hsrc).substr(htoks[ti].offset, htoks[ti].length);
-                    if (atw == "@interface" && htoks[ti + 1].kind == TokKind::Ident) {
-                        project_classes.insert(hsrc.substr(htoks[ti + 1].offset, htoks[ti + 1].length));
-                    } else if (atw == "@class") {
-                        std::size_t tj = ti + 1;
-                        while (tj < htoks.size() && htoks[tj].kind != TokKind::Semi) {
-                            if (htoks[tj].kind == TokKind::Ident) {
-                                project_classes.insert(hsrc.substr(htoks[tj].offset, htoks[tj].length));
-                            }
-                            ++tj;
-                        }
-                    }
-                } else if (htoks[ti].kind == TokKind::Ident && ti + 5 < htoks.size()) {
-                    std::string_view iw = std::string_view(hsrc).substr(htoks[ti].offset, htoks[ti].length);
-                    if ((iw == "NS_ENUM" || iw == "NS_OPTIONS" || iw == "NS_CLOSED_ENUM") &&
-                        htoks[ti + 1].kind == TokKind::LParen) {
-                        std::size_t tj = ti + 2;
-                        while (tj < htoks.size() && htoks[tj].kind != TokKind::Comma && htoks[tj].kind != TokKind::RParen) ++tj;
-                        if (tj + 1 < htoks.size() && htoks[tj].kind == TokKind::Comma && htoks[tj + 1].kind == TokKind::Ident) {
-                            project_enum_types.insert(hsrc.substr(htoks[tj + 1].offset, htoks[tj + 1].length));
-                        }
-                    }
-                }
-            }
-        }
-        // Pass 2: collect universal C/Cocoa scalar/struct/enum selector return types AND class-scoped selectors from all project headers
+        // Pass 2 (parallel): collect universal C/Cocoa scalar/struct/enum selector return types AND class-scoped selectors
         std::unordered_map<std::string, std::vector<std::string>> project_class_protocols;
         std::unordered_map<std::string, std::unordered_map<std::string, std::string>> project_class_ret_elem;
-        for (const auto& [hpath, hsrc] : header_cache) {
-            if (!hpath.ends_with(".h")) continue;
-            if (!hsrc.contains("@interface") && !hsrc.contains("@protocol")) continue;
-            Lexer hlex{hsrc};
-            std::vector<Token> htoks;
-            if (!hlex.tokenize(htoks)) continue;
-            Transpiler htp{hsrc, htoks};
-            htp.sdk_classes_ptr = &sdk_classes;
-            htp.project_classes_ptr = &project_classes;
-            htp.project_enum_types_ptr = &project_enum_types;
-            htp.sdk_selectors_ptr = &sdk_selectors;
-            htp.prescan_local_selectors();
-            for (const auto& [sel, rty] : htp.selector_ret_types) {
-                if (is_universal_c_type(rty) && !sdk_selectors.contains(sel)) {
-                    sdk_selectors.emplace(sel, rty);
+        if (!pass2_hdrs.empty()) {
+            struct Pass2Slot {
+                std::vector<std::pair<std::string, std::string>> univ_sels;
+                std::unordered_map<std::string, std::unordered_map<std::string, std::string>> cls_ret;
+                std::unordered_map<std::string, std::unordered_map<std::string, std::string>> cls_ret_cls;
+                std::unordered_map<std::string, std::unordered_map<std::string, std::string>> cls_ret_elem;
+                std::unordered_map<std::string, std::string> sup;
+                std::unordered_map<std::string, std::vector<std::string>> protos;
+            };
+            std::vector<Pass2Slot> p2_slots(pass2_hdrs.size());
+            const std::unordered_map<std::string, std::string> base_sdk_selectors = sdk_selectors;
+            const unsigned pnt = (pass2_hdrs.size() < 64) ? 1u : std::min<unsigned>(hw_nt, static_cast<unsigned>(pass2_hdrs.size()));
+            std::atomic<std::size_t> p2_next{0};
+            auto p2_fn = [&]() {
+                while (true) {
+                    const std::size_t pi = p2_next.fetch_add(1, std::memory_order_relaxed);
+                    if (pi >= pass2_hdrs.size()) break;
+                    const std::string& hpath = pass2_hdrs[pi];
+                    const std::string& hsrc = header_cache.at(hpath);
+                    const std::vector<Token>& htoks = header_tok_cache.at(hpath);
+                    Transpiler htp{hsrc, htoks};
+                    htp.sdk_classes_ptr = &sdk_classes;
+                    htp.project_classes_ptr = &project_classes;
+                    htp.project_enum_types_ptr = &project_enum_types;
+                    htp.sdk_selectors_ptr = &base_sdk_selectors;
+                    htp.prescan_local_selectors();
+                    auto& dst = p2_slots[pi];
+                    for (const auto& [sel, rty] : htp.selector_ret_types) {
+                        if (is_universal_c_type(rty) && !base_sdk_selectors.contains(sel)) {
+                            dst.univ_sels.emplace_back(sel, rty);
+                        }
+                    }
+                    dst.cls_ret = std::move(htp.class_selector_ret);
+                    dst.cls_ret_cls = std::move(htp.class_selector_ret_class);
+                    dst.cls_ret_elem = std::move(htp.class_selector_ret_elem);
+                    dst.sup = std::move(htp.class_super);
+                    dst.protos = std::move(htp.class_protocols);
                 }
+            };
+            if (pnt == 1) {
+                p2_fn();
+            } else {
+                std::vector<std::thread> p2_pool;
+                p2_pool.reserve(pnt);
+                for (unsigned t = 0; t < pnt; ++t) p2_pool.emplace_back(p2_fn);
+                for (auto& th : p2_pool) th.join();
             }
-            for (const auto& [cls, smap] : htp.class_selector_ret) {
-                for (const auto& [sel, rty] : smap) {
-                    if (!rty.empty() && !rty.contains('^') && !rty.contains('{')) {
-                        // Avoid leaking opaque third-party C struct pointers (like `LIBSSH2_SESSION *`) into TUs that don't include that C header
-                        if (rty.ends_with("*") && rty != "const char*" && rty != "const char *" &&
-                            rty != "char*" && rty != "char *" && rty != "const double*" && rty != "const double *" &&
-                            rty != "const float*" && rty != "const float *" && rty != "unsigned char*" &&
-                            rty != "unsigned char *" && rty != "const unsigned char*" && rty != "const unsigned char *" &&
-                            rty != "::ftlc_objc::id*") {
-                            sdk_class_selectors[cls][sel] = "::ftlc_objc::AnyVoidPtr";
-                        } else {
-                            sdk_class_selectors[cls][sel] = rty;
+            for (auto& sl : p2_slots) {
+                for (auto& [sel, rty] : sl.univ_sels) {
+                    if (!sdk_selectors.contains(sel)) sdk_selectors.emplace(std::move(sel), std::move(rty));
+                }
+                for (auto& [cls, smap] : sl.cls_ret) {
+                    for (auto& [sel, rty] : smap) {
+                        if (!rty.empty() && !rty.contains('^') && !rty.contains('{')) {
+                            if (rty.ends_with("*") && rty != "const char*" && rty != "const char *" &&
+                                rty != "char*" && rty != "char *" && rty != "const double*" && rty != "const double *" &&
+                                rty != "const float*" && rty != "const float *" && rty != "unsigned char*" &&
+                                rty != "unsigned char *" && rty != "const unsigned char*" && rty != "const unsigned char *" &&
+                                rty != "::ftlc_objc::id*") {
+                                sdk_class_selectors[cls][sel] = "::ftlc_objc::AnyVoidPtr";
+                            } else {
+                                sdk_class_selectors[cls][sel] = std::move(rty);
+                            }
                         }
                     }
                 }
-            }
-            for (const auto& [cls, smap] : htp.class_selector_ret_class) {
-                for (const auto& [sel, rc] : smap) {
-                    sdk_class_ret_class[cls][sel] = rc;
+                for (auto& [cls, smap] : sl.cls_ret_cls) {
+                    for (auto& [sel, rc] : smap) sdk_class_ret_class[cls][sel] = std::move(rc);
                 }
-            }
-            for (const auto& [cls, smap] : htp.class_selector_ret_elem) {
-                for (const auto& [sel, ec] : smap) {
-                    project_class_ret_elem[cls][sel] = ec;
+                for (auto& [cls, smap] : sl.cls_ret_elem) {
+                    for (auto& [sel, ec] : smap) project_class_ret_elem[cls][sel] = std::move(ec);
                 }
-            }
-            for (const auto& [sub, sup] : htp.class_super) {
-                sdk_super.try_emplace(sub, sup);
-            }
-            for (const auto& [cls, plist] : htp.class_protocols) {
-                auto& dst = project_class_protocols[cls];
-                for (const auto& pr : plist) dst.push_back(pr);
+                for (auto& [sub, sup] : sl.sup) sdk_super.try_emplace(sub, std::move(sup));
+                for (auto& [cls, plist] : sl.protos) {
+                    auto& dst = project_class_protocols[cls];
+                    for (auto& pr : plist) dst.push_back(std::move(pr));
+                }
             }
         }
         std::string prefix_prepend;
@@ -7521,11 +8115,78 @@ int main(int argc, char** argv) {
             prefix_prepend += "#import \"" + ph + "\"\n";
         }
 
+        // Pre-transpile prefix header(s) ONCE into _stlc_pch.hpp and initialize cross-thread header memoizer
+        Transpiler::HdrState base_pch_state;
+        std::unordered_set<std::string> base_pch_imported;
+        std::string shared_pch_header;
+        std::string shared_pch_inline;
+        {
+            std::string empty_s;
+            std::vector<Token> empty_t;
+            Transpiler tp0{empty_s, empty_t};
+            tp0.save_hdr_state(base_pch_state);
+        }
+        if (!prefix_prepend.empty() && !sdk_dir.empty()) {
+            Lexer plex{prefix_prepend};
+            std::vector<Token> ptoks;
+            if (plex.tokenize(ptoks)) {
+                Transpiler ptp{prefix_prepend, ptoks};
+                ptp.sdk_classes_ptr = &sdk_classes;
+                ptp.sdk_dir_str = sdk_dir;
+                ptp.project_classes_ptr = &project_classes;
+                ptp.project_enum_types_ptr = &project_enum_types;
+                ptp.sdk_extern_ids_ptr = &sdk_extern_ids;
+                ptp.sdk_selectors_ptr = &sdk_selectors;
+                ptp.sdk_class_selectors_ptr = &sdk_class_selectors;
+                ptp.sdk_class_ret_class_ptr = &sdk_class_ret_class;
+                ptp.project_class_ret_elem_ptr = &project_class_ret_elem;
+                ptp.sdk_ret_class_ptr = &sdk_ret_class;
+                ptp.project_class_protocols_ptr = &project_class_protocols;
+                ptp.sdk_super_ptr = &sdk_super;
+                ptp.header_index_ptr = &header_index;
+                ptp.header_cache_ptr = &header_cache;
+                ptp.header_tok_cache_ptr = &header_tok_cache;
+                ptp.include_dirs = include_dirs;
+                ptp.imported_headers = &base_pch_imported;
+                ptp.prescan_local_selectors();
+                std::string pbody;
+                ptp.lower_range(0, ptoks.empty() ? 0 : ptoks.size() - 1, pbody, true);
+                if (!ptp.has_err && ptp.file_reg_entries.empty()) {
+                    name_anon_typedefs(pbody);
+                    if (pbody.size() >= 2048) {
+                        std::string pch_txt = "#pragma once\n";
+                        if ((ptp.needs_runtime || pbody.contains("::ftlc_objc::")) &&
+                            !ptp.emitted_fw_headers.contains("fw/Foundation.hpp") &&
+                            !ptp.emitted_fw_headers.contains("fw/Cocoa.hpp")) {
+                            pch_txt += "#include \"ftlc_objc.hpp\"\n";
+                        }
+                        pch_txt += pbody;
+                        pch_txt += "\n";
+                        if (Transpiler::write_shared_hdr_atomic(sdk_dir + "/_stlc_pch.hpp", pch_txt)) {
+                            ptp.save_hdr_state(base_pch_state);
+                            shared_pch_header = "_stlc_pch.hpp";
+                        } else {
+                            base_pch_imported.clear();
+                        }
+                    } else {
+                        ptp.save_hdr_state(base_pch_state);
+                        shared_pch_inline = pbody + "\n";
+                    }
+                } else {
+                    base_pch_imported.clear();
+                }
+            }
+        }
+        Transpiler::MemoHdrTable memo_table;
+        memo_table.base_state = &base_pch_state;
+        memo_table.base_imported = &base_pch_imported;
+        memo_table.pch_include = shared_pch_header;
+        memo_table.pch_inline = shared_pch_inline;
+
         std::atomic<std::size_t> next{0};
         std::atomic<int> ok_cnt{0};
         std::atomic<int> err_cnt{0};
-        unsigned nt = std::thread::hardware_concurrency();
-        if (nt == 0) nt = 4;
+        unsigned nt = hw_nt;
         if (nt > files.size()) nt = static_cast<unsigned>(files.size());
 
         auto worker = [&]() {
@@ -7536,17 +8197,24 @@ int main(int argc, char** argv) {
                 std::string raw_src;
                 if (!read_file_all(path, raw_src)) { ++err_cnt; continue; }
                 const bool is_c_file = path.ends_with(".c");
-                std::string src = (prefix_prepend.empty() || is_c_file) ? std::move(raw_src) : (prefix_prepend + raw_src);
+                const bool is_objcxx = path.ends_with(".mm");
+                const bool no_arc = (raw_src.contains("#if __has_feature(objc_arc)\n#error") ||
+                                     raw_src.contains("#if __has_feature(objc_arc)\r\n#error"));
+                const bool has_shared_pch = (!shared_pch_header.empty() || !shared_pch_inline.empty()) && !is_c_file && !is_objcxx && !no_arc;
+                std::string src = (has_shared_pch || prefix_prepend.empty() || is_c_file)
+                                      ? std::move(raw_src)
+                                      : (prefix_prepend + raw_src);
                 Lexer lex{src};
                 std::vector<Token> toks;
                 if (!lex.tokenize(toks)) { ++err_cnt; continue; }
                 std::vector<std::string> dirs;
                 const std::size_t sl = path.find_last_of('/');
                 dirs.push_back(sl == std::string::npos ? std::string(".") : path.substr(0, sl));
-                std::unordered_set<std::string> imported;
+                for (const auto& d : include_dirs) dirs.push_back(d);
+                std::unordered_set<std::string> imported = has_shared_pch ? base_pch_imported : std::unordered_set<std::string>{};
                 Transpiler tp{src, toks};
                 tp.sdk_classes_ptr = &sdk_classes;
-    tp.sdk_dir_str = sdk_dir;
+                tp.sdk_dir_str = sdk_dir;
                 tp.project_classes_ptr = &project_classes;
                 tp.project_enum_types_ptr = &project_enum_types;
                 tp.sdk_extern_ids_ptr = &sdk_extern_ids;
@@ -7557,12 +8225,23 @@ int main(int argc, char** argv) {
                 tp.sdk_ret_class_ptr = &sdk_ret_class;
                 tp.project_class_protocols_ptr = &project_class_protocols;
                 tp.sdk_super_ptr = &sdk_super;
-                tp.is_objcxx = path.ends_with(".mm");
+                tp.is_objcxx = is_objcxx;
                 tp.is_c_source = is_c_file;
-                tp.no_arc = (raw_src.contains("#if __has_feature(objc_arc)\n#error") ||
-                             raw_src.contains("#if __has_feature(objc_arc)\r\n#error"));
+                tp.no_arc = no_arc;
                 tp.header_index_ptr = &header_index;
                 tp.header_cache_ptr = &header_cache;
+                tp.header_tok_cache_ptr = &header_tok_cache;
+                tp.memo_table_ptr = (!sdk_dir.empty() && !is_c_file && !is_objcxx && !no_arc && (has_shared_pch || prefix_prepend.empty()))
+                                        ? &memo_table
+                                        : nullptr;
+                if (has_shared_pch) {
+                    tp.load_hdr_state(base_pch_state);
+                    if (!shared_pch_header.empty()) {
+                        tp.prepend_pch_include = "#include \"" + shared_pch_header + "\"\n";
+                    } else {
+                        tp.prepend_pch_include = shared_pch_inline;
+                    }
+                }
                 tp.include_dirs = std::move(dirs);
                 tp.imported_headers = &imported;
                 std::string out;
