@@ -722,18 +722,27 @@ int main(int argc, char** argv) {
         std::unordered_map<std::string, swift2ftlc::ObjCInterface> proxy_map;
         std::unordered_map<std::string, std::string> sdk_sup;
         if (sdk_dir) {
+            auto each_sdk_line = [](std::string_view txt, auto&& fn) {
+                const char* p = txt.data();
+                const char* end = p + txt.size();
+                while (p < end) {
+                    const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<std::size_t>(end - p)));
+                    const char* le = nl ? nl : end;
+                    if (le > p && le[-1] == '\r') --le;
+                    if (le > p) fn(std::string_view(p, static_cast<std::size_t>(le - p)));
+                    if (!nl) break;
+                    p = nl + 1;
+                }
+            };
             std::string sup_txt, cls_txt;
+            sdk_sup.reserve(4096);
+            proxy_map.reserve(8192);
             if (read_file((std::string(sdk_dir) + "/sdk_super.txt").c_str(), sup_txt)) {
-                std::size_t p = 0;
-                while (p < sup_txt.size()) {
-                    std::size_t nl = sup_txt.find('\n', p);
-                    std::string ln = (nl == std::string::npos) ? sup_txt.substr(p) : sup_txt.substr(p, nl - p);
-                    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                each_sdk_line(sup_txt, [&](std::string_view ln) {
                     auto tab = ln.find('\t');
-                    if (tab != std::string::npos) {
-                        std::string sub = ln.substr(0, tab);
-                        std::string sup = ln.substr(tab + 1);
-                        // Remap iOS TARGET_OS_IPHONE superclass branches to macOS AppKit equivalents
+                    if (tab != std::string_view::npos) {
+                        std::string_view sub = ln.substr(0, tab);
+                        std::string_view sup = ln.substr(tab + 1);
                         if (sup == "UIView") sup = "NSView";
                         else if (sup == "UIControl") sup = "NSControl";
                         else if (sup == "UIResponder") sup = "NSResponder";
@@ -742,29 +751,24 @@ int main(int argc, char** argv) {
                         else if (sup == "UIColor") sup = "NSColor";
                         else if (sup == "UIFont") sup = "NSFont";
                         else if (sup == "UIImage") sup = "NSImage";
-                        sdk_sup[sub] = sup;
+                        sdk_sup.emplace(sub, sup);
                     }
-                    if (nl == std::string::npos) break;
-                    p = nl + 1;
-                }
+                });
             }
             for (const char* sdk_list : {"/sdk_classes.txt", "/sdk_protocols.txt"}) {
+                const bool is_proto = (std::string_view(sdk_list) == "/sdk_protocols.txt");
                 if (read_file((std::string(sdk_dir) + sdk_list).c_str(), cls_txt)) {
-                    std::size_t p = 0;
-                    while (p < cls_txt.size()) {
-                        std::size_t nl = cls_txt.find('\n', p);
-                        std::string cn = (nl == std::string::npos) ? cls_txt.substr(p) : cls_txt.substr(p, nl - p);
-                        if (!cn.empty() && cn.back() == '\r') cn.pop_back();
-                        if (!cn.empty() && !objc_value_types.contains(cn)) {
+                    each_sdk_line(cls_txt, [&](std::string_view cn_sv) {
+                        std::string cn(cn_sv);
+                        if (!objc_value_types.contains(cn)) {
                             swift2ftlc::ObjCInterface iface;
                             iface.name = cn;
-                            iface.is_protocol = (std::string_view(sdk_list) == "/sdk_protocols.txt");
-                            iface.super_name = sdk_sup.contains(cn) ? sdk_sup[cn] : (cn == "NSObject" ? "" : "NSObject");
-                            proxy_map.try_emplace(cn, std::move(iface));
+                            iface.is_protocol = is_proto;
+                            auto sit = sdk_sup.find(cn);
+                            iface.super_name = (sit != sdk_sup.end()) ? sit->second : (cn == "NSObject" ? "" : "NSObject");
+                            proxy_map.try_emplace(std::move(cn), std::move(iface));
                         }
-                        if (nl == std::string::npos) break;
-                        p = nl + 1;
-                    }
+                    });
                 }
             }
             // Collect Apple SDK classes actually referenced in the Swift AST (+ their superclass chain)
@@ -811,9 +815,11 @@ int main(int argc, char** argv) {
                 auto visit_ex = [&](const swift2ftlc::Expr* ex, auto& self_ex, auto& self_st) -> void {
                     if (!ex) return;
                     if (ex->kind == swift2ftlc::Expr::Kind::Ident && !ex->text.empty() &&
-                        std::isupper(static_cast<unsigned char>(ex->text[0]))) {
+                        std::isalpha(static_cast<unsigned char>(ex->text[0]))) {
                         used_sdk_cls.insert(ex->text);
-                        if (!ex->text.starts_with("NS")) used_sdk_cls.insert("NS" + ex->text);
+                        if (std::isupper(static_cast<unsigned char>(ex->text[0])) && !ex->text.starts_with("NS")) {
+                            used_sdk_cls.insert("NS" + ex->text);
+                        }
                     }
                     visit_tr(ex->type_ref.get(), visit_tr);
                     self_ex(ex->lhs.get(), self_ex, self_st);
@@ -885,33 +891,33 @@ int main(int argc, char** argv) {
                 // (e.g. WKWebView.backForwardList -> WKBackForwardList), load that class's members too.
                 {
                     std::unordered_set<std::string> extra_sdk;
-                    std::size_t p1 = 0;
-                    while (p1 < mem_txt.size()) {
-                        std::size_t nl = mem_txt.find('\n', p1);
-                        std::string_view ln(mem_txt.data() + p1, (nl == std::string::npos ? mem_txt.size() : nl) - p1);
-                        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+                    std::string_view last_cls;
+                    bool last_used = false;
+                    each_sdk_line(mem_txt, [&](std::string_view ln) {
                         auto t1 = ln.find('\t');
-                        if (t1 != std::string_view::npos) {
-                            auto t2 = ln.find('\t', t1 + 1);
-                            if (t2 != std::string_view::npos) {
-                                std::string cls(ln.substr(t1 + 1, t2 - t1 - 1));
-                                if (used_sdk_cls.contains(cls)) {
-                                    auto t3 = ln.find('\t', t2 + 1);
-                                    auto t4 = (t3 != std::string_view::npos) ? ln.find('\t', t3 + 1) : std::string_view::npos;
-                                    auto t5 = (t4 != std::string_view::npos) ? ln.find('\t', t4 + 1) : std::string_view::npos;
-                                    if (t4 != std::string_view::npos) {
-                                        std::string rt(t5 == std::string_view::npos ? ln.substr(t4 + 1) : ln.substr(t4 + 1, t5 - t4 - 1));
-                                        while (!rt.empty() && (rt.back() == '*' || rt.back() == ' ')) rt.pop_back();
-                                        if (!rt.empty() && proxy_map.contains(rt) && !used_sdk_cls.contains(rt)) {
-                                            extra_sdk.insert(rt);
-                                        }
-                                    }
+                        if (t1 == std::string_view::npos) return;
+                        auto t2 = ln.find('\t', t1 + 1);
+                        if (t2 == std::string_view::npos) return;
+                        std::string_view cls_sv = ln.substr(t1 + 1, t2 - t1 - 1);
+                        if (cls_sv != last_cls) {
+                            last_cls = cls_sv;
+                            last_used = used_sdk_cls.contains(std::string(cls_sv));
+                        }
+                        if (!last_used) return;
+                        auto t3 = ln.find('\t', t2 + 1);
+                        auto t4 = (t3 != std::string_view::npos) ? ln.find('\t', t3 + 1) : std::string_view::npos;
+                        auto t5 = (t4 != std::string_view::npos) ? ln.find('\t', t4 + 1) : std::string_view::npos;
+                        if (t4 != std::string_view::npos) {
+                            std::string_view rtsv = (t5 == std::string_view::npos) ? ln.substr(t4 + 1) : ln.substr(t4 + 1, t5 - t4 - 1);
+                            while (!rtsv.empty() && (rtsv.back() == '*' || rtsv.back() == ' ')) rtsv.remove_suffix(1);
+                            if (!rtsv.empty()) {
+                                std::string rt(rtsv);
+                                if (proxy_map.contains(rt) && !used_sdk_cls.contains(rt)) {
+                                    extra_sdk.insert(std::move(rt));
                                 }
                             }
                         }
-                        if (nl == std::string::npos) break;
-                        p1 = nl + 1;
-                    }
+                    });
                     std::vector<std::string> wl2(extra_sdk.begin(), extra_sdk.end());
                     for (std::size_t wi = 0; wi < wl2.size(); ++wi) {
                         used_sdk_cls.insert(wl2[wi]);
@@ -920,75 +926,78 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                auto swift_sel_name = [](const std::string& sel) -> std::string {
+                auto swift_sel_name = [](std::string_view sel) -> std::string {
                     auto col = sel.find(':');
-                    if (col == std::string::npos) return sel;
-                    std::string first = sel.substr(0, col);
+                    if (col == std::string_view::npos) return std::string(sel);
+                    std::string_view first = sel.substr(0, col);
                     static constexpr std::string_view kPreps[] = {
                         "With", "For", "From", "Into", "Using", "After", "Before", "Between",
                         "At", "By", "In", "Of", "On", "To", "As"
                     };
-                    std::size_t best = std::string::npos;
+                    std::size_t best = std::string_view::npos;
                     for (std::string_view prep : kPreps) {
                         std::size_t fp = first.find(prep);
-                        if (fp != std::string::npos && fp > 0 &&
+                        if (fp != std::string_view::npos && fp > 0 &&
                             (fp + prep.size() == first.size() ||
                              std::isupper(static_cast<unsigned char>(first[fp + prep.size()])))) {
-                            if (best == std::string::npos || fp < best) best = fp;
+                            if (best == std::string_view::npos || fp < best) best = fp;
                         }
                     }
-                    return (best != std::string::npos) ? first.substr(0, best) : first;
+                    return std::string((best != std::string_view::npos) ? first.substr(0, best) : first);
                 };
-                std::size_t p = 0;
-                while (p < mem_txt.size()) {
-                    std::size_t nl = mem_txt.find('\n', p);
-                    std::string_view ln(mem_txt.data() + p, (nl == std::string::npos ? mem_txt.size() : nl) - p);
-                    if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
-                    if (ln.size() > 4 && (ln[0] == 'P' || ln[0] == 'M') && ln[1] == '\t') {
-                        auto t2 = ln.find('\t', 2);
-                        if (t2 != std::string_view::npos) {
-                            std::string cls_s(ln.substr(2, t2 - 2));
-                            if (used_sdk_cls.contains(cls_s)) {
-                                if (auto it = proxy_map.find(cls_s); it != proxy_map.end()) {
-                                    std::string_view cols[7];
-                                    std::size_t ncols = 0;
-                                    std::size_t s = 0;
-                                    while (s <= ln.size() && ncols < 7) {
-                                        auto t = ln.find('\t', s);
-                                        if (t == std::string_view::npos) { cols[ncols++] = ln.substr(s); break; }
-                                        cols[ncols++] = ln.substr(s, t - s);
-                                        s = t + 1;
-                                    }
-                                    if (ln[0] == 'P' && ncols >= 7) {
-                                        swift2ftlc::ObjCProperty pr;
-                                        pr.name = std::string(cols[2]);
-                                        pr.getter_sel = std::string(cols[3]);
-                                        pr.raw_type = std::string(cols[4]);
-                                        pr.is_readonly = (cols[5] == "1");
-                                        pr.is_class = (cols[6] == "1");
-                                        it->second.properties.push_back(std::move(pr));
-                                    } else if (ln[0] == 'M' && ncols >= 6) {
-                                        swift2ftlc::ObjCMethod m;
-                                        m.is_class = (cols[2] == "1");
-                                        m.selector = std::string(cols[3]);
-                                        m.ret_type = std::string(cols[4]);
-                                        m.swift_name = swift_sel_name(m.selector);
-                                        char nbuf[16] = {};
-                                        std::memcpy(nbuf, cols[5].data(), std::min<std::size_t>(cols[5].size(), 15));
-                                        int nargs = std::atoi(nbuf);
-                                        m.params.reserve(static_cast<std::size_t>(std::max(0, nargs)));
-                                        for (int k = 0; k < nargs; ++k) {
-                                            m.params.push_back(swift2ftlc::ObjCParam{"", "id", "_a" + std::to_string(k)});
-                                        }
-                                        it->second.methods.push_back(std::move(m));
-                                    }
-                                }
-                            }
+                std::string_view last_cls;
+                swift2ftlc::ObjCInterface* last_iface = nullptr;
+                each_sdk_line(mem_txt, [&](std::string_view ln) {
+                    if (ln.size() <= 4 || (ln[0] != 'P' && ln[0] != 'M') || ln[1] != '\t') return;
+                    auto t2 = ln.find('\t', 2);
+                    if (t2 == std::string_view::npos) return;
+                    std::string_view cls_sv = ln.substr(2, t2 - 2);
+                    if (cls_sv != last_cls) {
+                        last_cls = cls_sv;
+                        std::string cls_s(cls_sv);
+                        if (used_sdk_cls.contains(cls_s)) {
+                            auto it = proxy_map.find(cls_s);
+                            last_iface = (it != proxy_map.end()) ? &it->second : nullptr;
+                        } else {
+                            last_iface = nullptr;
                         }
                     }
-                    if (nl == std::string::npos) break;
-                    p = nl + 1;
-                }
+                    if (!last_iface) return;
+                    std::string_view cols[7];
+                    std::size_t ncols = 0;
+                    std::size_t s = 0;
+                    while (s <= ln.size() && ncols < 7) {
+                        auto t = ln.find('\t', s);
+                        if (t == std::string_view::npos) { cols[ncols++] = ln.substr(s); break; }
+                        cols[ncols++] = ln.substr(s, t - s);
+                        s = t + 1;
+                    }
+                    if (ln[0] == 'P' && ncols >= 7) {
+                        swift2ftlc::ObjCProperty pr;
+                        pr.name = std::string(cols[2]);
+                        pr.getter_sel = std::string(cols[3]);
+                        pr.raw_type = std::string(cols[4]);
+                        pr.is_readonly = (cols[5] == "1");
+                        pr.is_class = (cols[6] == "1");
+                        last_iface->properties.push_back(std::move(pr));
+                    } else if (ln[0] == 'M' && ncols >= 6) {
+                        swift2ftlc::ObjCMethod m;
+                        m.is_class = (cols[2] == "1");
+                        m.selector = std::string(cols[3]);
+                        m.ret_type = std::string(cols[4]);
+                        m.swift_name = swift_sel_name(cols[3]);
+                        int nargs = 0;
+                        for (char ch : cols[5]) {
+                            if (ch >= '0' && ch <= '9') nargs = nargs * 10 + (ch - '0');
+                        }
+                        m.params.reserve(static_cast<std::size_t>(nargs));
+                        static const std::string kArgNames[8] = {"_a0", "_a1", "_a2", "_a3", "_a4", "_a5", "_a6", "_a7"};
+                        for (int k = 0; k < nargs; ++k) {
+                            m.params.push_back(swift2ftlc::ObjCParam{"", "id", k < 8 ? kArgNames[k] : ("_a" + std::to_string(k))});
+                        }
+                        last_iface->methods.push_back(std::move(m));
+                    }
+                });
                 // Merge standard Apple AppKit protocols into their conforming Cocoa base classes
                 auto merge_proto_into = [&](const char* proto_name, const std::vector<const char*>& targets) {
                     auto pit = proxy_map.find(proto_name);

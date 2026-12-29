@@ -2344,6 +2344,8 @@ inline bool operator==(const void* p, std::nullopt_t) { return p == nullptr; }
 inline bool operator!=(const void* p, std::nullopt_t) { return p != nullptr; }
 inline bool operator==(std::nullopt_t, const void* p) { return p == nullptr; }
 inline bool operator!=(std::nullopt_t, const void* p) { return p != nullptr; }
+using ::operator==;
+using ::operator!=;
 
 // macOS AppleEvents C API (ApplicationServices / Carbon)
 #ifndef FTLC_APPLE_EVENTS_DECLS

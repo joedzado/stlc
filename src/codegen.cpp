@@ -10241,24 +10241,55 @@ struct Codegen {
                         }
                         return out;
                     };
+                    auto fast_is_objc_void = [](std::string_view raw_in) -> bool {
+                        if (raw_in.empty()) return true;
+                        bool saw_void = false;
+                        std::size_t i = 0;
+                        while (i < raw_in.size()) {
+                            const unsigned char c = static_cast<unsigned char>(raw_in[i]);
+                            if (std::isspace(c)) { ++i; continue; }
+                            if (c == '*' || c == '^' || c == '<') return false;
+                            if (std::isalpha(c) || c == '_') {
+                                const std::size_t s = i++;
+                                while (i < raw_in.size() && (std::isalnum(static_cast<unsigned char>(raw_in[i])) || raw_in[i] == '_')) ++i;
+                                const std::string_view tok = raw_in.substr(s, i - s);
+                                if (tok == "void") { saw_void = true; continue; }
+                                if (tok == "IBAction" || tok == "oneway" || tok == "const" || tok == "IBOutlet" ||
+                                    tok == "_Nullable" || tok == "_Nonnull" || tok == "nullable" || tok == "nonnull" ||
+                                    tok == "__unsafe_unretained" || tok == "__autoreleasing" || tok == "__strong" ||
+                                    tok == "__weak" || tok == "__kindof") {
+                                    continue;
+                                }
+                                return false;
+                            }
+                            return false;
+                        }
+                        return saw_void || raw_in.find_first_not_of(" \t\r\n") == std::string_view::npos;
+                    };
                     for (const auto& pr : mt.objc_iface->properties) {
                         if (pr.name.empty() || pr.name.starts_with("NS_RETURNS_") || pr.name.starts_with("CF_RETURNS_") ||
                             pr.name.starts_with("NS_UNAVAILABLE") || pr.name.starts_with("API_") || pr.name.starts_with("__")) continue;
                         std::string cname = sanitize_ident(pr.name);
                         if (reserved_names.contains(cname) || !emitted_proxy_props.insert(cname).second) continue;
+                        if (fast_is_objc_void(pr.raw_type)) continue;
                         std::string sw_ret, abi_ret;
-                        bool is_v = false, needs_tpl = false;
-                        map_objc_ret(pr.raw_type, sw_ret, abi_ret, is_v, needs_tpl);
-                        if (is_v) continue;
-                        if (mt.name == "NSEvent" && pr.name == "modifierFlags") {
-                            sw_ret = "ModifierFlags";
-                            abi_ret = "unsigned long";
-                            needs_tpl = false;
-                        }
+                        bool is_v = false, needs_tpl = false, pr_mapped = false;
+                        auto ensure_pr_ret = [&]() {
+                            if (pr_mapped) return;
+                            pr_mapped = true;
+                            map_objc_ret(pr.raw_type, sw_ret, abi_ret, is_v, needs_tpl);
+                            if (mt.name == "NSEvent" && pr.name == "modifierFlags") {
+                                sw_ret = "ModifierFlags";
+                                abi_ret = "unsigned long";
+                                needs_tpl = false;
+                            }
+                        };
                         std::string gsel = pr.getter_sel.empty() ? pr.name : pr.getter_sel;
                         auto emit_prop_getter = [&](const std::string& fn_n) {
                             emitted_proxy_sigs.insert((pr.is_class ? "+" : "-") + fn_n + "#0");
                             if (!used_proxy_idents.empty() && !used_proxy_idents.contains(fn_n)) return;
+                            ensure_pr_ret();
+                            if (is_v) return;
                             actual_proxy_props.insert(fn_n);
                             actual_proxy_sigs.insert((pr.is_class ? "+" : "-") + fn_n + "#0");
                             indent();
@@ -10377,6 +10408,7 @@ struct Codegen {
                         std::string abi_ret;
                         bool is_v = false;
                         bool needs_tpl = false;
+                        bool ret_mapped = false;
                         bool has_trailing_err = false;
                         bool has_trailing_nullable_blk = false;
                         bool has_trailing_async_completion = false;
@@ -10393,12 +10425,19 @@ struct Codegen {
                         pm.first_part = (ca == std::string::npos)
                                             ? std::string_view(om.selector)
                                             : std::string_view(om.selector).substr(0, ca);
-                        map_objc_ret(om.ret_type, pm.sw_ret, pm.abi_ret, pm.is_v, pm.needs_tpl);
                         if (om.selector == "CGImageForProposedRect:context:hints:" || om.selector == "CGImage") {
                             pm.sw_ret = "CGImage";
                             pm.abi_ret = "::ftlc_objc::id";
                             pm.is_v = false;
                             pm.needs_tpl = false;
+                            pm.ret_mapped = true;
+                        } else {
+                            pm.is_v = fast_is_objc_void(om.ret_type);
+                            if (pm.is_v) {
+                                pm.sw_ret = "void";
+                                pm.abi_ret = "void";
+                                pm.ret_mapped = true;
+                            }
                         }
                         const std::size_t nargs = om.params.size();
                         pm.has_trailing_err = (nargs >= 1) && (om.selector.ends_with("error:") || om.selector.ends_with("Error:") ||
@@ -10436,14 +10475,12 @@ struct Codegen {
                     const bool pass_se = (pass >= 2);
                     const bool pass_se_mid = (pass >= 4);
                     const bool pass_void = ((pass & 1) != 0);
-                    for (const auto& pm : pre_oms) {
+                    for (auto& pm : pre_oms) {
                         if (pm.is_v != pass_void) continue;
                         const auto& om = mt.objc_iface->methods[pm.omi];
-                        const std::string& sw_ret = pm.sw_ret;
-                        const std::string& abi_ret = pm.abi_ret;
-                        const bool is_v = pm.is_v;
-                        const bool needs_tpl = pm.needs_tpl;
                         const std::size_t nargs = om.params.size();
+                        if (pass_se_mid && nargs == 0) continue;
+                        const bool is_v = pm.is_v;
                         const bool has_trailing_err = pm.has_trailing_err;
                         const bool has_trailing_nullable_blk = pm.has_trailing_nullable_blk;
                         const bool has_trailing_async_completion = pm.has_trailing_async_completion;
@@ -10453,6 +10490,13 @@ struct Codegen {
                             std::string cname = sanitize_ident(raw_fn);
                             if (!used_proxy_idents.empty() && !used_proxy_idents.contains(cname)) return;
                             if (reserved_names.contains(cname)) return;
+                            if (!pm.ret_mapped) {
+                                map_objc_ret(om.ret_type, pm.sw_ret, pm.abi_ret, pm.is_v, pm.needs_tpl);
+                                pm.ret_mapped = true;
+                            }
+                            const std::string& sw_ret = pm.sw_ret;
+                            const std::string& abi_ret = pm.abi_ret;
+                            const bool needs_tpl = pm.needs_tpl;
                             std::string emit_name = cname;
                             if (arity == 0 && emitted_proxy_props.contains(cname)) {
                                 if (om.is_class && static_field_collisions.contains({mt.name, raw_fn})) {
@@ -12931,16 +12975,35 @@ struct Codegen {
                      "NSValidatedUserInterfaceItem", "CAMediaTiming", "NSSplitViewDelegate"}) {
                 used_proxy_classes.insert(cc);
             }
+            std::unordered_set<std::string_view> known_proxy_names;
+            known_proxy_names.reserve(opts.objc_proxies.size() * 2 + 16);
+            for (const auto& iface : opts.objc_proxies) {
+                known_proxy_names.insert(iface.name);
+            }
             auto add_uid = [&](std::string_view sv) {
                 if (sv.empty() || sv == "_") return;
-                std::string s(sv);
-                used_proxy_idents.insert(s);
-                used_proxy_idents.insert(sanitize_ident(s));
-                if (std::isupper(static_cast<unsigned char>(s[0]))) {
-                    used_proxy_classes.insert(s);
-                    if (!s.starts_with("NS")) used_proxy_classes.insert("NS" + s);
-                    if (s.size() > 8 && s.ends_with("Protocol")) {
-                        used_proxy_classes.insert(s.substr(0, s.size() - 8));
+                if (!used_proxy_idents.contains(sv)) {
+                    std::string s(sv);
+                    std::string san = sanitize_ident(s);
+                    if (san != s) used_proxy_idents.insert(std::move(san));
+                    used_proxy_idents.insert(std::move(s));
+                }
+                if (known_proxy_names.contains(sv)) {
+                    used_proxy_classes.emplace(sv);
+                }
+                if (std::isupper(static_cast<unsigned char>(sv[0])) && !sv.starts_with("NS")) {
+                    std::string ns_cand;
+                    ns_cand.reserve(sv.size() + 2);
+                    ns_cand.append("NS");
+                    ns_cand.append(sv);
+                    if (known_proxy_names.contains(ns_cand)) {
+                        used_proxy_classes.insert(std::move(ns_cand));
+                    }
+                }
+                if (sv.size() > 8 && sv.ends_with("Protocol")) {
+                    std::string_view base = sv.substr(0, sv.size() - 8);
+                    if (known_proxy_names.contains(base)) {
+                        used_proxy_classes.emplace(base);
                     }
                 }
             };

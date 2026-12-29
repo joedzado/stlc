@@ -2255,6 +2255,9 @@ struct Transpiler {
                                 if (std::filesystem::exists(cand)) { resolved = cand; break; }
                             }
                         }
+                        if (!resolved.empty() && resolved.contains("/.")) {
+                            resolved = std::filesystem::path(resolved).lexically_normal().string();
+                        }
                         if (!resolved.empty()) {
                             if (inline_objc_header(resolved, out)) return;
                         }
@@ -2293,6 +2296,9 @@ struct Transpiler {
                                     break;
                                 }
                             }
+                        }
+                        if (!resolved.empty() && resolved.contains("/.")) {
+                            resolved = std::filesystem::path(resolved).lexically_normal().string();
                         }
                         if (!resolved.empty()) {
                             if (inline_objc_header(resolved, out)) return;
@@ -2599,7 +2605,11 @@ struct Transpiler {
         return true;
     }
 
-    bool inline_objc_header(const std::string& resolved, std::string& out) {
+    bool inline_objc_header(const std::string& resolved_in, std::string& out) {
+        std::string norm_buf;
+        const std::string& resolved = resolved_in.contains("/.")
+            ? (norm_buf = std::filesystem::path(resolved_in).lexically_normal().string())
+            : resolved_in;
         const bool is_reinclude_m = resolved.ends_with(".m") || resolved.ends_with(".mm");
         if (!is_reinclude_m && imported_headers && !imported_headers->insert(resolved).second) {
             return true;
@@ -7927,61 +7937,101 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, std::string> sdk_ret_class;
     std::unordered_map<std::string, std::string> sdk_super;
     if (!sdk_dir.empty()) {
-        std::string cls_txt, sel_txt, csel_txt, ext_txt, sup_txt, rc_txt;
-        if (read_file_all(sdk_dir + "/sdk_classes.txt", cls_txt)) {
-            std::istringstream iss(cls_txt);
-            std::string ln;
-            while (std::getline(iss, ln)) if (!ln.empty()) sdk_classes.insert(ln);
-        }
-        if (read_file_all(sdk_dir + "/sdk_extern_ids.txt", ext_txt)) {
-            std::istringstream iss(ext_txt);
-            std::string ln;
-            while (std::getline(iss, ln)) if (!ln.empty()) sdk_extern_ids.insert(ln);
-        }
-        if (read_file_all(sdk_dir + "/sdk_selectors.txt", sel_txt)) {
-            std::istringstream iss(sel_txt);
-            std::string ln;
-            while (std::getline(iss, ln)) {
-                auto tab = ln.find('\t');
-                if (tab != std::string::npos) {
-                    sdk_selectors[ln.substr(0, tab)] = ln.substr(tab + 1);
+        auto for_each_line = [](std::string_view txt, auto&& fn) {
+            const char* p = txt.data();
+            const char* end = p + txt.size();
+            while (p < end) {
+                const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<std::size_t>(end - p)));
+                const char* le = nl ? nl : end;
+                if (le > p && le[-1] == '\r') --le;
+                if (le > p) fn(std::string_view(p, static_cast<std::size_t>(le - p)));
+                if (!nl) break;
+                p = nl + 1;
+            }
+        };
+        auto load_csel = [&]() {
+            std::string csel_txt;
+            if (!read_file_all(sdk_dir + "/sdk_class_selectors.txt", csel_txt)) return;
+            sdk_class_selectors.reserve(4096);
+            std::string_view last_cls;
+            std::unordered_map<std::string, std::string>* last_map = nullptr;
+            for_each_line(csel_txt, [&](std::string_view ln) {
+                const auto t1 = ln.find('\t');
+                if (t1 == std::string_view::npos) return;
+                const auto t2 = ln.find('\t', t1 + 1);
+                if (t2 == std::string_view::npos) return;
+                const std::string_view cls = ln.substr(0, t1);
+                if (!last_map || cls != last_cls) {
+                    last_map = &sdk_class_selectors[std::string(cls)];
+                    if (last_map->empty()) last_map->reserve(16);
+                    last_cls = cls;
                 }
+                (*last_map)[std::string(ln.substr(t1 + 1, t2 - t1 - 1))] = std::string(ln.substr(t2 + 1));
+            });
+        };
+        auto load_sel = [&]() {
+            std::string sel_txt;
+            if (!read_file_all(sdk_dir + "/sdk_selectors.txt", sel_txt)) return;
+            sdk_selectors.reserve(32768);
+            for_each_line(sel_txt, [&](std::string_view ln) {
+                const auto tab = ln.find('\t');
+                if (tab != std::string_view::npos) {
+                    sdk_selectors.emplace(ln.substr(0, tab), ln.substr(tab + 1));
+                }
+            });
+        };
+        auto load_rc = [&]() {
+            std::string rc_txt;
+            if (!read_file_all(sdk_dir + "/sdk_ret_class.txt", rc_txt)) return;
+            sdk_ret_class.reserve(8192);
+            sdk_class_ret_class.reserve(2048);
+            std::string_view last_cls;
+            std::unordered_map<std::string, std::string>* last_map = nullptr;
+            for_each_line(rc_txt, [&](std::string_view ln) {
+                const auto t1 = ln.find('\t');
+                if (t1 == std::string_view::npos) return;
+                const auto t2 = ln.find('\t', t1 + 1);
+                if (t2 == std::string_view::npos) return;
+                const std::string_view c = ln.substr(0, t1);
+                const std::string_view s = ln.substr(t1 + 1, t2 - t1 - 1);
+                const std::string_view r = ln.substr(t2 + 1);
+                if (c == "*") {
+                    sdk_ret_class.try_emplace(std::string(s), r);
+                } else {
+                    if (!last_map || c != last_cls) {
+                        last_map = &sdk_class_ret_class[std::string(c)];
+                        if (last_map->empty()) last_map->reserve(8);
+                        last_cls = c;
+                    }
+                    (*last_map)[std::string(s)] = std::string(r);
+                }
+            });
+        };
+        auto load_small = [&]() {
+            std::string cls_txt, ext_txt, sup_txt;
+            if (read_file_all(sdk_dir + "/sdk_classes.txt", cls_txt)) {
+                sdk_classes.reserve(4096);
+                for_each_line(cls_txt, [&](std::string_view ln) { sdk_classes.emplace(ln); });
             }
-        }
-        if (read_file_all(sdk_dir + "/sdk_class_selectors.txt", csel_txt)) {
-            std::istringstream iss(csel_txt);
-            std::string ln;
-            while (std::getline(iss, ln)) {
-                auto t1 = ln.find('\t');
-                if (t1 == std::string::npos) continue;
-                auto t2 = ln.find('\t', t1 + 1);
-                if (t2 == std::string::npos) continue;
-                sdk_class_selectors[ln.substr(0, t1)][ln.substr(t1 + 1, t2 - t1 - 1)] = ln.substr(t2 + 1);
+            if (read_file_all(sdk_dir + "/sdk_extern_ids.txt", ext_txt)) {
+                sdk_extern_ids.reserve(4096);
+                for_each_line(ext_txt, [&](std::string_view ln) { sdk_extern_ids.emplace(ln); });
             }
-        }
-        if (read_file_all(sdk_dir + "/sdk_super.txt", sup_txt)) {
-            std::istringstream iss(sup_txt);
-            std::string ln;
-            while (std::getline(iss, ln)) {
-                auto tab = ln.find('\t');
-                if (tab != std::string::npos) sdk_super[ln.substr(0, tab)] = ln.substr(tab + 1);
+            if (read_file_all(sdk_dir + "/sdk_super.txt", sup_txt)) {
+                sdk_super.reserve(4096);
+                for_each_line(sup_txt, [&](std::string_view ln) {
+                    const auto tab = ln.find('\t');
+                    if (tab != std::string_view::npos) sdk_super.emplace(ln.substr(0, tab), ln.substr(tab + 1));
+                });
             }
-        }
-        if (read_file_all(sdk_dir + "/sdk_ret_class.txt", rc_txt)) {
-            std::istringstream iss(rc_txt);
-            std::string ln;
-            while (std::getline(iss, ln)) {
-                auto t1 = ln.find('\t');
-                if (t1 == std::string::npos) continue;
-                auto t2 = ln.find('\t', t1 + 1);
-                if (t2 == std::string::npos) continue;
-                std::string c = ln.substr(0, t1);
-                std::string s = ln.substr(t1 + 1, t2 - t1 - 1);
-                std::string r = ln.substr(t2 + 1);
-                if (c == "*") sdk_ret_class.try_emplace(s, r);
-                else sdk_class_ret_class[c][s] = r;
-            }
-        }
+        };
+        std::thread t0(load_csel);
+        std::thread t1(load_sel);
+        std::thread t2(load_rc);
+        load_small();
+        t0.join();
+        t1.join();
+        t2.join();
     }
 
     if (!batch_manifest.empty() && !out_dir.empty()) {
@@ -7997,31 +8047,62 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(out_dir);
 
         // Pre-index all headers (.h/.m/.mm) in include_dirs and preload+pre-tokenize .h contents in parallel
+        unsigned hw_nt = std::thread::hardware_concurrency();
+        if (hw_nt == 0) hw_nt = 8;
         std::unordered_map<std::string, std::string> header_index;
         std::vector<std::string> hdr_paths;
         std::unordered_set<std::string> seen_hdr_paths;
-        for (const auto& dir : include_dirs) {
-            std::error_code ec;
-            for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-                if (!ent.is_regular_file()) continue;
-                auto ext = ent.path().extension();
-                if (ext == ".h" || ext == ".m" || ext == ".mm") {
-                    std::string bn = ent.path().filename().string();
-                    std::string full = ent.path().string();
-                    auto it_h = header_index.find(bn);
-                    if (it_h == header_index.end()) {
-                        header_index.emplace(bn, full);
-                    } else if (it_h->second.contains("/ThirdParty/") && !full.contains("/ThirdParty/")) {
-                        it_h->second = full;
+        {
+            struct DirRec { std::string bn; std::string full; bool is_h; };
+            std::vector<std::vector<DirRec>> dir_recs(include_dirs.size());
+            auto scan_dir = [&](std::size_t di) {
+                std::error_code ec;
+                auto& dst = dir_recs[di];
+                for (const auto& ent : std::filesystem::directory_iterator(include_dirs[di], ec)) {
+                    if (!ent.is_regular_file(ec)) continue;
+                    auto ext = ent.path().extension();
+                    if (ext == ".h" || ext == ".m" || ext == ".mm") {
+                        std::string full = ent.path().string();
+                        if (full.contains("/.")) full = ent.path().lexically_normal().string();
+                        dst.push_back(DirRec{ent.path().filename().string(), std::move(full), ext == ".h"});
                     }
-                    if (ext == ".h" && seen_hdr_paths.insert(full).second) {
-                        hdr_paths.push_back(std::move(full));
+                }
+            };
+            if (include_dirs.size() < 16) {
+                for (std::size_t di = 0; di < include_dirs.size(); ++di) scan_dir(di);
+            } else {
+                const unsigned dnt = std::min<unsigned>(hw_nt, static_cast<unsigned>(include_dirs.size()));
+                std::atomic<std::size_t> dnext{0};
+                std::vector<std::thread> dpool;
+                dpool.reserve(dnt);
+                for (unsigned t = 0; t < dnt; ++t) {
+                    dpool.emplace_back([&]() {
+                        while (true) {
+                            const std::size_t di = dnext.fetch_add(1, std::memory_order_relaxed);
+                            if (di >= include_dirs.size()) break;
+                            scan_dir(di);
+                        }
+                    });
+                }
+                for (auto& th : dpool) th.join();
+            }
+            header_index.reserve(2048);
+            seen_hdr_paths.reserve(2048);
+            hdr_paths.reserve(2048);
+            for (auto& vec : dir_recs) {
+                for (auto& r : vec) {
+                    auto it_h = header_index.find(r.bn);
+                    if (it_h == header_index.end()) {
+                        header_index.emplace(std::move(r.bn), r.full);
+                    } else if (it_h->second.contains("/ThirdParty/") && !r.full.contains("/ThirdParty/")) {
+                        it_h->second = r.full;
+                    }
+                    if (r.is_h && seen_hdr_paths.insert(r.full).second) {
+                        hdr_paths.push_back(std::move(r.full));
                     }
                 }
             }
         }
-        unsigned hw_nt = std::thread::hardware_concurrency();
-        if (hw_nt == 0) hw_nt = 8;
         struct PreHdrSlot {
             std::string src;
             std::vector<Token> toks;
@@ -8134,7 +8215,6 @@ int main(int argc, char** argv) {
                 std::unordered_map<std::string, std::vector<std::string>> protos;
             };
             std::vector<Pass2Slot> p2_slots(pass2_hdrs.size());
-            const std::unordered_map<std::string, std::string> base_sdk_selectors = sdk_selectors;
             const unsigned pnt = (pass2_hdrs.size() < 64) ? 1u : std::min<unsigned>(hw_nt, static_cast<unsigned>(pass2_hdrs.size()));
             std::atomic<std::size_t> p2_next{0};
             auto p2_fn = [&]() {
@@ -8148,11 +8228,11 @@ int main(int argc, char** argv) {
                     htp.sdk_classes_ptr = &sdk_classes;
                     htp.project_classes_ptr = &project_classes;
                     htp.project_enum_types_ptr = &project_enum_types;
-                    htp.sdk_selectors_ptr = &base_sdk_selectors;
+                    htp.sdk_selectors_ptr = &sdk_selectors;
                     htp.prescan_local_selectors();
                     auto& dst = p2_slots[pi];
                     for (const auto& [sel, rty] : htp.selector_ret_types) {
-                        if (is_universal_c_type(rty) && !base_sdk_selectors.contains(sel)) {
+                        if (is_universal_c_type(rty) && !sdk_selectors.contains(sel)) {
                             dst.univ_sels.emplace_back(sel, rty);
                         }
                     }
