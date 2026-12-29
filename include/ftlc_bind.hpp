@@ -121,4 +121,24 @@ static_assert(sizeof(ImportSlot) == 288, "ImportSlot ABI size mismatch");
         return nullptr;                                                  \
     }
 
+#define FTLC_NATIVE_PTR_INLINE_CALL(getter_name, ...)                    \
+    [[gnu::noinline]] inline void* getter_name() {                       \
+        volatile std::uint64_t _ftlc_cb = 0x424354414E434C54ULL;         \
+        std::uint64_t _v = _ftlc_cb;                                     \
+        volatile std::uint64_t _ftlc_sink = 0;                           \
+        if (_v == 1ULL) { _ftlc_sink = (std::uint64_t)(__VA_ARGS__); }   \
+        if (_v == 2ULL) { _ftlc_sink = (std::uint64_t)(__VA_ARGS__); }   \
+        (void)_ftlc_sink;                                                \
+        return nullptr;                                                  \
+    }
+
+#define FTLC_NATIVE_PTR_INLINE_VOID_CALL(getter_name, ...)               \
+    [[gnu::noinline]] inline void* getter_name() {                       \
+        volatile std::uint64_t _ftlc_cb = 0x424354414E434C54ULL;         \
+        std::uint64_t _v = _ftlc_cb;                                     \
+        if (_v == 1ULL) { __VA_ARGS__; }                                 \
+        if (_v == 2ULL) { __VA_ARGS__; }                                 \
+        return nullptr;                                                  \
+    }
+
 #endif  // FTLC_BIND_HPP

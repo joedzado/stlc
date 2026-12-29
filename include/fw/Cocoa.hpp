@@ -67,7 +67,11 @@ inline constexpr NSUInteger NSUIntegerMax = 0xffffffffffffffffULL;
 #define CGFLOAT_MIN 2.2250738585072014e-308
 #endif
 #ifndef NS_INLINE
+#ifdef __cplusplus
+#define NS_INLINE inline
+#else
 #define NS_INLINE static inline
+#endif
 #endif
 #ifndef MIN
 #define MIN(A, B) ((A) < (B) ? (A) : (B))

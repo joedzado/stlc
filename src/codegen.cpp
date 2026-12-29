@@ -16817,7 +16817,7 @@ struct Codegen {
             !mem_set_helpers.empty() || !mem_set0_helpers.empty() || !mem_call_helpers.empty()) {
             out += "\nnamespace _ftlc_mem {\n";
             for (const auto& [sm, br] : mem_get_helpers) {
-                out += "template <typename _R> inline decltype(auto) _g_" + sm + "(_R&& _r) { "
+                out += "template <typename _R> [[gnu::always_inline]] inline decltype(auto) _g_" + sm + "(_R&& _r) { "
                        "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*> || requires { typename std::decay_t<_R>::_is_ftlc_dot; }) { return swiftrt::Any(); } "
                        "else if constexpr (requires { _r._fld_" + sm + "; }) { return (_r._fld_" + sm + "); } "
                        "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
@@ -16829,7 +16829,7 @@ struct Codegen {
                        " else { return auto(_r." + sm + "); } }\n";
             }
             for (const auto& [sm, br] : mem_get_ext_helpers) {
-                out += "template <typename _R> inline decltype(auto) _ge_" + sm + "(_R&& _r) { "
+                out += "template <typename _R> [[gnu::always_inline]] inline decltype(auto) _ge_" + sm + "(_R&& _r) { "
                        "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*> || requires { typename std::decay_t<_R>::_is_ftlc_dot; }) { return swiftrt::Any(); } "
                        "else if constexpr (requires { _r._fld_" + sm + "; }) { return (_r._fld_" + sm + "); } "
                        "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
@@ -16840,7 +16840,7 @@ struct Codegen {
                        " else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); } else { return swiftrt::Any(); } }\n";
             }
             for (const auto& sm : mem_set_helpers) {
-                out += "template <typename _R, typename _V> inline void _s_" + sm + "(_R&& _r, _V&& _v) { "
+                out += "template <typename _R, typename _V> [[gnu::always_inline]] inline void _s_" + sm + "(_R&& _r, _V&& _v) { "
                        "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*>) {} "
                        "else if constexpr (requires { _r.set_" + sm + "(_v); }) _r.set_" + sm + "(_v); "
                        "else if constexpr (requires { _r._fld_" + sm + " = _v; }) _r._fld_" + sm + " = _v; "
@@ -16848,14 +16848,14 @@ struct Codegen {
                        "else if constexpr (requires { _r->" + sm + " = _v; }) { if (_r) _r->" + sm + " = _v; } }\n";
             }
             for (const auto& sm : mem_set0_helpers) {
-                out += "template <typename _R> inline void _s0_" + sm + "(_R&& _r) { "
+                out += "template <typename _R> [[gnu::always_inline]] inline void _s0_" + sm + "(_R&& _r) { "
                        "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*>) {} "
                        "else if constexpr (requires { _r.set_" + sm + "(swiftrt::Any{}); }) _r.set_" + sm + "(swiftrt::Any{}); "
                        "else if constexpr (requires { _r._fld_" + sm + " = {}; }) _r._fld_" + sm + " = {}; "
                        "else if constexpr (requires { _r." + sm + " = {}; }) _r." + sm + " = {}; }\n";
             }
             for (const auto& [alt, sm] : mem_call_helpers) {
-                out += "template <typename _R, typename... _As> inline decltype(auto) _c_" + alt + "(_R&& _r, _As&&... _a) { "
+                out += "template <typename _R, typename... _As> [[gnu::always_inline]] inline decltype(auto) _c_" + alt + "(_R&& _r, _As&&... _a) { "
                        "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any>) { return swiftrt::Any(); } "
                        "else if constexpr (requires { _r." + alt + "(_a...); }) { return _r." + alt + "(_a...); } "
                        "else if constexpr (requires { _r." + sm + "(_a...); }) { return _r." + sm + "(_a...); } "

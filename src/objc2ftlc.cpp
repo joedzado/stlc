@@ -4367,7 +4367,7 @@ struct Transpiler {
                     for (int ei = 0; ei < ivf.pp_endifs; ++ei) out += "#endif\n";
                 }
                 out += "};\ninline const char __ftlc_ivk_" + tag + " = 0;\n"
-                    "static inline __ftlc_iv_" + tag + "& " + acc + "(const void* self) {\n"
+                    "inline __ftlc_iv_" + tag + "& " + acc + "(const void* self) {\n"
                     "    auto* p = reinterpret_cast<__ftlc_iv_" + tag + "*>(::ftlc_objc::get_associated_object(const_cast<void*>(self), &__ftlc_ivk_" + tag + "));\n"
                     "    if (!p) { p = new __ftlc_iv_" + tag + "{}; ::ftlc_objc::set_associated_object(const_cast<void*>(self), &__ftlc_ivk_" + tag + ", p, 0); }\n"
                     "    return *p;\n}\n#endif\n";
@@ -5390,6 +5390,22 @@ struct Transpiler {
             out += impl_hoist_buf;
             out += impl_body_buf;
             // Auto-synthesize getter/setter IMPs for declared instance @properties not manually implemented or @dynamic
+            struct PendingSynthProp {
+                std::string getter;
+                std::string setter;
+                std::string accessor;
+                std::string iv_n;
+                bool is_copy = false;
+            };
+            std::vector<PendingSynthProp> impl_synth_props;
+            std::vector<std::string> impl_synth_accessors;
+            auto intern_synth_acc = [&](const std::string& acc) -> std::size_t {
+                for (std::size_t ai = 0; ai < impl_synth_accessors.size(); ++ai) {
+                    if (impl_synth_accessors[ai] == acc) return ai;
+                }
+                impl_synth_accessors.push_back(acc);
+                return impl_synth_accessors.size() - 1;
+            };
             if (!is_category) {
                 auto is_ptr_abi_p = [](std::string_view t) {
                     while (t.ends_with("const") || t.ends_with("volatile") || t.ends_with(" ")) {
@@ -5408,6 +5424,7 @@ struct Transpiler {
                            t == "NSInteger" || t == "NSUInteger" || t == "BOOL" || t == "CGFloat" ||
                            t == "size_t" || t == "ssize_t" || t == "unichar";
                 };
+                const bool use_table_synth = external_mlist_name.empty();
                 if (auto pit = class_props.find(cls_name); pit != class_props.end()) {
                     for (const auto& pi : pit->second) {
                         if (pi.is_class_prop || impl_dynamic_props.contains(pi.name)) continue;
@@ -5420,6 +5437,19 @@ struct Transpiler {
                         const std::string& pty = iv.type;
                         const bool is_vp_pty = (pty == "::ftlc_objc::AnyVoidPtr");
                         const bool is_blk_pty = is_block_val_type(pty);
+                        const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty) || is_vp_pty || is_blk_pty);
+                        if (use_table_synth && !is_blk_pty) {
+                            const bool want_get = !impl_defined_instance_sels.contains(pi.getter);
+                            if (want_get) impl_defined_instance_sels.insert(pi.getter);
+                            const bool want_set = !pi.is_readonly && assignable_ty && !impl_defined_instance_sels.contains(pi.setter);
+                            if (want_set) impl_defined_instance_sels.insert(pi.setter);
+                            if (want_get || want_set) {
+                                intern_synth_acc(iv.accessor);
+                                impl_synth_props.push_back({want_get ? pi.getter : "", want_set ? pi.setter : "",
+                                                            iv.accessor, iv_n, pty == "::ftlc_objc::id" && pi.is_copy});
+                            }
+                            continue;
+                        }
                         const std::string abi_pty = is_vp_pty ? std::string("void*") : (is_blk_pty ? std::string("::ftlc_objc::id") : pty);
                         if (!impl_defined_instance_sels.contains(pi.getter)) {
                             const std::size_t mi = ++impl_method_idx;
@@ -5437,7 +5467,6 @@ struct Transpiler {
                             impl_direct_methods.push_back({false, pi.getter, "__ftlc_np_" + gfn});
                             impl_defined_instance_sels.insert(pi.getter);
                         }
-                        const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty) || is_vp_pty || is_blk_pty);
                         if (!pi.is_readonly && assignable_ty && !impl_defined_instance_sels.contains(pi.setter)) {
                             const std::size_t mi = ++impl_method_idx;
                             const std::string sfn = "__ftlc_syn_set_" + cls_name + "_" + std::to_string(mi);
@@ -5471,6 +5500,23 @@ struct Transpiler {
                     const std::string& pty = iv.type;
                     const bool is_vp_pty = (pty == "::ftlc_objc::AnyVoidPtr");
                     const bool is_blk_pty = is_block_val_type(pty);
+                    std::string sname = "set";
+                    sname += static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])));
+                    sname += pname.substr(1);
+                    sname += ':';
+                    const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty) || is_vp_pty || is_blk_pty);
+                    if (use_table_synth && !is_blk_pty) {
+                        const bool want_get = !impl_defined_instance_sels.contains(pname);
+                        if (want_get) impl_defined_instance_sels.insert(pname);
+                        const bool want_set = assignable_ty && !impl_defined_instance_sels.contains(sname);
+                        if (want_set) impl_defined_instance_sels.insert(sname);
+                        if (want_get || want_set) {
+                            intern_synth_acc(iv.accessor);
+                            impl_synth_props.push_back({want_get ? pname : "", want_set ? sname : "",
+                                                        iv.accessor, iv_n, false});
+                        }
+                        continue;
+                    }
                     const std::string abi_pty = is_vp_pty ? std::string("void*") : (is_blk_pty ? std::string("::ftlc_objc::id") : pty);
                     if (!impl_defined_instance_sels.contains(pname)) {
                         const std::size_t mi = ++impl_method_idx;
@@ -5488,11 +5534,6 @@ struct Transpiler {
                         impl_direct_methods.push_back({false, pname, "__ftlc_np_" + gfn});
                         impl_defined_instance_sels.insert(pname);
                     }
-                    std::string sname = "set";
-                    sname += static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])));
-                    sname += pname.substr(1);
-                    sname += ':';
-                    const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty) || is_vp_pty || is_blk_pty);
                     if (assignable_ty && !impl_defined_instance_sels.contains(sname)) {
                         const std::size_t mi = ++impl_method_idx;
                         const std::string sfn = "__ftlc_syn_set_" + cls_name + "_" + std::to_string(mi);
@@ -5518,6 +5559,12 @@ struct Transpiler {
                 if (auto iit = class_ivars.find(cls_name); iit != class_ivars.end()) {
                     auto emit_ivar_setter = [&](const std::string& sel_name, const std::string& iv_n, const std::string& acc) {
                         if (impl_defined_instance_sels.contains(sel_name)) return;
+                        if (use_table_synth) {
+                            impl_defined_instance_sels.insert(sel_name);
+                            intern_synth_acc(acc);
+                            impl_synth_props.push_back({"", sel_name, acc, iv_n, false});
+                            return;
+                        }
                         const std::size_t mi = ++impl_method_idx;
                         const std::string sfn = "__ftlc_syn_ivset_" + cls_name + "_" + std::to_string(mi);
                         out += "\nstatic __attribute__((noinline)) void " + sfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL, ::ftlc_objc::id _val) {\n";
@@ -5546,6 +5593,10 @@ struct Transpiler {
                         }
                     }
                 }
+                for (std::size_t ai = 0; ai < impl_synth_accessors.size(); ++ai) {
+                    out += "\nstatic void* __ftlc_ivb_" + reg_id + "_" + std::to_string(ai) +
+                           "(const void* s) { return &" + impl_synth_accessors[ai] + "(s); }\n";
+                }
             }
             if (external_mlist_name.empty()) {
                 impl_defined_instance_sels = std::move(saved_impl_sels);
@@ -5572,6 +5623,24 @@ struct Transpiler {
                     for (const auto& dm : impl_direct_methods) {
                         if (dm.is_class) out += "    ::ftlc_objc::add_class_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
                         else out += "    ::ftlc_objc::add_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
+                    }
+                    if (!impl_synth_props.empty()) {
+                        for (std::size_t ai = 0; ai < impl_synth_accessors.size(); ++ai) {
+                            out += "    auto* _ivp" + std::to_string(ai) +
+                                   " = reinterpret_cast<std::remove_reference_t<decltype(" +
+                                   impl_synth_accessors[ai] + "(nullptr))>*>(0x1000ULL);\n";
+                        }
+                        out += "    const ::ftlc_objc::SynthPropEntry _sp[] = {\n";
+                        for (const auto& sp : impl_synth_props) {
+                            const std::size_t ai = intern_synth_acc(sp.accessor);
+                            const std::string gs = sp.getter.empty() ? "nullptr" : ("\"" + sp.getter + "\"");
+                            const std::string ss = sp.setter.empty() ? "nullptr" : ("\"" + sp.setter + "\"");
+                            out += "        FTLC_SYNTH_PROP(" + gs + ", " + ss + ", __ftlc_ivb_" + reg_id + "_" +
+                                   std::to_string(ai) + ", _ivp" + std::to_string(ai) + ", " + sp.iv_n + ", " +
+                                   (sp.is_copy ? "true" : "false") + "),\n";
+                        }
+                        out += "    };\n    ::ftlc_objc::register_synth_props(_c, _sp, " +
+                               std::to_string(impl_synth_props.size()) + ");\n";
                     }
                     {
                         std::unordered_set<std::string> emitted_protos;

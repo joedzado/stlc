@@ -248,7 +248,11 @@ int openpty(int*, int*, char*, struct termios*, struct winsize*);
 #define CF_OPTIONS(_type, _name) NS_OPTIONS(_type, _name)
 #endif
 #ifndef NS_INLINE
+#ifdef __cplusplus
+#define NS_INLINE inline
+#else
 #define NS_INLINE static inline
+#endif
 #endif
 #ifndef NS_NOESCAPE
 #define NS_NOESCAPE

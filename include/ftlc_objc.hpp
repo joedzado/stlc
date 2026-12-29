@@ -65,6 +65,7 @@ inline FTLC_IMPORT_SLOT(slot_class_addIvar, "/usr/lib/libobjc.A.dylib", "_class_
 inline FTLC_IMPORT_SLOT(slot_class_getInstanceVariable, "/usr/lib/libobjc.A.dylib", "_class_getInstanceVariable");
 inline FTLC_IMPORT_SLOT(slot_ivar_getOffset, "/usr/lib/libobjc.A.dylib", "_ivar_getOffset");
 inline FTLC_IMPORT_SLOT(slot_object_getClass, "/usr/lib/libobjc.A.dylib", "_object_getClass");
+inline FTLC_IMPORT_SLOT(slot_class_getSuperclass, "/usr/lib/libobjc.A.dylib", "_class_getSuperclass");
 inline FTLC_IMPORT_SLOT(slot_class_isMetaClass, "/usr/lib/libobjc.A.dylib", "_class_isMetaClass");
 inline FTLC_IMPORT_SLOT(slot_objc_msgSendSuper2, "/usr/lib/libobjc.A.dylib", "_objc_msgSendSuper2");
 inline FTLC_IMPORT_SLOT(slot_objc_setAssociatedObject, "/usr/lib/libobjc.A.dylib", "_objc_setAssociatedObject");
@@ -586,7 +587,7 @@ extern "C" __attribute__((noinline)) inline void __ftlc_objc_closure_cb(void*, v
     }
     a.call(&ctx->ftlc_cif, ctx->ftlc_imp, ctx->sret ? nullptr : ret, fvals);
 }
-FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_objc_closure_cb, __ftlc_objc_closure_cb(reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v), reinterpret_cast<void**>(_v), reinterpret_cast<void*>(_v)))
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_objc_closure_cb, __ftlc_objc_closure_cb(reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v), reinterpret_cast<void**>(_v), reinterpret_cast<void*>(_v)))
 
 template <typename Ret, typename... Args>
 inline void* wrap_struct_imp(void* ftlc_imp) {
@@ -1023,7 +1024,21 @@ inline Ret msg_send_ffi(id receiver, SEL selector, Args... args) {
     return msg_send_ffi_dispatch<Ret>(target, receiver, selector, local, imp, receiver, args...);
 }
 
-inline void* lookup_super_imp(id receiver, Class& current_cls, SEL selector) {
+inline Class class_get_superclass(Class cls) {
+    if (!cls) return nullptr;
+    auto fn = reinterpret_cast<Class (*)(Class)>(
+        static_cast<std::uintptr_t>(detail::slot_class_getSuperclass.target));
+    return fn(cls);
+}
+
+inline Class& synth_super_ceil() {
+    static thread_local Class c = nullptr;
+    return c;
+}
+
+inline bool is_synth_imp(void* imp);
+
+inline void* lookup_super_imp(id receiver, Class& current_cls, SEL selector, Class* out_sup_cls = nullptr) {
     if (current_cls) {
         auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
         auto is_meta = reinterpret_cast<bool (*)(Class)>(static_cast<std::uintptr_t>(detail::slot_class_isMetaClass.target));
@@ -1032,17 +1047,9 @@ inline void* lookup_super_imp(id receiver, Class& current_cls, SEL selector) {
         }
     }
     const auto& a = ffi_detail::api();
-    static void* fn_get_super = dlsym_default("class_getSuperclass");
     static void* fn_get_imp = dlsym_default("class_getMethodImplementation");
-    Class sup_cls = nullptr;
-    if (fn_get_super && current_cls && a.prep_cif && a.call) {
-        ffi_detail::FfiCif c1{};
-        void* t1[1] = { a.t_ptr };
-        if (a.prep_cif(&c1, 1, 1, a.t_ptr, t1) == 0) {
-            void* v1[1] = { &current_cls };
-            a.call(&c1, fn_get_super, &sup_cls, v1);
-        }
-    }
+    Class sup_cls = class_get_superclass(current_cls);
+    if (out_sup_cls) *out_sup_cls = sup_cls;
     void* imp = nullptr;
     if (fn_get_imp && sup_cls && a.prep_cif && a.call) {
         ffi_detail::FfiCif c2{};
@@ -1061,7 +1068,8 @@ inline Ret msg_send_super(id receiver, Class current_cls, SEL selector, Args... 
         if constexpr (!std::is_void_v<Ret>) return Ret{};
         else return;
     }
-    void* imp = lookup_super_imp(receiver, current_cls, selector);
+    Class sup_cls = nullptr;
+    void* imp = lookup_super_imp(receiver, current_cls, selector, &sup_cls);
     objc_super sup{receiver, current_cls};
     bool local = is_ftlc_abi_imp(imp);
     if constexpr (sizeof...(Args) == 0 && std::is_same_v<Ret, id>) {
@@ -1077,6 +1085,12 @@ inline Ret msg_send_super(id receiver, Class current_cls, SEL selector, Args... 
             }
         }
     }
+    const bool synth_sup = local && sup_cls && is_synth_imp(imp);
+    if (synth_sup) synth_super_ceil() = sup_cls;
+    struct SynthCeilGuard {
+        bool active;
+        ~SynthCeilGuard() { if (active) synth_super_ceil() = nullptr; }
+    } _scg{synth_sup};
     void* target = reinterpret_cast<void*>(static_cast<std::uintptr_t>(detail::slot_objc_msgSendSuper2.target));
     return msg_send_ffi_dispatch<Ret>(target, &sup, selector, local, imp, receiver, args...);
 }
@@ -1928,6 +1942,408 @@ inline bool add_ivar(Class cls, const char* name, std::size_t size, std::uint8_t
         static_cast<std::uintptr_t>(detail::slot_class_addIvar.target));
     return fn(cls, name, size, align_log2, types) != 0;
 }
+
+// Shared table-driven synthesized @property and KVC ivar getter/setter dispatch.
+enum class SynthGetKind : std::uint8_t {
+    None = 0,
+    U64,
+    I32,
+    U32,
+    I16,
+    U16,
+    I8,
+    U8,
+    F64,
+    F32,
+    Struct,
+};
+
+enum class SynthSetKind : std::uint8_t {
+    None = 0,
+    StrongId,
+    CopyId,
+    U64,
+    I32,
+    I16,
+    I8,
+    Bool,
+    F64,
+    F32,
+    Struct,
+};
+
+struct SynthPropEntry {
+    const char* getter_sel;
+    const char* setter_sel;
+    void* (*base_fn)(const void*);
+    void (*copy_fn)(void*, const void*);
+    std::uint32_t offset;
+    std::uint32_t size;
+    SynthGetKind get_kind;
+    SynthSetKind set_kind;
+};
+
+struct SynthTableSlot {
+    Class cls = nullptr;
+    SEL sel = nullptr;
+    void* (*base_fn)(const void*) = nullptr;
+    void (*copy_fn)(void*, const void*) = nullptr;
+    std::uint32_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+struct SynthPropTable {
+    SynthTableSlot* slots = nullptr;
+    std::size_t cap = 0;
+    std::size_t count = 0;
+};
+
+inline SynthPropTable& synth_prop_table() {
+    static SynthPropTable t{};
+    return t;
+}
+
+inline std::size_t synth_slot_hash(Class cls, SEL s) noexcept {
+    const std::uint64_t a = reinterpret_cast<std::uintptr_t>(cls);
+    const std::uint64_t b = reinterpret_cast<std::uintptr_t>(s);
+    const std::uint64_t h = (a * 0x9e3779b97f4a7c15ULL) ^ (b * 0xbf58476d1ce4e5b9ULL);
+    return static_cast<std::size_t>(h ^ (h >> 32));
+}
+
+inline void synth_table_insert(Class cls, SEL s, void* (*base_fn)(const void*),
+                               void (*copy_fn)(void*, const void*),
+                               std::uint32_t offset, std::uint32_t size) {
+    auto& t = synth_prop_table();
+    if ((t.count + 1) * 2 > t.cap) {
+        const std::size_t new_cap = t.cap ? (t.cap * 2) : 4096;
+        auto* ns = new SynthTableSlot[new_cap]{};
+        const std::size_t mask = new_cap - 1;
+        for (std::size_t i = 0; i < t.cap; ++i) {
+            if (!t.slots[i].cls) continue;
+            std::size_t idx = synth_slot_hash(t.slots[i].cls, t.slots[i].sel) & mask;
+            while (ns[idx].cls) idx = (idx + 1) & mask;
+            ns[idx] = t.slots[i];
+        }
+        delete[] t.slots;
+        t.slots = ns;
+        t.cap = new_cap;
+    }
+    const std::size_t mask = t.cap - 1;
+    std::size_t idx = synth_slot_hash(cls, s) & mask;
+    while (t.slots[idx].cls) {
+        if (t.slots[idx].cls == cls && t.slots[idx].sel == s) {
+            t.slots[idx].base_fn = base_fn;
+            t.slots[idx].copy_fn = copy_fn;
+            t.slots[idx].offset = offset;
+            t.slots[idx].size = size;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    t.slots[idx] = SynthTableSlot{cls, s, base_fn, copy_fn, offset, size};
+    ++t.count;
+}
+
+[[gnu::noinline]] inline const SynthTableSlot* synth_find_slot(id self, SEL _cmd, void*& out_ptr) {
+    Class ceil = synth_super_ceil();
+    if (ceil) synth_super_ceil() = nullptr;
+    if (!self || !_cmd) return nullptr;
+    const auto& t = synth_prop_table();
+    if (!t.cap) return nullptr;
+    const std::size_t mask = t.cap - 1;
+    for (Class c = ceil ? ceil : object_get_class(self); c; c = class_get_superclass(c)) {
+        std::size_t idx = synth_slot_hash(c, _cmd) & mask;
+        for (;;) {
+            const SynthTableSlot& sl = t.slots[idx];
+            if (!sl.cls) break;
+            if (sl.cls == c && sl.sel == _cmd) {
+                void* base = sl.base_fn(self);
+                out_ptr = base ? static_cast<void*>(static_cast<char*>(base) + sl.offset) : nullptr;
+                return &sl;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    return nullptr;
+}
+
+extern "C" [[gnu::noinline]] inline std::uint64_t __ftlc_synth_get_u64(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::uint64_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_u64, __ftlc_synth_get_u64(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline std::int32_t __ftlc_synth_get_i32(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::int32_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_i32, __ftlc_synth_get_i32(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline std::uint32_t __ftlc_synth_get_u32(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::uint32_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_u32, __ftlc_synth_get_u32(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline std::int16_t __ftlc_synth_get_i16(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::int16_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_i16, __ftlc_synth_get_i16(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline std::uint16_t __ftlc_synth_get_u16(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::uint16_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_u16, __ftlc_synth_get_u16(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline std::int8_t __ftlc_synth_get_i8(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::int8_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_i8, __ftlc_synth_get_i8(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline std::uint8_t __ftlc_synth_get_u8(id self, SEL _cmd) {
+    void* p = nullptr;
+    std::uint8_t v = 0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_u8, __ftlc_synth_get_u8(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline double __ftlc_synth_get_f64(id self, SEL _cmd) {
+    void* p = nullptr;
+    double v = 0.0;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_f64, __ftlc_synth_get_f64(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline float __ftlc_synth_get_f32(id self, SEL _cmd) {
+    void* p = nullptr;
+    float v = 0.0f;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+FTLC_NATIVE_PTR_INLINE_CALL(__ftlc_np_synth_get_f32, __ftlc_synth_get_f32(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_get_struct(void* sret, id self, SEL _cmd) {
+    void* p = nullptr;
+    const SynthTableSlot* sl = synth_find_slot(self, _cmd, p);
+    if (!sl || !p || !sret) return;
+    if (sl->copy_fn) sl->copy_fn(sret, p);
+    else __builtin_memcpy(sret, p, sl->size);
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_get_struct, __ftlc_synth_get_struct(reinterpret_cast<void*>(_v), reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_strong(id self, SEL _cmd, id val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) store_strong(&static_cast<StrongId*>(p)->p, val);
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_strong, __ftlc_synth_set_strong(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), reinterpret_cast<id>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_copy(id self, SEL _cmd, id val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) store_copy(&static_cast<StrongId*>(p)->p, val);
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_copy, __ftlc_synth_set_copy(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), reinterpret_cast<id>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_u64(id self, SEL _cmd, std::uint64_t val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(p, &val, sizeof(val));
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_u64, __ftlc_synth_set_u64(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<std::uint64_t>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_i32(id self, SEL _cmd, std::uint32_t val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(p, &val, sizeof(val));
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_i32, __ftlc_synth_set_i32(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<std::uint32_t>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_i16(id self, SEL _cmd, std::uint16_t val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(p, &val, sizeof(val));
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_i16, __ftlc_synth_set_i16(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<std::uint16_t>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_i8(id self, SEL _cmd, std::uint8_t val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(p, &val, sizeof(val));
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_i8, __ftlc_synth_set_i8(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<std::uint8_t>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_bool(id self, SEL _cmd, bool val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) *static_cast<bool*>(p) = val;
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_bool, __ftlc_synth_set_bool(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<bool>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_f64(id self, SEL _cmd, double val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(p, &val, sizeof(val));
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_f64, __ftlc_synth_set_f64(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<double>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_f32(id self, SEL _cmd, float val) {
+    void* p = nullptr;
+    if (synth_find_slot(self, _cmd, p) && p) __builtin_memcpy(p, &val, sizeof(val));
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_f32, __ftlc_synth_set_f32(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), static_cast<float>(_v)))
+
+extern "C" [[gnu::noinline]] inline void __ftlc_synth_set_struct(id self, SEL _cmd, const void* src) {
+    void* p = nullptr;
+    const SynthTableSlot* sl = synth_find_slot(self, _cmd, p);
+    if (!sl || !p || !src) return;
+    if (sl->copy_fn) sl->copy_fn(p, src);
+    else __builtin_memcpy(p, src, sl->size);
+}
+FTLC_NATIVE_PTR_INLINE_VOID_CALL(__ftlc_np_synth_set_struct, __ftlc_synth_set_struct(reinterpret_cast<id>(_v), reinterpret_cast<SEL>(_v), reinterpret_cast<const void*>(_v)))
+
+inline void* synth_getter_imp(SynthGetKind k) {
+    switch (k) {
+        case SynthGetKind::U64: return __ftlc_np_synth_get_u64();
+        case SynthGetKind::I32: return __ftlc_np_synth_get_i32();
+        case SynthGetKind::U32: return __ftlc_np_synth_get_u32();
+        case SynthGetKind::I16: return __ftlc_np_synth_get_i16();
+        case SynthGetKind::U16: return __ftlc_np_synth_get_u16();
+        case SynthGetKind::I8: return __ftlc_np_synth_get_i8();
+        case SynthGetKind::U8: return __ftlc_np_synth_get_u8();
+        case SynthGetKind::F64: return __ftlc_np_synth_get_f64();
+        case SynthGetKind::F32: return __ftlc_np_synth_get_f32();
+        case SynthGetKind::Struct: return __ftlc_np_synth_get_struct();
+        default: return nullptr;
+    }
+}
+
+inline void* synth_setter_imp(SynthSetKind k) {
+    switch (k) {
+        case SynthSetKind::StrongId: return __ftlc_np_synth_set_strong();
+        case SynthSetKind::CopyId: return __ftlc_np_synth_set_copy();
+        case SynthSetKind::U64: return __ftlc_np_synth_set_u64();
+        case SynthSetKind::I32: return __ftlc_np_synth_set_i32();
+        case SynthSetKind::I16: return __ftlc_np_synth_set_i16();
+        case SynthSetKind::I8: return __ftlc_np_synth_set_i8();
+        case SynthSetKind::Bool: return __ftlc_np_synth_set_bool();
+        case SynthSetKind::F64: return __ftlc_np_synth_set_f64();
+        case SynthSetKind::F32: return __ftlc_np_synth_set_f32();
+        case SynthSetKind::Struct: return __ftlc_np_synth_set_struct();
+        default: return nullptr;
+    }
+}
+
+inline bool is_synth_imp(void* imp) {
+    if (!imp) return false;
+    static void* const kImps[] = {
+        __ftlc_np_synth_get_u64(), __ftlc_np_synth_get_i32(), __ftlc_np_synth_get_u32(),
+        __ftlc_np_synth_get_i16(), __ftlc_np_synth_get_u16(), __ftlc_np_synth_get_i8(),
+        __ftlc_np_synth_get_u8(), __ftlc_np_synth_get_f64(), __ftlc_np_synth_get_f32(),
+        __ftlc_np_synth_get_struct(),
+        __ftlc_np_synth_set_strong(), __ftlc_np_synth_set_copy(), __ftlc_np_synth_set_u64(),
+        __ftlc_np_synth_set_i32(), __ftlc_np_synth_set_i16(), __ftlc_np_synth_set_i8(),
+        __ftlc_np_synth_set_bool(), __ftlc_np_synth_set_f64(), __ftlc_np_synth_set_f32(),
+        __ftlc_np_synth_set_struct(),
+    };
+    for (void* p : kImps) {
+        if (p == imp) return true;
+    }
+    return false;
+}
+
+template <typename FieldT, bool IsCopy>
+inline SynthPropEntry make_synth_prop(const char* getter_sel, const char* setter_sel,
+                                      void* (*base_fn)(const void*), std::uint32_t offset) {
+    using RawT = std::remove_reference_t<FieldT>;
+    using F = std::remove_cv_t<RawT>;
+    if constexpr (std::is_array_v<F>) {
+        return SynthPropEntry{nullptr, nullptr, nullptr, nullptr, 0, 0, SynthGetKind::None, SynthSetKind::None};
+    } else {
+        const char* eff_set = std::is_const_v<RawT> ? nullptr : setter_sel;
+        void (*copy_fn)(void*, const void*) = nullptr;
+        SynthGetKind gk = SynthGetKind::None;
+        SynthSetKind sk = SynthSetKind::None;
+        if constexpr (std::is_same_v<F, StrongId>) {
+            gk = SynthGetKind::U64;
+            sk = IsCopy ? SynthSetKind::CopyId : SynthSetKind::StrongId;
+        } else if constexpr (std::is_same_v<F, AnyVoidPtr> || std::is_pointer_v<F>) {
+            gk = SynthGetKind::U64;
+            sk = SynthSetKind::U64;
+        } else if constexpr (std::is_same_v<F, bool>) {
+            gk = SynthGetKind::U8;
+            sk = SynthSetKind::Bool;
+        } else if constexpr (std::is_same_v<F, float>) {
+            gk = SynthGetKind::F32;
+            sk = SynthSetKind::F32;
+        } else if constexpr (std::is_same_v<F, double>) {
+            gk = SynthGetKind::F64;
+            sk = SynthSetKind::F64;
+        } else if constexpr (std::is_enum_v<F>) {
+            using U = std::underlying_type_t<F>;
+            if constexpr (sizeof(U) == 1) { gk = std::is_signed_v<U> ? SynthGetKind::I8 : SynthGetKind::U8; sk = SynthSetKind::I8; }
+            else if constexpr (sizeof(U) == 2) { gk = std::is_signed_v<U> ? SynthGetKind::I16 : SynthGetKind::U16; sk = SynthSetKind::I16; }
+            else if constexpr (sizeof(U) == 4) { gk = std::is_signed_v<U> ? SynthGetKind::I32 : SynthGetKind::U32; sk = SynthSetKind::I32; }
+            else { gk = SynthGetKind::U64; sk = SynthSetKind::U64; }
+        } else if constexpr (std::is_integral_v<F>) {
+            if constexpr (sizeof(F) == 1) { gk = std::is_signed_v<F> ? SynthGetKind::I8 : SynthGetKind::U8; sk = SynthSetKind::I8; }
+            else if constexpr (sizeof(F) == 2) { gk = std::is_signed_v<F> ? SynthGetKind::I16 : SynthGetKind::U16; sk = SynthSetKind::I16; }
+            else if constexpr (sizeof(F) == 4) { gk = std::is_signed_v<F> ? SynthGetKind::I32 : SynthGetKind::U32; sk = SynthSetKind::I32; }
+            else { gk = SynthGetKind::U64; sk = SynthSetKind::U64; }
+        } else if constexpr (std::is_class_v<F> || std::is_union_v<F>) {
+            gk = SynthGetKind::Struct;
+            sk = SynthSetKind::Struct;
+            if constexpr (!std::is_trivially_copyable_v<F>) {
+                if constexpr (!std::is_const_v<RawT> && std::is_copy_assignable_v<F>) {
+                    copy_fn = +[](void* d, const void* s) { *static_cast<F*>(d) = *static_cast<const F*>(s); };
+                } else {
+                    eff_set = nullptr;
+                }
+            }
+        }
+        return SynthPropEntry{getter_sel, eff_set, base_fn, copy_fn, offset, static_cast<std::uint32_t>(sizeof(F)), gk, sk};
+    }
+}
+
+inline void register_synth_props(Class cls, const SynthPropEntry* entries, std::size_t count) {
+    if (!cls || !entries || count == 0) return;
+    auto add_fn = reinterpret_cast<signed char (*)(Class, SEL, void*, const char*)>(
+        static_cast<std::uintptr_t>(detail::slot_class_addMethod.target));
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& e = entries[i];
+        if (!e.base_fn) continue;
+        if (e.getter_sel && e.get_kind != SynthGetKind::None) {
+            if (void* imp = synth_getter_imp(e.get_kind)) {
+                SEL gs = sel(e.getter_sel);
+                if (add_fn(cls, gs, imp, "@@:") != 0) {
+                    synth_table_insert(cls, gs, e.base_fn, e.copy_fn, e.offset, e.size);
+                }
+            }
+        }
+        if (e.setter_sel && e.set_kind != SynthSetKind::None) {
+            if (void* imp = synth_setter_imp(e.set_kind)) {
+                SEL ss = sel(e.setter_sel);
+                if (add_fn(cls, ss, imp, "@@:") != 0) {
+                    synth_table_insert(cls, ss, e.base_fn, e.copy_fn, e.offset, e.size);
+                }
+            }
+        }
+    }
+}
+
+#define FTLC_SYNTH_PROP(get_s, set_s, base_fn, ivp, fld, is_cpy) \
+    ::ftlc_objc::make_synth_prop<decltype((ivp)->fld), is_cpy>( \
+        get_s, set_s, base_fn, \
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&reinterpret_cast<const volatile char&>((ivp)->fld)) - 0x1000ULL))
 
 template <typename T, typename U>
 inline T bridge_cast(U val) {
