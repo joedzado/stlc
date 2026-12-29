@@ -322,6 +322,9 @@ struct Codegen {
     std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_props;
     std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_methods;
     std::unordered_map<std::string, std::unordered_map<std::string, std::unordered_set<std::size_t>>> type_emitted_method_arities;
+    std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_any_member;
+    std::unordered_set<std::string> used_proxy_idents;
+    std::unordered_set<std::string> used_proxy_classes;
     std::unordered_map<std::string, const MergedType*> all_types_map;
     std::unordered_map<const Decl*, const std::vector<std::pair<std::string, TypeRefPtr>>*> member_where_eq;
     std::unordered_map<std::string, std::string> c_func_objc_ret_map;
@@ -9946,6 +9949,8 @@ struct Codegen {
                     emitted_proxy_sigs.insert("+screens#0");
                     indent(); out += "static swiftrt::Array<NSScreen> screens() { return ::ftlc_bridge::from_objc<swiftrt::Array<NSScreen>>(::ftlc_objc::msg_send<::ftlc_objc::id>(::ftlc_objc::get_class(\"NSScreen\"), ::ftlc_objc::sel(\"screens\"))); }\n";
                 }
+                std::unordered_set<std::string> actual_proxy_props = emitted_proxy_props;
+                std::unordered_set<std::string> actual_proxy_sigs = emitted_proxy_sigs;
                 // Emit real Obj-C bridging properties & methods for this Obj-C proxy class
                 if (mt.objc_iface && (!mt.objc_iface->properties.empty() || !mt.objc_iface->methods.empty())) {
                     std::unordered_set<std::string> reserved_names = {
@@ -10160,6 +10165,10 @@ struct Codegen {
                         }
                         std::string gsel = pr.getter_sel.empty() ? pr.name : pr.getter_sel;
                         auto emit_prop_getter = [&](const std::string& fn_n) {
+                            emitted_proxy_sigs.insert((pr.is_class ? "+" : "-") + fn_n + "#0");
+                            if (!used_proxy_idents.empty() && !used_proxy_idents.contains(fn_n)) return;
+                            actual_proxy_props.insert(fn_n);
+                            actual_proxy_sigs.insert((pr.is_class ? "+" : "-") + fn_n + "#0");
                             indent();
                             if (needs_tpl) out += "template <typename _Ret = " + sw_ret + "> ";
                             if (pr.is_class) out += "static ";
@@ -10168,7 +10177,6 @@ struct Codegen {
                             std::string recv = pr.is_class ? ("::ftlc_objc::get_class(\"" + mt.name + "\")") : "raw";
                             out += " { return ::ftlc_bridge::from_objc<" + (needs_tpl ? std::string("_Ret") : sw_ret) +
                                    ">(::ftlc_objc::msg_send<" + abi_ret + ">(" + recv + ", ::ftlc_objc::sel(\"" + gsel + "\"))); }\n";
-                            emitted_proxy_sigs.insert((pr.is_class ? "+" : "-") + fn_n + "#0");
                         };
                         emit_prop_getter(cname);
                         // SE-0005: leading acronym lowercasing (`URL` -> `url`, `UIDelegate` -> `uiDelegate`)
@@ -10216,12 +10224,14 @@ struct Codegen {
                         }
                         if (!pr.is_readonly && !pr.is_class) {
                             std::string set_sel = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pr.name[0])))) + pr.name.substr(1) + ":";
-                            indent();
-                            out += "template <typename _SwV> void set_" + cname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
-                                   set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
+                            if (used_proxy_idents.empty() || used_proxy_idents.contains(cname)) {
+                                indent();
+                                out += "template <typename _SwV> void set_" + cname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
+                                       set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
+                            }
                             if (!pr.getter_sel.empty() && pr.getter_sel != pr.name) {
                                 std::string gcname = sanitize_ident(pr.getter_sel);
-                                if (!reserved_names.contains(gcname)) {
+                                if (!reserved_names.contains(gcname) && (used_proxy_idents.empty() || used_proxy_idents.contains(gcname))) {
                                     indent();
                                     out += "template <typename _SwV> void set_" + gcname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
                                            set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
@@ -10229,7 +10239,7 @@ struct Codegen {
                             }
                             if (std::string acro = lowercase_leading_acronym(pr.name); !acro.empty()) {
                                 std::string acname = sanitize_ident(acro);
-                                if (!reserved_names.contains(acname)) {
+                                if (!reserved_names.contains(acname) && (used_proxy_idents.empty() || used_proxy_idents.contains(acname))) {
                                     indent();
                                     out += "template <typename _SwV> void set_" + acname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
                                            set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
@@ -10284,6 +10294,7 @@ struct Codegen {
                         auto emit_om_arity = [&](const std::string& raw_fn, std::size_t arity, bool pad_nil_err) {
                             if (raw_fn.empty()) return;
                             std::string cname = sanitize_ident(raw_fn);
+                            if (!used_proxy_idents.empty() && !used_proxy_idents.contains(cname)) return;
                             if (reserved_names.contains(cname)) return;
                             std::string emit_name = cname;
                             if (arity == 0 && emitted_proxy_props.contains(cname)) {
@@ -10376,6 +10387,7 @@ struct Codegen {
                             } else {
                                 out += " { return ::ftlc_bridge::from_objc<" + eff_ret + ">(" + call + "); }\n";
                             }
+                            actual_proxy_sigs.insert((om.is_class ? "+" : "-") + emit_name + "#" + std::to_string(arity));
                         };
                         const bool has_trailing_nullable_blk =
                             !has_trailing_err && nargs >= 2 &&
@@ -10390,9 +10402,10 @@ struct Codegen {
                         auto emit_om = [&](const std::string& raw_fn) {
                             emit_om_arity(raw_fn, nargs, false);
                             if (has_trailing_err || has_trailing_nullable_blk || (nargs == 3 && om.selector.ends_with(":a:a:"))) emit_om_arity(raw_fn, nargs - 1, true);
-                            if (has_trailing_async_completion) {
-                                const std::string ac_sig = (om.is_class ? "+" : "-") + raw_fn + "#" + std::to_string(nargs - 1);
+                            if (has_trailing_async_completion && (used_proxy_idents.empty() || used_proxy_idents.contains(sanitize_ident(raw_fn)))) {
+                                const std::string ac_sig = (om.is_class ? "+" : "-") + sanitize_ident(raw_fn) + "#" + std::to_string(nargs - 1);
                                 if (emitted_proxy_sigs.insert(ac_sig).second) {
+                                    actual_proxy_sigs.insert(ac_sig);
                                     const std::string ac_ret = (om.params.back().raw_type.contains("BOOL") || om.params.back().raw_type.contains("bool"))
                                                                    ? "bool" : "swiftrt::Any";
                                     indent();
@@ -10594,8 +10607,10 @@ struct Codegen {
                                 const bool s_has_err = (nargs >= 1) && (som.selector.ends_with("error:") || som.selector.ends_with("Error:") ||
                                                        (!som.params.empty() && som.params.back().raw_type.contains("NSError")));
                                 auto emit_sup_factory_named = [&](const std::string& fn_alias, std::size_t arity, bool pad_err) {
+                                    if (!used_proxy_idents.empty() && !used_proxy_idents.contains(fn_alias)) return;
                                     std::string sk = "+" + fn_alias + "#" + std::to_string(arity);
                                     if (reserved_names.contains(fn_alias) || swift_ext_fn_sigs.contains(sk) || !emitted_proxy_sigs.insert(sk).second) return;
+                                    actual_proxy_sigs.insert(sk);
                                     indent();
                                     if (arity > 0) {
                                         out += "template <";
@@ -10627,6 +10642,17 @@ struct Codegen {
                         }
                     }
                 }
+                auto ancestor_emitted_any = [&](const std::string& start, const std::string& fn) -> bool {
+                    std::string cur = start;
+                    for (int d = 0; d < 12 && !cur.empty() && cur != "::ftlc_bridge::ObjCObject"; ++d) {
+                        if (auto it = type_emitted_any_member.find(cur); it != type_emitted_any_member.end() && it->second.contains(fn)) {
+                            return true;
+                        }
+                        auto sit = class_super.find(cur);
+                        cur = (sit != class_super.end()) ? sit->second : "";
+                    }
+                    return fn == "copy" || fn == "mutableCopy" || fn == "perform";
+                };
                 // Standard Apple AppKit/Foundation/WebKit Swift overlay bridges (always emitted on proxy classes even if SDK iface had no scraped members)
                 std::unordered_set<std::string> unhidden_proxy_props;
                 if (!class_base.empty() && class_base != "::ftlc_bridge::ObjCObject") {
@@ -10639,7 +10665,7 @@ struct Codegen {
                                 for (const auto& om : oit->second->methods) {
                                     if (sanitize_ident(om.swift_name) == fn) {
                                         std::string bsk = (om.is_class ? "+" : "-") + fn + "#" + std::to_string(om.params.size());
-                                        if (emitted_proxy_sigs.contains(bsk)) has_same = true;
+                                        if (actual_proxy_sigs.contains(bsk)) has_same = true;
                                         else has_other = true;
                                     }
                                 }
@@ -10652,17 +10678,20 @@ struct Codegen {
                         }
                         return false;
                     };
-                    for (const auto& sk : emitted_proxy_sigs) {
+                    for (const auto& sk : actual_proxy_sigs) {
                         auto h = sk.find('#');
                         if (h == std::string::npos || sk.size() <= h + 1) continue;
                         std::string fn = sk.substr(1, h - 1);
-                        if (fn == mt.name || emitted_proxy_props.contains(fn)) continue;
-                        if ((has_inherited_prop(class_base, fn) || has_base_objc_method_other_arity(class_base, fn)) &&
+                        if (fn == mt.name || actual_proxy_props.contains(fn)) continue;
+                        if (ancestor_emitted_any(class_base, fn) &&
+                            (has_inherited_prop(class_base, fn) || has_base_objc_method_other_arity(class_base, fn)) &&
                             unhidden_proxy_props.insert(fn).second) {
                             indent(); out += "using " + class_base + "::" + fn + ";\n";
                         }
                     }
                 }
+                const std::unordered_set<std::string> pre_overlay_props = emitted_proxy_props;
+                const std::unordered_set<std::string> pre_overlay_sigs = emitted_proxy_sigs;
                 if (mt.name == "NSObject") {
                     indent(); out += "template <typename _OptT> requires std::is_base_of_v<::ftlc_bridge::ObjCObject, _OptT> NSObject(const std::optional<_OptT>& _o) : ::ftlc_bridge::ObjCObject(_o ? _o->raw : nullptr) {}\n";
                     indent(); out += "template <typename _OptT> requires (!std::is_base_of_v<::ftlc_bridge::ObjCObject, _OptT>) explicit NSObject(const std::optional<_OptT>&) : ::ftlc_bridge::ObjCObject(nullptr) {}\n";
@@ -11406,26 +11435,46 @@ struct Codegen {
                     }
                 }
                 // Record emitted member names & arities so `_ftlc_comp` wrappers and subclasses know base methods.
-                type_emitted_props[mt.name] = emitted_proxy_props;
+                for (const auto& k : emitted_proxy_props) if (!pre_overlay_props.contains(k)) actual_proxy_props.insert(k);
+                for (const auto& k : emitted_proxy_sigs) if (!pre_overlay_sigs.contains(k)) actual_proxy_sigs.insert(k);
+                type_emitted_props[mt.name] = actual_proxy_props;
+                auto& any_set = type_emitted_any_member[mt.name];
+                for (const auto& p : actual_proxy_props) any_set.insert(p);
+                if (mt.name == "NSObject") {
+                    for (const char* bm : {"superclass", "instancesRespond", "method", "perform", "accessibilityIdentifier", "copy", "mutableCopy"}) {
+                        any_set.insert(bm);
+                    }
+                }
+                for (const Decl* m : mt.members) {
+                    if (!m) continue;
+                    if (m->kind == Decl::Kind::Func && !m->name.empty()) any_set.insert(sanitize_ident(m->name));
+                    else if (m->kind == Decl::Kind::Var) {
+                        for (const auto& b : m->bindings) if (!b.name.empty()) any_set.insert(sanitize_ident(b.name));
+                    }
+                }
                 auto& em_set = type_emitted_methods[mt.name];
                 auto& em_ar = type_emitted_method_arities[mt.name];
-                for (const auto& sk : emitted_proxy_sigs) {
-                    if (sk.size() > 2 && sk[0] == '-') {
+                for (const auto& sk : actual_proxy_sigs) {
+                    if (sk.size() > 2) {
                         auto hp = sk.find('#');
                         if (hp != std::string::npos) {
                             std::string mn = sk.substr(1, hp - 1);
-                            std::size_t ar = static_cast<std::size_t>(std::strtoull(sk.c_str() + hp + 1, nullptr, 10));
-                            if (!mn.empty() && mn != "init" && mn != "copy" && mn != "mutableCopy") {
-                                em_set.insert(mn);
-                                em_ar[mn].insert(ar);
-                                if (mn == "observe" && ar == 2) em_ar[mn].insert(3);
+                            if (!mn.empty()) any_set.insert(mn);
+                            if (sk[0] == '-') {
+                                std::size_t ar = static_cast<std::size_t>(std::strtoull(sk.c_str() + hp + 1, nullptr, 10));
+                                if (!mn.empty() && mn != "init" && mn != "copy" && mn != "mutableCopy") {
+                                    em_set.insert(mn);
+                                    em_ar[mn].insert(ar);
+                                    if (mn == "observe" && ar == 2) em_ar[mn].insert(3);
+                                }
                             }
                         }
                     }
                 }
                 if (!class_base.empty() && class_base != "::ftlc_bridge::ObjCObject") {
                     for (const auto& mn : em_set) {
-                        if (unhidden_proxy_props.contains(mn) || emitted_proxy_props.contains(mn) || mn == mt.name) continue;
+                        if (unhidden_proxy_props.contains(mn) || actual_proxy_props.contains(mn) || mn == mt.name) continue;
+                        if (!ancestor_emitted_any(class_base, mn)) continue;
                         const auto& my_ars = em_ar[mn];
                         bool has_other_ar = false, has_same_ar = false;
                         std::string cur_a = class_base;
@@ -12729,6 +12778,257 @@ struct Codegen {
             unit_cdecl_bodies.assign(files.size(), {});
         }
         for (const auto& iface : opts.objc_proxies) objc_iface_map[iface.name] = &iface;
+        if (!opts.objc_proxies.empty()) {
+            for (const char* ci : {
+                     "init", "copy", "mutableCopy", "hash", "description", "isEqual", "self", "class_",
+                     "superclass", "perform", "responds", "isKind", "conforms", "observe", "encode",
+                     "doesNotRecognizeSelector", "count", "length", "bytes", "utf8String", "UTF8String",
+                     "rawValue", "object", "setObject", "addObject", "removeObject", "first", "last",
+                     "shared", "default", "default_", "main", "standard", "current", "alloc", "new",
+                     "new_", "stringValue", "intValue", "int32Value", "int64Value", "uintValue",
+                     "boolValue", "doubleValue", "floatValue", "subviews", "convert", "screens",
+                     "identifier", "bitmapData", "preferredLanguages"}) {
+                used_proxy_idents.insert(ci);
+            }
+            for (const char* cc : {
+                     "NSObject", "NSObjectProtocol", "NSResponder", "NSView", "NSControl", "NSWindow",
+                     "NSWindowController", "NSViewController", "NSApplication", "NSEvent", "NSColor",
+                     "NSColorSpace", "NSFont", "NSFontManager", "NSImage", "NSImageRep", "NSBitmapImageRep",
+                     "NSString", "NSMutableString", "NSAttributedString", "NSMutableAttributedString",
+                     "NSData", "NSMutableData", "NSArray", "NSMutableArray", "NSDictionary",
+                     "NSMutableDictionary", "NSSet", "NSMutableSet", "NSNumber", "NSValue", "NSNull",
+                     "NSError", "NSURL", "NSBundle", "NSNotification", "NSNotificationCenter",
+                     "NSUserDefaults", "NSFileManager", "NSProcessInfo", "NSRunLoop", "NSTimer",
+                     "NSThread", "NSWorkspace", "NSScreen", "NSAppearance", "NSPasteboard", "NSMenu",
+                     "NSMenuItem", "NSTableView", "NSOutlineView", "NSText", "NSTextView", "NSScrollView",
+                     "NSClipView", "NSLayoutConstraint", "NSLayoutAnchor", "NSKeyValueObservation",
+                     "NSCoder", "CALayer", "CGImage", "CGColorSpace", "CIImage", "UTType", "MTLDevice",
+                     "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder",
+                     "MTLRenderPassColorAttachmentDescriptorArray", "MTLRenderPassColorAttachmentDescriptor",
+                     "NSStandardKeyBindingResponding", "NSUserInterfaceItemIdentification",
+                     "NSValidatedUserInterfaceItem", "CAMediaTiming", "NSSplitViewDelegate"}) {
+                used_proxy_classes.insert(cc);
+            }
+            auto add_uid = [&](std::string_view sv) {
+                if (sv.empty() || sv == "_") return;
+                std::string s(sv);
+                used_proxy_idents.insert(s);
+                used_proxy_idents.insert(sanitize_ident(s));
+                if (std::isupper(static_cast<unsigned char>(s[0]))) {
+                    used_proxy_classes.insert(s);
+                    if (!s.starts_with("NS")) used_proxy_classes.insert("NS" + s);
+                    if (s.size() > 8 && s.ends_with("Protocol")) {
+                        used_proxy_classes.insert(s.substr(0, s.size() - 8));
+                    }
+                }
+            };
+            auto scan_toks = [&](std::string_view sv) {
+                if (sv.empty()) return;
+                add_uid(sv);
+                std::size_t i = 0;
+                while (i < sv.size()) {
+                    if (std::isalpha(static_cast<unsigned char>(sv[i])) || sv[i] == '_') {
+                        std::size_t s = i++;
+                        while (i < sv.size() && (std::isalnum(static_cast<unsigned char>(sv[i])) || sv[i] == '_')) ++i;
+                        add_uid(sv.substr(s, i - s));
+                    } else {
+                        ++i;
+                    }
+                }
+            };
+            auto v_tr = [&](const TypeRef* tr, auto& self_tr) -> void {
+                if (!tr) return;
+                scan_toks(tr->name);
+                for (const auto& l : tr->labels) add_uid(l);
+                for (const auto& a : tr->args) self_tr(a.get(), self_tr);
+                self_tr(tr->inner.get(), self_tr);
+                self_tr(tr->value_type.get(), self_tr);
+            };
+            auto v_ex = [&](const Expr* ex, auto& self_ex, auto& self_st, auto& self_dc) -> void {
+                if (!ex) return;
+                if (ex->kind == Expr::Kind::Ident || ex->kind == Expr::Kind::Member ||
+                    ex->kind == Expr::Kind::KeyPath || ex->kind == Expr::Kind::Macro) {
+                    scan_toks(ex->text);
+                } else if (ex->kind == Expr::Kind::StringLit) {
+                    for (const auto& sp : ex->string_parts) {
+                        if (sp.is_expr) self_ex(sp.expr.get(), self_ex, self_st, self_dc);
+                        else if (sp.text.size() <= 160 && sp.text.contains(':')) scan_toks(sp.text);
+                    }
+                }
+                for (const auto& el : ex->elements) self_ex(el.get(), self_ex, self_st, self_dc);
+                for (const auto& kv : ex->dict_entries) {
+                    self_ex(kv.first.get(), self_ex, self_st, self_dc);
+                    self_ex(kv.second.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& a : ex->args) {
+                    add_uid(a.label);
+                    self_ex(a.value.get(), self_ex, self_st, self_dc);
+                }
+                self_ex(ex->lhs.get(), self_ex, self_st, self_dc);
+                self_ex(ex->rhs.get(), self_ex, self_st, self_dc);
+                self_ex(ex->third.get(), self_ex, self_st, self_dc);
+                v_tr(ex->type_ref.get(), v_tr);
+                for (const auto& ta : ex->type_args) v_tr(ta.get(), v_tr);
+                for (const auto& cp : ex->closure_params) {
+                    add_uid(cp.name);
+                    v_tr(cp.type.get(), v_tr);
+                }
+                for (const auto& cc : ex->closure_captures) {
+                    add_uid(cc.first);
+                    self_ex(cc.second.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& cs : ex->closure_stmts) self_st(cs.get(), self_ex, self_st, self_dc);
+                for (const auto& ci : ex->conditions) {
+                    add_uid(ci.binding_name);
+                    scan_toks(ci.case_name);
+                    for (const auto& cb : ci.case_bindings) add_uid(cb);
+                    v_tr(ci.binding_type.get(), v_tr);
+                    self_ex(ci.expr.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& ts : ex->then_stmts) self_st(ts.get(), self_ex, self_st, self_dc);
+                for (const auto& es : ex->else_stmts) self_st(es.get(), self_ex, self_st, self_dc);
+                self_ex(ex->else_if.get(), self_ex, self_st, self_dc);
+                for (const auto& sc : ex->switch_cases) {
+                    for (const auto& p : sc.patterns) self_ex(p.get(), self_ex, self_st, self_dc);
+                    self_ex(sc.where_expr.get(), self_ex, self_st, self_dc);
+                    for (const auto& ss : sc.stmts) self_st(ss.get(), self_ex, self_st, self_dc);
+                }
+            };
+            auto v_st = [&](const Stmt* st, auto& self_ex, auto& self_st, auto& self_dc) -> void {
+                if (!st) return;
+                add_uid(st->label);
+                for (const auto& s : st->stmts) self_st(s.get(), self_ex, self_st, self_dc);
+                for (const auto& s : st->else_stmts) self_st(s.get(), self_ex, self_st, self_dc);
+                self_st(st->sub_stmt.get(), self_ex, self_st, self_dc);
+                if (st->decl) self_dc(st->decl.get(), self_ex, self_st, self_dc);
+                self_ex(st->expr.get(), self_ex, self_st, self_dc);
+                self_ex(st->pattern_expr.get(), self_ex, self_st, self_dc);
+                v_tr(st->cast_type.get(), v_tr);
+                self_ex(st->where_expr.get(), self_ex, self_st, self_dc);
+                for (const auto& ci : st->conditions) {
+                    add_uid(ci.binding_name);
+                    scan_toks(ci.case_name);
+                    for (const auto& cb : ci.case_bindings) add_uid(cb);
+                    v_tr(ci.binding_type.get(), v_tr);
+                    self_ex(ci.expr.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& sc : st->cases) {
+                    for (const auto& p : sc.patterns) self_ex(p.get(), self_ex, self_st, self_dc);
+                    self_ex(sc.where_expr.get(), self_ex, self_st, self_dc);
+                    for (const auto& ss : sc.stmts) self_st(ss.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& cc : st->catches) {
+                    self_ex(cc.pattern.get(), self_ex, self_st, self_dc);
+                    self_ex(cc.where_expr.get(), self_ex, self_st, self_dc);
+                    for (const auto& b : cc.bindings) add_uid(b);
+                    for (const auto& bs : cc.body) self_st(bs.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& br : st->if_config_branches) {
+                    for (const auto& d : br.decls) self_dc(d.get(), self_ex, self_st, self_dc);
+                    for (const auto& s : br.stmts) self_st(s.get(), self_ex, self_st, self_dc);
+                }
+            };
+            auto v_dc = [&](const Decl* d, auto& self_ex, auto& self_st, auto& self_dc) -> void {
+                if (!d) return;
+                scan_toks(d->name);
+                for (const auto& at : d->attrs) {
+                    add_uid(at.name);
+                    scan_toks(at.raw_args);
+                }
+                for (const auto& gp : d->generic_params) {
+                    add_uid(gp.name);
+                    v_tr(gp.constraint.get(), v_tr);
+                }
+                for (const auto& we : d->where_eq) {
+                    scan_toks(we.first);
+                    v_tr(we.second.get(), v_tr);
+                }
+                for (const auto& inh : d->inheritance) v_tr(inh.get(), v_tr);
+                for (const auto& p : d->params) {
+                    add_uid(p.label);
+                    add_uid(p.name);
+                    v_tr(p.type.get(), v_tr);
+                    self_ex(p.default_val.get(), self_ex, self_st, self_dc);
+                }
+                v_tr(d->ret_type.get(), v_tr);
+                for (const auto& m : d->members) self_dc(m.get(), self_ex, self_st, self_dc);
+                for (const auto& s : d->body) self_st(s.get(), self_ex, self_st, self_dc);
+                for (const auto& b : d->bindings) {
+                    add_uid(b.name);
+                    v_tr(b.type.get(), v_tr);
+                    self_ex(b.init.get(), self_ex, self_st, self_dc);
+                    for (const auto& gs : b.getter_body) self_st(gs.get(), self_ex, self_st, self_dc);
+                    for (const auto& ss : b.setter_body) self_st(ss.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& ec : d->enum_cases) {
+                    add_uid(ec.name);
+                    for (const auto& ap : ec.associated) {
+                        add_uid(ap.label);
+                        add_uid(ap.name);
+                        v_tr(ap.type.get(), v_tr);
+                        self_ex(ap.default_val.get(), self_ex, self_st, self_dc);
+                    }
+                    self_ex(ec.raw_value.get(), self_ex, self_st, self_dc);
+                }
+                for (const auto& br : d->if_config_branches) {
+                    for (const auto& sub : br.decls) self_dc(sub.get(), self_ex, self_st, self_dc);
+                    for (const auto& s : br.stmts) self_st(s.get(), self_ex, self_st, self_dc);
+                }
+            };
+            for (const auto& sf : files) {
+                for (const auto& d : sf.decls) v_dc(d.get(), v_ex, v_st, v_dc);
+                for (const auto& st : sf.top_level_stmts) v_st(st.get(), v_ex, v_st, v_dc);
+            }
+            std::unordered_map<std::string, std::string> alias_map;
+            for (const auto& [al, tg] : opts.objc_type_aliases) alias_map.try_emplace(al, tg);
+            for (const auto& [fn, rcls] : opts.c_func_objc_ret) {
+                if (used_proxy_idents.contains(fn)) used_proxy_classes.insert(rcls);
+            }
+            for (const auto& [al, tg] : opts.objc_type_aliases) {
+                if (used_proxy_classes.contains(al)) used_proxy_classes.insert(tg);
+            }
+            std::vector<std::string> cls_wl(used_proxy_classes.begin(), used_proxy_classes.end());
+            auto push_cls = [&](const std::string& cn) {
+                if (cn.empty()) return;
+                if (objc_iface_map.contains(cn) && used_proxy_classes.insert(cn).second) {
+                    cls_wl.push_back(cn);
+                }
+                auto ait = alias_map.find(cn);
+                for (int hop = 0; hop < 8 && ait != alias_map.end(); ++hop) {
+                    if (objc_iface_map.contains(ait->second) && used_proxy_classes.insert(ait->second).second) {
+                        cls_wl.push_back(ait->second);
+                    }
+                    auto nxt = alias_map.find(ait->second);
+                    if (nxt == alias_map.end() || nxt->second == ait->second) break;
+                    ait = nxt;
+                }
+            };
+            for (std::size_t wi = 0; wi < cls_wl.size(); ++wi) {
+                const std::string cur_cn = cls_wl[wi];
+                if (cur_cn.size() > 8 && cur_cn.ends_with("Protocol")) {
+                    push_cls(cur_cn.substr(0, cur_cn.size() - 8));
+                }
+                auto it = objc_iface_map.find(cur_cn);
+                if (it == objc_iface_map.end() || !it->second) continue;
+                const ObjCInterface& ifc = *it->second;
+                if (!ifc.super_name.empty()) push_cls(ifc.super_name);
+                for (const auto& pn : ifc.protocols) push_cls(pn);
+                auto scan_ret_cls = [&](std::string_view rt) {
+                    std::size_t i = 0;
+                    while (i < rt.size()) {
+                        if (std::isupper(static_cast<unsigned char>(rt[i]))) {
+                            std::size_t s = i++;
+                            while (i < rt.size() && (std::isalnum(static_cast<unsigned char>(rt[i])) || rt[i] == '_')) ++i;
+                            push_cls(std::string(rt.substr(s, i - s)));
+                        } else {
+                            ++i;
+                        }
+                    }
+                };
+                for (const auto& pr : ifc.properties) scan_ret_cls(pr.raw_type);
+                for (const auto& om : ifc.methods) scan_ret_cls(om.ret_type);
+            }
+        }
         std::vector<std::string> c_imports;
         std::set<std::string> seen_imports;
         std::vector<std::string> type_order;
@@ -13018,6 +13318,7 @@ struct Codegen {
             };
             for (const auto& iface : opts.objc_proxies) {
                 if (iface.name.empty() || kReservedProxyNames.contains(iface.name)) continue;
+                if (!used_proxy_classes.empty() && !used_proxy_classes.contains(iface.name)) continue;
                 if (types.contains(iface.name)) continue;
                 defined_types.insert(iface.name);
                 objc_proxy_types.insert(iface.name);
@@ -13123,6 +13424,7 @@ struct Codegen {
             }
             // Also register SE-0005 stripped class property names (e.g. `NSWorkspace::shared`)
             for (const auto& iface : opts.objc_proxies) {
+                if (!used_proxy_classes.empty() && !used_proxy_classes.contains(iface.name)) continue;
                 std::unordered_set<std::string> inst_pnames;
                 std::set<std::pair<std::string, std::size_t>> inst_msigs;
                 std::set<std::tuple<bool, std::string, std::size_t>> seen_om_sigs;

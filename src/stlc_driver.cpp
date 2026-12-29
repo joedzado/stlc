@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -54,26 +55,41 @@ std::string extract_id_prefix(const std::string& line) {
 }
 
 int run_cmd(const std::vector<std::string>& args, std::string* captured = nullptr) {
+    static std::mutex fork_mu;
     int pipefd[2] = {-1, -1};
-    if (captured && pipe(pipefd) != 0) return 1;
-    pid_t pid = fork();
-    if (pid == 0) {
+    pid_t pid = -1;
+    {
+        std::lock_guard<std::mutex> lk(fork_mu);
         if (captured) {
-            close(pipefd[0]);
-            dup2(pipefd[1], STDOUT_FILENO);
-            dup2(pipefd[1], STDERR_FILENO);
+            if (pipe(pipefd) != 0) return 1;
+            fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+            fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+        }
+        pid = fork();
+        if (pid == 0) {
+            if (captured) {
+                dup2(pipefd[1], STDOUT_FILENO);
+                dup2(pipefd[1], STDERR_FILENO);
+                close(pipefd[0]);
+                close(pipefd[1]);
+            }
+            setenv("FTLC_CACHE", "1", 0);
+            std::vector<char*> cargs;
+            cargs.reserve(args.size() + 1);
+            for (const auto& s : args) cargs.push_back(const_cast<char*>(s.data()));
+            cargs.push_back(nullptr);
+            execvp(cargs[0], cargs.data());
+            _exit(127);
+        }
+        if (captured) {
             close(pipefd[1]);
         }
-        setenv("FTLC_CACHE", "1", 0);
-        std::vector<char*> cargs;
-        cargs.reserve(args.size() + 1);
-        for (const auto& s : args) cargs.push_back(const_cast<char*>(s.data()));
-        cargs.push_back(nullptr);
-        execvp(cargs[0], cargs.data());
-        _exit(127);
+    }
+    if (pid < 0) {
+        if (captured) close(pipefd[0]);
+        return 1;
     }
     if (captured) {
-        close(pipefd[1]);
         char buf[8192];
         ssize_t r;
         while ((r = read(pipefd[0], buf, sizeof(buf))) > 0) {
