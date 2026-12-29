@@ -1009,10 +1009,14 @@ int main(int argc, char** argv) {
                 bins[best].push_back(idx);
                 load[best] += sz + 64;
             }
-            for (int s = 0; s < num_shards; ++s) {
+            sw_jobs.resize(static_cast<std::size_t>(num_shards));
+            swift_srcs.resize(static_cast<std::size_t>(num_shards));
+            swift_objs.resize(static_cast<std::size_t>(num_shards));
+            auto build_one_shard = [&](int s) {
                 auto& bin = bins[static_cast<std::size_t>(s)];
                 std::sort(bin.begin(), bin.end());
                 std::string body = extra_inc_prefix + "#include \"swift_decls.hpp\"\n";
+                body.reserve(load[static_cast<std::size_t>(s)] + 256);
                 for (std::size_t idx : bin) {
                     std::string fname = unit_files[idx].filename().string();
                     std::string content = read_all(unit_files[idx]);
@@ -1032,9 +1036,28 @@ int main(int argc, char** argv) {
                 fs::path src = shard_dir / (std::string(namebuf) + ".cpp");
                 fs::path obj = obj_swift_dir / (std::string(namebuf) + ".o");
                 write_if_changed(src, body);
-                sw_jobs.emplace_back(src, obj);
-                swift_srcs.push_back(src);
-                swift_objs.push_back(obj);
+                const auto su = static_cast<std::size_t>(s);
+                sw_jobs[su] = {src, obj};
+                swift_srcs[su] = src;
+                swift_objs[su] = obj;
+            };
+            if (num_shards < 8 || unit_files.size() < 64) {
+                for (int s = 0; s < num_shards; ++s) build_one_shard(s);
+            } else {
+                std::atomic<int> snext{0};
+                const unsigned snt = std::min<unsigned>(nt, static_cast<unsigned>(num_shards));
+                std::vector<std::thread> spool;
+                spool.reserve(snt);
+                for (unsigned t = 0; t < snt; ++t) {
+                    spool.emplace_back([&]() {
+                        while (true) {
+                            int s = snext.fetch_add(1, std::memory_order_relaxed);
+                            if (s >= num_shards) break;
+                            build_one_shard(s);
+                        }
+                    });
+                }
+                for (auto& th : spool) th.join();
             }
         } else {
             for (const auto& f : unit_files) {
@@ -1119,7 +1142,7 @@ int main(int argc, char** argv) {
     // 3. Category Obj-C sources (*+*.cpp, attach categories to registered classes)
     // 4. Swift shard .cpp sources (register Swift @objc classes & methods)
     std::vector<std::string> link_args = {
-        "ftlc", opt_flag, "-w",
+        "ftlc", "-std=c++23", opt_flag, "-w",
         "-include", (inc_root / "darwin_compat.h").string(),
         "-I" + (inc_root / "darwin").string(),
         "-I" + inc_root.string(),
@@ -1141,9 +1164,10 @@ int main(int argc, char** argv) {
     {
         std::unordered_map<std::string, std::size_t> cls_owner;
         std::vector<std::vector<std::string>> super_deps(non_cat.size());
+        std::vector<std::vector<std::string>> owned_cls(non_cat.size());
         const std::string needle = "::ftlc_objc::allocate_class(\"";
-        for (std::size_t i = 0; i < non_cat.size(); ++i) {
-            if (non_cat[i]->src.extension() != ".cpp") continue;
+        auto scan_alloc = [&](std::size_t i) {
+            if (non_cat[i]->src.extension() != ".cpp") return;
             std::string txt = read_all(non_cat[i]->src);
             std::size_t pos = 0;
             while ((pos = txt.find(needle, pos)) != std::string::npos) {
@@ -1151,7 +1175,7 @@ int main(int argc, char** argv) {
                 std::size_t q1 = txt.find('"', pos);
                 if (q1 == std::string::npos) break;
                 std::string cls = txt.substr(pos, q1 - pos);
-                cls_owner[cls] = i;
+                owned_cls[i].push_back(cls);
                 std::size_t q2 = txt.find('"', q1 + 1);
                 if (q2 != std::string::npos) {
                     std::size_t q3 = txt.find('"', q2 + 1);
@@ -1162,6 +1186,27 @@ int main(int argc, char** argv) {
                 }
                 pos = q1 + 1;
             }
+        };
+        if (non_cat.size() < 64) {
+            for (std::size_t i = 0; i < non_cat.size(); ++i) scan_alloc(i);
+        } else {
+            std::atomic<std::size_t> anext{0};
+            const unsigned ant = std::min<unsigned>(nt, static_cast<unsigned>(non_cat.size()));
+            std::vector<std::thread> apool;
+            apool.reserve(ant);
+            for (unsigned t = 0; t < ant; ++t) {
+                apool.emplace_back([&]() {
+                    while (true) {
+                        std::size_t i = anext.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= non_cat.size()) break;
+                        scan_alloc(i);
+                    }
+                });
+            }
+            for (auto& th : apool) th.join();
+        }
+        for (std::size_t i = 0; i < non_cat.size(); ++i) {
+            for (const auto& cls : owned_cls[i]) cls_owner[cls] = i;
         }
         std::vector<uint8_t> vis(non_cat.size(), 0);
         auto visit = [&](auto& self, std::size_t i) -> void {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../ftlc_bind.hpp"
+#include "ftlc_bind.hpp"
 #include "CoreFoundation.hpp"
 
 #include <cstddef>

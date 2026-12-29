@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -999,7 +1000,11 @@ struct Transpiler {
 
     struct MemoHdrTable {
         std::mutex mu;
+        std::condition_variable cv;
         std::unordered_map<std::string, std::shared_ptr<const MemoHdrEntry>> entries;
+        std::unordered_map<std::string, std::thread::id> inflight;
+        std::unordered_map<std::thread::id, std::thread::id> waiting_on;
+        std::unordered_set<std::string> disk_required;
         const HdrState* base_state = nullptr;
         const std::unordered_set<std::string>* base_imported = nullptr;
         std::string pch_include;
@@ -2636,22 +2641,65 @@ struct Transpiler {
                               !sdk_dir_str.empty() && !swift_c_decls && !parse_only && !is_objc_file &&
                               !is_c_source && !is_objcxx && !no_arc && !in_method_body && current_impl_class.empty();
         static thread_local std::unordered_set<std::string> tl_memo_stack;
-        static thread_local std::unordered_set<std::string> tl_disk_required;
         static thread_local std::vector<std::vector<std::string>*> tl_cycle_sinks;
         if (can_memo) {
             if (tl_memo_stack.contains(resolved)) {
                 if (imported_headers) imported_headers->erase(resolved);
                 if (!tl_cycle_sinks.empty()) tl_cycle_sinks.back()->push_back(resolved);
-                tl_disk_required.insert(resolved);
+                {
+                    std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
+                    memo_table_ptr->disk_required.insert(resolved);
+                }
                 const std::size_t chval = std::hash<std::string>{}(resolved);
                 out += "\n#include \"_inl_" + std::to_string(chval) + ".hpp\"\n";
                 return true;
             }
+            const auto my_tid = std::this_thread::get_id();
             std::shared_ptr<const MemoHdrEntry> cached;
+            bool claimed_inflight = false;
+            bool cross_thread_cycle = false;
             {
-                std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
-                auto mit = memo_table_ptr->entries.find(resolved);
-                if (mit != memo_table_ptr->entries.end()) cached = mit->second;
+                std::unique_lock<std::mutex> lk(memo_table_ptr->mu);
+                while (true) {
+                    auto mit = memo_table_ptr->entries.find(resolved);
+                    if (mit != memo_table_ptr->entries.end()) {
+                        cached = mit->second;
+                        break;
+                    }
+                    auto iit = memo_table_ptr->inflight.find(resolved);
+                    if (iit == memo_table_ptr->inflight.end()) {
+                        memo_table_ptr->inflight.emplace(resolved, my_tid);
+                        claimed_inflight = true;
+                        break;
+                    }
+                    std::thread::id owner = iit->second;
+                    bool would_cycle = (owner == my_tid);
+                    std::thread::id cur = owner;
+                    for (int hop = 0; !would_cycle && hop < 64; ++hop) {
+                        auto wit = memo_table_ptr->waiting_on.find(cur);
+                        if (wit == memo_table_ptr->waiting_on.end()) break;
+                        cur = wit->second;
+                        if (cur == my_tid) would_cycle = true;
+                    }
+                    if (would_cycle) {
+                        memo_table_ptr->disk_required.insert(resolved);
+                        cross_thread_cycle = true;
+                        break;
+                    }
+                    memo_table_ptr->waiting_on[my_tid] = owner;
+                    memo_table_ptr->cv.wait(lk, [&]() {
+                        return memo_table_ptr->entries.contains(resolved) ||
+                               !memo_table_ptr->inflight.contains(resolved);
+                    });
+                    memo_table_ptr->waiting_on.erase(my_tid);
+                }
+            }
+            if (cross_thread_cycle) {
+                if (imported_headers) imported_headers->erase(resolved);
+                if (!tl_cycle_sinks.empty()) tl_cycle_sinks.back()->push_back(resolved);
+                const std::size_t chval = std::hash<std::string>{}(resolved);
+                out += "\n#include \"_inl_" + std::to_string(chval) + ".hpp\"\n";
+                return true;
             }
             if (cached && cached->ok) {
                 apply_hdr_delta(cached->delta);
@@ -2669,7 +2717,21 @@ struct Transpiler {
                 }
                 return true;
             }
-            if (!cached) {
+            if (claimed_inflight) {
+                struct InflightRelease {
+                    MemoHdrTable* tbl;
+                    const std::string& key;
+                    bool released = false;
+                    ~InflightRelease() {
+                        if (!released) {
+                            {
+                                std::lock_guard<std::mutex> lk(tbl->mu);
+                                tbl->inflight.erase(key);
+                            }
+                            tbl->cv.notify_all();
+                        }
+                    }
+                } rel{memo_table_ptr, resolved};
                 std::vector<std::string> my_cycle_deps;
                 tl_memo_stack.insert(resolved);
                 tl_cycle_sinks.push_back(&my_cycle_deps);
@@ -2710,7 +2772,11 @@ struct Transpiler {
                 tl_cycle_sinks.pop_back();
                 tl_memo_stack.erase(resolved);
 
-                const bool must_disk = (tl_disk_required.erase(resolved) > 0);
+                bool must_disk = false;
+                {
+                    std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
+                    must_disk = (memo_table_ptr->disk_required.erase(resolved) > 0);
+                }
                 if (!htp.has_err && htp.file_reg_entries.empty()) {
                     name_anon_typedefs(hbody);
                     const std::size_t hval = std::hash<std::string>{}(resolved);
@@ -2762,7 +2828,10 @@ struct Transpiler {
                         {
                             std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
                             memo_table_ptr->entries.try_emplace(resolved, ent);
+                            memo_table_ptr->inflight.erase(resolved);
                         }
+                        rel.released = true;
+                        memo_table_ptr->cv.notify_all();
                         apply_hdr_delta(ent->delta);
                         if (imported_headers) {
                             for (const auto& si : ent->sub_imported) imported_headers->insert(si);
@@ -2778,12 +2847,16 @@ struct Transpiler {
                         }
                         return true;
                     }
-                } else {
-                    auto bad = std::make_shared<MemoHdrEntry>();
-                    bad->ok = false;
+                }
+                auto bad = std::make_shared<MemoHdrEntry>();
+                bad->ok = false;
+                {
                     std::lock_guard<std::mutex> lk(memo_table_ptr->mu);
                     memo_table_ptr->entries.try_emplace(resolved, bad);
+                    memo_table_ptr->inflight.erase(resolved);
                 }
+                rel.released = true;
+                memo_table_ptr->cv.notify_all();
             }
         }
 

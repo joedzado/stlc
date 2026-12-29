@@ -1243,10 +1243,11 @@ inline void NSLog(::ftlc_objc::id fmt, Args... args) {
 }
 
 // Include auto-generated SDK classes, protocols, enums, and extern symbols if on include path
-#if __has_include("AppleSDK_c_types.hpp")
+#define FTLC_SDK_PROBE 1
+#if defined(FTLC_SDK_PROBE) && __has_include("AppleSDK_c_types.hpp")
 #include "AppleSDK_c_types.hpp"
 #endif
-#if !defined(FTLC_SWIFT_OBJC_CLASSES) && __has_include("AppleSDK_gen.hpp")
+#if defined(FTLC_SDK_PROBE) && !defined(FTLC_SWIFT_OBJC_CLASSES) && __has_include("AppleSDK_gen.hpp")
 #include "AppleSDK_gen.hpp"
 #endif
 

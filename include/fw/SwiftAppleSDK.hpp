@@ -468,7 +468,8 @@ inline const ::ftlc_bridge::NSStringName kCIInputScaleKey{"inputScale"};
 #ifndef kCIInputIntensityKey
 inline const ::ftlc_bridge::NSStringName kCIInputIntensityKey{"inputIntensity"};
 #endif
-#if __has_include(<zlib.h>)
+#define FTLC_ZLIB_PROBE 1
+#if defined(FTLC_ZLIB_PROBE) && __has_include(<zlib.h>)
 #include <zlib.h>
 #endif
 using CFMutableData = void*;

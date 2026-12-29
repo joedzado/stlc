@@ -15089,31 +15089,32 @@ struct Codegen {
         }
 
         if (!c_imports.empty() && !opts.swift_c_decls_include.empty()) {
-            out += "extern \"C\" {\n";
+            out += "#define FTLC_IMP_PROBE 1\nextern \"C\" {\n";
             for (const auto& imp : c_imports) {
                 if (imp.size() > 1 && imp[0] == 'C' && std::isupper(static_cast<unsigned char>(imp[1]))) {
                     std::string low = imp;
                     for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                    out += "#if __has_include(\"" + low + ".h\")\n#include \"" + low + ".h\"\n#endif\n";
+                    out += "#if defined(FTLC_IMP_PROBE) && __has_include(\"" + low + ".h\")\n#include \"" + low + ".h\"\n#endif\n";
                 }
             }
             out += "}\n\n";
         }
         if (!c_imports.empty() && opts.swift_c_decls_include.empty()) {
+            out += "#define FTLC_IMP_PROBE 1\n";
             // Auto-include transpiled sibling Swift modules if present.
             for (const auto& imp : c_imports) {
-                out += "#if __has_include(\"" + imp + ".hpp\")\n";
+                out += "#if defined(FTLC_IMP_PROBE) && __has_include(\"" + imp + ".hpp\")\n";
                 out += "#include \"" + imp + ".hpp\"\n";
                 out += "#endif\n";
             }
             out += "\nextern \"C\" {\n";
             for (const auto& imp : c_imports) {
-                out += "#if __has_include(\"" + imp + ".h\")\n";
+                out += "#if defined(FTLC_IMP_PROBE) && __has_include(\"" + imp + ".h\")\n";
                 out += "#include \"" + imp + ".h\"\n";
                 if (imp.size() > 1 && imp[0] == 'C' &&
                     std::isupper(static_cast<unsigned char>(imp[1]))) {
                     const std::string stripped = imp.substr(1);
-                    out += "#elif __has_include(\"" + stripped + ".h\")\n";
+                    out += "#elif defined(FTLC_IMP_PROBE) && __has_include(\"" + stripped + ".h\")\n";
                     out += "#include \"" + stripped + ".h\"\n";
                 }
                 out += "#endif\n";
