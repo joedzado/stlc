@@ -16,6 +16,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -379,23 +380,70 @@ int main(int argc, char** argv) {
         return (ok_count == inputs.size()) ? 0 : 1;
     }
 
-    std::vector<swift2ftlc::SourceFile> parsed_files;
-    parsed_files.reserve(inputs.size());
-    for (const char* path : inputs) {
-        std::string src;
-        if (!read_file(path, src)) {
-            std::fprintf(stderr, "swift2ftlc: cannot read %s\n", path);
-            return 1;
-        }
-        auto res = swift2ftlc::parse_swift(path, src);
-        if (!res.ok()) {
-            for (const auto& e : res.errors) {
-                std::fprintf(stderr, "%s:%u:%u: parse error [%s]: %s\n",
-                             path, e.line, e.col, e.category.c_str(), e.message.c_str());
+    unsigned hw_threads = std::thread::hardware_concurrency();
+    if (hw_threads == 0) hw_threads = 8;
+
+    std::vector<swift2ftlc::SourceFile> parsed_files(inputs.size());
+    if (inputs.size() < 8) {
+        for (std::size_t idx = 0; idx < inputs.size(); ++idx) {
+            const char* path = inputs[idx];
+            std::string src;
+            if (!read_file(path, src)) {
+                std::fprintf(stderr, "swift2ftlc: cannot read %s\n", path);
+                return 1;
             }
-            return 1;
+            auto res = swift2ftlc::parse_swift(path, src);
+            if (!res.ok()) {
+                for (const auto& e : res.errors) {
+                    std::fprintf(stderr, "%s:%u:%u: parse error [%s]: %s\n",
+                                 path, e.line, e.col, e.category.c_str(), e.message.c_str());
+                }
+                return 1;
+            }
+            parsed_files[idx] = std::move(res.file);
         }
-        parsed_files.push_back(std::move(res.file));
+    } else {
+        std::vector<swift2ftlc::ParseResult> pres(inputs.size());
+        std::vector<uint8_t> read_ok(inputs.size(), 0);
+        std::atomic<std::size_t> pnext{0};
+        std::atomic<bool> any_fail{false};
+        const unsigned pnt = std::min<unsigned>(hw_threads, static_cast<unsigned>(inputs.size()));
+        std::vector<std::thread> ppool;
+        ppool.reserve(pnt);
+        for (unsigned t = 0; t < pnt; ++t) {
+            ppool.emplace_back([&]() {
+                while (!any_fail.load(std::memory_order_relaxed)) {
+                    const std::size_t idx = pnext.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= inputs.size()) break;
+                    std::string src;
+                    if (!read_file(inputs[idx], src)) {
+                        any_fail.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                    read_ok[idx] = 1;
+                    pres[idx] = swift2ftlc::parse_swift(inputs[idx], src);
+                    if (!pres[idx].ok()) {
+                        any_fail.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto& th : ppool) th.join();
+        for (std::size_t idx = 0; idx < inputs.size(); ++idx) {
+            if (!read_ok[idx]) {
+                std::fprintf(stderr, "swift2ftlc: cannot read %s\n", inputs[idx]);
+                return 1;
+            }
+            if (!pres[idx].ok()) {
+                for (const auto& e : pres[idx].errors) {
+                    std::fprintf(stderr, "%s:%u:%u: parse error [%s]: %s\n",
+                                 inputs[idx], e.line, e.col, e.category.c_str(), e.message.c_str());
+                }
+                return 1;
+            }
+            parsed_files[idx] = std::move(pres[idx].file);
+        }
     }
 
     swift2ftlc::CodegenOptions opts;
@@ -417,10 +465,12 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, std::string> objc_value_types;
     std::unordered_map<std::string, std::string> inc_header_paths;
     std::vector<std::string> all_header_paths;
+    std::vector<std::string> all_header_bns;
+    std::vector<uint8_t> is_primary_inc_hdr;
+    std::unordered_map<std::string, std::string> hdr_content_cache;
     if (objc_inc_dirs_file) {
         std::string df;
         if (read_file(objc_inc_dirs_file, df)) {
-            auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
             std::size_t p = 0;
             while (p < df.size()) {
                 std::size_t nl = df.find('\n', p);
@@ -433,68 +483,107 @@ int main(int argc, char** argv) {
                     if (!ent.is_regular_file() || ent.path().extension() != ".h") continue;
                     std::string bn = ent.path().filename().string();
                     std::string full = ent.path().string();
-                    inc_header_paths.try_emplace(bn, full);
-                    all_header_paths.push_back(full);
-                    if (bn.ends_with("-Swift.h") || bn.ends_with(".pbobjc.h")) continue;
-                    std::string hsrc;
-                    if (!read_file(ent.path().string().c_str(), hsrc)) continue;
-                    // Discover `NS_ENUM(..., Name)` / `NS_OPTIONS(..., Name)` / `typedef struct ... { ... } Name;`
-                    for (const char* kw : {"NS_ENUM(", "NS_OPTIONS(", "NS_CLOSED_ENUM("}) {
-                        std::size_t klen = std::strlen(kw);
-                        std::size_t q = 0;
-                        while ((q = hsrc.find(kw, q)) != std::string::npos) {
-                            q += klen;
-                            std::size_t comma = hsrc.find(',', q);
-                            std::size_t rp = hsrc.find(')', q);
-                            if (comma != std::string::npos && rp != std::string::npos && comma < rp) {
-                                std::size_t ns = comma + 1;
-                                while (ns < rp && std::isspace(static_cast<unsigned char>(hsrc[ns]))) ++ns;
-                                std::size_t ne = ns;
-                                while (ne < rp && is_idc(static_cast<unsigned char>(hsrc[ne]))) ++ne;
-                                if (ne > ns) objc_value_types.try_emplace(hsrc.substr(ns, ne - ns), bn);
-                            }
-                        }
-                    }
-                    std::size_t q = 0;
-                    while ((q = hsrc.find("typedef struct", q)) != std::string::npos) {
-                        q += 14;
-                        std::size_t lb = hsrc.find('{', q);
-                        std::size_t semi0 = hsrc.find(';', q);
-                        if (lb == std::string::npos || (semi0 != std::string::npos && semi0 < lb)) continue;
-                        int d = 1;
-                        std::size_t c = lb + 1;
-                        while (c < hsrc.size() && d > 0) {
-                            if (hsrc[c] == '{') ++d;
-                            else if (hsrc[c] == '}') --d;
-                            ++c;
-                        }
-                        if (d != 0) break;
-                        while (c < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[c]))) ++c;
-                        std::size_t ns = c;
-                        while (c < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[c]))) ++c;
-                        if (c > ns) objc_value_types.try_emplace(hsrc.substr(ns, c - ns), bn);
-                    }
+                    const bool prim = inc_header_paths.try_emplace(bn, full).second;
+                    all_header_paths.push_back(std::move(full));
+                    all_header_bns.push_back(std::move(bn));
+                    is_primary_inc_hdr.push_back(prim ? 1 : 0);
                 }
             }
         }
     }
-    std::string extra_reexport_decls;
     std::unordered_set<std::string> all_objc_classes;
-    {
+    if (!all_header_paths.empty()) {
+        struct HdrPreSlot {
+            std::string src;
+            bool ok = false;
+            std::vector<std::pair<std::string, std::string>> val_types;
+            std::vector<std::string> classes;
+        };
+        std::vector<HdrPreSlot> hslots(all_header_paths.size());
         auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
-        for (const auto& [bn, hpath] : inc_header_paths) {
-            std::string hsrc;
-            if (!read_file(hpath.c_str(), hsrc)) continue;
-            std::size_t q = 0;
-            while ((q = hsrc.find("@interface", q)) != std::string::npos) {
-                q += 10;
-                while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
-                std::size_t ns = q;
-                while (q < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[q]))) ++q;
-                if (q > ns) all_objc_classes.insert(hsrc.substr(ns, q - ns));
+        std::atomic<std::size_t> hnext{0};
+        const unsigned hnt = (all_header_paths.size() < 32) ? 1u : std::min<unsigned>(hw_threads, static_cast<unsigned>(all_header_paths.size()));
+        auto hworker = [&]() {
+            while (true) {
+                const std::size_t hi = hnext.fetch_add(1, std::memory_order_relaxed);
+                if (hi >= all_header_paths.size()) break;
+                auto& sl = hslots[hi];
+                if (!read_file(all_header_paths[hi].c_str(), sl.src)) continue;
+                sl.ok = true;
+                const std::string& bn = all_header_bns[hi];
+                const std::string& hsrc = sl.src;
+                if (is_primary_inc_hdr[hi]) {
+                    std::size_t q = 0;
+                    while ((q = hsrc.find("@interface", q)) != std::string::npos) {
+                        q += 10;
+                        while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
+                        std::size_t ns = q;
+                        while (q < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[q]))) ++q;
+                        if (q > ns) sl.classes.push_back(hsrc.substr(ns, q - ns));
+                    }
+                }
+                if (bn.ends_with("-Swift.h") || bn.ends_with(".pbobjc.h")) continue;
+                for (const char* kw : {"NS_ENUM(", "NS_OPTIONS(", "NS_CLOSED_ENUM("}) {
+                    std::size_t klen = std::strlen(kw);
+                    std::size_t q = 0;
+                    while ((q = hsrc.find(kw, q)) != std::string::npos) {
+                        q += klen;
+                        std::size_t comma = hsrc.find(',', q);
+                        std::size_t rp = hsrc.find(')', q);
+                        if (comma != std::string::npos && rp != std::string::npos && comma < rp) {
+                            std::size_t ns = comma + 1;
+                            while (ns < rp && std::isspace(static_cast<unsigned char>(hsrc[ns]))) ++ns;
+                            std::size_t ne = ns;
+                            while (ne < rp && is_idc(static_cast<unsigned char>(hsrc[ne]))) ++ne;
+                            if (ne > ns) sl.val_types.emplace_back(hsrc.substr(ns, ne - ns), bn);
+                        }
+                    }
+                }
+                std::size_t q = 0;
+                while ((q = hsrc.find("typedef struct", q)) != std::string::npos) {
+                    q += 14;
+                    std::size_t lb = hsrc.find('{', q);
+                    std::size_t semi0 = hsrc.find(';', q);
+                    if (lb == std::string::npos || (semi0 != std::string::npos && semi0 < lb)) continue;
+                    int d = 1;
+                    std::size_t c = lb + 1;
+                    while (c < hsrc.size() && d > 0) {
+                        if (hsrc[c] == '{') ++d;
+                        else if (hsrc[c] == '}') --d;
+                        ++c;
+                    }
+                    if (d != 0) break;
+                    while (c < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[c]))) ++c;
+                    std::size_t ns = c;
+                    while (c < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[c]))) ++c;
+                    if (c > ns) sl.val_types.emplace_back(hsrc.substr(ns, c - ns), bn);
+                }
             }
+        };
+        if (hnt == 1) {
+            hworker();
+        } else {
+            std::vector<std::thread> hpool;
+            hpool.reserve(hnt);
+            for (unsigned t = 0; t < hnt; ++t) hpool.emplace_back(hworker);
+            for (auto& th : hpool) th.join();
+        }
+        hdr_content_cache.reserve(all_header_paths.size() + 64);
+        for (std::size_t hi = 0; hi < all_header_paths.size(); ++hi) {
+            auto& sl = hslots[hi];
+            if (!sl.ok) continue;
+            for (auto& [vt, bn] : sl.val_types) objc_value_types.try_emplace(std::move(vt), std::move(bn));
+            for (auto& cn : sl.classes) all_objc_classes.insert(std::move(cn));
+            hdr_content_cache.try_emplace(all_header_paths[hi], std::move(sl.src));
         }
     }
+    auto get_cached_hdr = [&](const std::string& hpath) -> const std::string* {
+        if (auto it = hdr_content_cache.find(hpath); it != hdr_content_cache.end()) return &it->second;
+        std::string tmp;
+        if (!read_file(hpath.c_str(), tmp)) return nullptr;
+        return &hdr_content_cache.emplace(hpath, std::move(tmp)).first->second;
+    };
+    std::string extra_reexport_decls;
     if (!objc_reexport_headers.empty()) {
         std::unordered_set<std::string> rx_classes;
         std::unordered_set<std::string> rx_extern_lines;
@@ -503,8 +592,9 @@ int main(int argc, char** argv) {
         auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
         auto scan_reexport_hdr = [&](auto&& self, const std::string& hpath) -> void {
             if (!visited_reexport.insert(hpath).second) return;
-            std::string hsrc;
-            if (!read_file(hpath.c_str(), hsrc)) return;
+            const std::string* hsrc_p = get_cached_hdr(hpath);
+            if (!hsrc_p) return;
+            const std::string& hsrc = *hsrc_p;
             // Collect `@interface Cls` class names
             std::size_t q = 0;
             while ((q = hsrc.find("@interface", q)) != std::string::npos) {
@@ -852,39 +942,47 @@ int main(int argc, char** argv) {
                 std::size_t p = 0;
                 while (p < mem_txt.size()) {
                     std::size_t nl = mem_txt.find('\n', p);
-                    std::string ln = (nl == std::string::npos) ? mem_txt.substr(p) : mem_txt.substr(p, nl - p);
-                    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-                    if (ln.size() > 2) {
-                        std::vector<std::string> cols;
-                        std::size_t s = 0;
-                        while (s <= ln.size()) {
-                            auto t = ln.find('\t', s);
-                            if (t == std::string::npos) { cols.push_back(ln.substr(s)); break; }
-                            cols.push_back(ln.substr(s, t - s));
-                            s = t + 1;
-                        }
-                        if (cols.size() >= 7 && cols[0] == "P" && used_sdk_cls.contains(cols[1])) {
-                            if (auto it = proxy_map.find(cols[1]); it != proxy_map.end()) {
-                                swift2ftlc::ObjCProperty pr;
-                                pr.name = cols[2];
-                                pr.getter_sel = cols[3];
-                                pr.raw_type = cols[4];
-                                pr.is_readonly = (cols[5] == "1");
-                                pr.is_class = (cols[6] == "1");
-                                it->second.properties.push_back(std::move(pr));
-                            }
-                        } else if (cols.size() >= 6 && cols[0] == "M" && used_sdk_cls.contains(cols[1])) {
-                            if (auto it = proxy_map.find(cols[1]); it != proxy_map.end()) {
-                                swift2ftlc::ObjCMethod m;
-                                m.is_class = (cols[2] == "1");
-                                m.selector = cols[3];
-                                m.ret_type = cols[4];
-                                m.swift_name = swift_sel_name(m.selector);
-                                int nargs = std::atoi(cols[5].c_str());
-                                for (int k = 0; k < nargs; ++k) {
-                                    m.params.push_back(swift2ftlc::ObjCParam{"", "id", "_a" + std::to_string(k)});
+                    std::string_view ln(mem_txt.data() + p, (nl == std::string::npos ? mem_txt.size() : nl) - p);
+                    if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+                    if (ln.size() > 4 && (ln[0] == 'P' || ln[0] == 'M') && ln[1] == '\t') {
+                        auto t2 = ln.find('\t', 2);
+                        if (t2 != std::string_view::npos) {
+                            std::string cls_s(ln.substr(2, t2 - 2));
+                            if (used_sdk_cls.contains(cls_s)) {
+                                if (auto it = proxy_map.find(cls_s); it != proxy_map.end()) {
+                                    std::string_view cols[7];
+                                    std::size_t ncols = 0;
+                                    std::size_t s = 0;
+                                    while (s <= ln.size() && ncols < 7) {
+                                        auto t = ln.find('\t', s);
+                                        if (t == std::string_view::npos) { cols[ncols++] = ln.substr(s); break; }
+                                        cols[ncols++] = ln.substr(s, t - s);
+                                        s = t + 1;
+                                    }
+                                    if (ln[0] == 'P' && ncols >= 7) {
+                                        swift2ftlc::ObjCProperty pr;
+                                        pr.name = std::string(cols[2]);
+                                        pr.getter_sel = std::string(cols[3]);
+                                        pr.raw_type = std::string(cols[4]);
+                                        pr.is_readonly = (cols[5] == "1");
+                                        pr.is_class = (cols[6] == "1");
+                                        it->second.properties.push_back(std::move(pr));
+                                    } else if (ln[0] == 'M' && ncols >= 6) {
+                                        swift2ftlc::ObjCMethod m;
+                                        m.is_class = (cols[2] == "1");
+                                        m.selector = std::string(cols[3]);
+                                        m.ret_type = std::string(cols[4]);
+                                        m.swift_name = swift_sel_name(m.selector);
+                                        char nbuf[16] = {};
+                                        std::memcpy(nbuf, cols[5].data(), std::min<std::size_t>(cols[5].size(), 15));
+                                        int nargs = std::atoi(nbuf);
+                                        m.params.reserve(static_cast<std::size_t>(std::max(0, nargs)));
+                                        for (int k = 0; k < nargs; ++k) {
+                                            m.params.push_back(swift2ftlc::ObjCParam{"", "id", "_a" + std::to_string(k)});
+                                        }
+                                        it->second.methods.push_back(std::move(m));
+                                    }
                                 }
-                                it->second.methods.push_back(std::move(m));
                             }
                         }
                     }
@@ -909,64 +1007,109 @@ int main(int argc, char** argv) {
                 merge_proto_into("NSSplitViewDelegate", {"NSSplitViewController"});
             }
         }
-        // Also add all Obj-C classes/protocols discovered across ALL project headers (including same-basename headers)
-        for (const auto& hpath : all_header_paths) {
-            if (hpath.ends_with("-Swift.h")) continue;
-            std::string hsrc;
-            if (!read_file(hpath.c_str(), hsrc)) continue;
-            if (hsrc.contains("typedef ")) {
-                std::istringstream tss(hsrc);
-                std::string tl;
-                auto is_idc_t = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
-                while (std::getline(tss, tl)) {
-                    std::size_t ts = 0;
-                    while (ts < tl.size() && (tl[ts] == ' ' || tl[ts] == '\t')) ++ts;
-                    if (tl.compare(ts, 8, "typedef ") != 0 || tl.contains('(') || tl.contains('{')) continue;
-                    auto semi = tl.rfind(';');
-                    if (semi == std::string::npos || semi <= ts + 8) continue;
-                    std::size_t ae = semi;
-                    while (ae > ts + 8 && tl[ae - 1] == ' ') --ae;
-                    std::size_t as = ae;
-                    while (as > ts + 8 && is_idc_t(static_cast<unsigned char>(tl[as - 1]))) --as;
-                    std::size_t bs = ts + 8;
-                    while (bs < as && tl[bs] == ' ') ++bs;
-                    std::size_t be = bs;
-                    while (be < as && is_idc_t(static_cast<unsigned char>(tl[be]))) ++be;
-                    if (ae > as && be > bs && as > be) {
-                        std::string base = tl.substr(bs, be - bs);
-                        std::string alias = tl.substr(as, ae - as);
-                        if (base != alias && base != "struct" && base != "enum" && base != "union" &&
-                            base != "NS_ENUM" && base != "NS_OPTIONS" && base != "NS_CLOSED_ENUM" &&
-                            !proxy_map.contains(alias) &&
-                            (proxy_map.contains(base) || base.starts_with("NS") || tl.contains('<')) &&
-                            std::isalpha(static_cast<unsigned char>(alias[0])) &&
-                            std::isalpha(static_cast<unsigned char>(base[0]))) {
-                            opts.objc_type_aliases.emplace_back(std::move(alias), std::move(base));
+        // Also add all Obj-C classes/protocols discovered across ALL project headers (parsed in parallel from hdr_content_cache)
+        {
+            struct HdrBridgeSlot {
+                std::vector<std::tuple<std::string, std::string, bool>> td_cands;
+                std::vector<swift2ftlc::ObjCInterface> ifaces;
+                std::vector<std::string> proto_names;
+            };
+            std::vector<HdrBridgeSlot> bslots(all_header_paths.size());
+            if (!all_header_paths.empty()) {
+                std::atomic<std::size_t> bnext{0};
+                const unsigned bnt = (all_header_paths.size() < 32) ? 1u : std::min<unsigned>(hw_threads, static_cast<unsigned>(all_header_paths.size()));
+                auto bworker = [&]() {
+                    auto is_idc_t = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+                    while (true) {
+                        const std::size_t hi = bnext.fetch_add(1, std::memory_order_relaxed);
+                        if (hi >= all_header_paths.size()) break;
+                        const std::string& hpath = all_header_paths[hi];
+                        if (hpath.ends_with("-Swift.h")) continue;
+                        auto cit = hdr_content_cache.find(hpath);
+                        if (cit == hdr_content_cache.end()) continue;
+                        const std::string& hsrc = cit->second;
+                        auto& sl = bslots[hi];
+                        if (hsrc.contains("typedef ")) {
+                            std::size_t lp = 0;
+                            while (lp < hsrc.size()) {
+                                std::size_t nl = hsrc.find('\n', lp);
+                                std::string_view tl(hsrc.data() + lp, (nl == std::string::npos ? hsrc.size() : nl) - lp);
+                                lp = (nl == std::string::npos) ? hsrc.size() : (nl + 1);
+                                std::size_t ts = 0;
+                                while (ts < tl.size() && (tl[ts] == ' ' || tl[ts] == '\t')) ++ts;
+                                if (tl.size() < ts + 8 || tl.substr(ts, 8) != "typedef " || tl.contains('(') || tl.contains('{')) continue;
+                                auto semi = tl.rfind(';');
+                                if (semi == std::string_view::npos || semi <= ts + 8) continue;
+                                std::size_t ae = semi;
+                                while (ae > ts + 8 && tl[ae - 1] == ' ') --ae;
+                                std::size_t as = ae;
+                                while (as > ts + 8 && is_idc_t(static_cast<unsigned char>(tl[as - 1]))) --as;
+                                std::size_t bs = ts + 8;
+                                while (bs < as && tl[bs] == ' ') ++bs;
+                                std::size_t be = bs;
+                                while (be < as && is_idc_t(static_cast<unsigned char>(tl[be]))) ++be;
+                                if (ae > as && be > bs && as > be) {
+                                    std::string base(tl.substr(bs, be - bs));
+                                    std::string alias(tl.substr(as, ae - as));
+                                    if (base != alias && base != "struct" && base != "enum" && base != "union" &&
+                                        base != "NS_ENUM" && base != "NS_OPTIONS" && base != "NS_CLOSED_ENUM" &&
+                                        std::isalpha(static_cast<unsigned char>(alias[0])) &&
+                                        std::isalpha(static_cast<unsigned char>(base[0]))) {
+                                        sl.td_cands.emplace_back(std::move(alias), std::move(base), tl.contains('<'));
+                                    }
+                                }
+                            }
+                        }
+                        const bool has_if = hsrc.contains("@interface");
+                        const bool has_pr = hsrc.contains("@protocol");
+                        if (has_if || has_pr) {
+                            sl.ifaces = swift2ftlc::parse_objc_bridging_header(hsrc);
+                        }
+                        if (has_pr) {
+                            std::size_t q = 0;
+                            while ((q = hsrc.find("@protocol", q)) != std::string::npos) {
+                                q += 9;
+                                while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
+                                std::size_t ns = q;
+                                while (q < hsrc.size() && is_idc_t(static_cast<unsigned char>(hsrc[q]))) ++q;
+                                if (q > ns) sl.proto_names.push_back(hsrc.substr(ns, q - ns));
+                            }
                         }
                     }
-                }
-            }
-            if (!hsrc.contains("@interface") && !hsrc.contains("@protocol")) continue;
-            auto parsed = swift2ftlc::parse_objc_bridging_header(hsrc);
-            for (auto& iface : parsed) {
-                if (iface.name.empty() || objc_value_types.contains(iface.name)) continue;
-                auto it = proxy_map.find(iface.name);
-                if (it == proxy_map.end()) {
-                    proxy_map.emplace(iface.name, std::move(iface));
+                };
+                if (bnt == 1) {
+                    bworker();
                 } else {
-                    if ((it->second.super_name.empty() || it->second.super_name == "NSObject") &&
-                        !iface.super_name.empty() && iface.super_name != "NSObject") {
-                        it->second.super_name = iface.super_name;
-                    }
-                    if (!iface.is_protocol) it->second.is_protocol = false;
-                    for (auto& pn : iface.protocols) it->second.protocols.push_back(std::move(pn));
-                    for (auto& pr : iface.properties) it->second.properties.push_back(std::move(pr));
-                    for (auto& m : iface.methods) it->second.methods.push_back(std::move(m));
+                    std::vector<std::thread> bpool;
+                    bpool.reserve(bnt);
+                    for (unsigned t = 0; t < bnt; ++t) bpool.emplace_back(bworker);
+                    for (auto& th : bpool) th.join();
                 }
             }
-        }
-        // Propagate adopted Obj-C protocol properties & methods onto conforming classes (e.g. VT100Screen <VT100ScreenState>)
-        {
+            for (auto& sl : bslots) {
+                for (auto& [alias, base, has_lt] : sl.td_cands) {
+                    if (!proxy_map.contains(alias) && (proxy_map.contains(base) || base.starts_with("NS") || has_lt)) {
+                        opts.objc_type_aliases.emplace_back(std::move(alias), std::move(base));
+                    }
+                }
+                for (auto& iface : sl.ifaces) {
+                    if (iface.name.empty() || objc_value_types.contains(iface.name)) continue;
+                    auto it = proxy_map.find(iface.name);
+                    if (it == proxy_map.end()) {
+                        proxy_map.emplace(iface.name, std::move(iface));
+                    } else {
+                        if ((it->second.super_name.empty() || it->second.super_name == "NSObject") &&
+                            !iface.super_name.empty() && iface.super_name != "NSObject") {
+                            it->second.super_name = iface.super_name;
+                        }
+                        if (!iface.is_protocol) it->second.is_protocol = false;
+                        for (auto& pn : iface.protocols) it->second.protocols.push_back(std::move(pn));
+                        for (auto& pr : iface.properties) it->second.properties.push_back(std::move(pr));
+                        for (auto& m : iface.methods) it->second.methods.push_back(std::move(m));
+                    }
+                }
+            }
+            // Propagate adopted Obj-C protocol properties & methods onto conforming classes
             for (int pass = 0; pass < 2; ++pass) {
                 for (auto& [cname, iface] : proxy_map) {
                     if (iface.protocols.empty()) continue;
@@ -985,29 +1128,14 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-        }
-        // Also include any `@protocol` names from all project headers
-        {
-            auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
-            for (const auto& hpath : all_header_paths) {
-                if (hpath.ends_with("-Swift.h")) continue;
-                std::string hsrc;
-                if (!read_file(hpath.c_str(), hsrc)) continue;
-                std::size_t q = 0;
-                while ((q = hsrc.find("@protocol", q)) != std::string::npos) {
-                    q += 9;
-                    while (q < hsrc.size() && std::isspace(static_cast<unsigned char>(hsrc[q]))) ++q;
-                    std::size_t ns = q;
-                    while (q < hsrc.size() && is_idc(static_cast<unsigned char>(hsrc[q]))) ++q;
-                    if (q > ns) {
-                        std::string pn = hsrc.substr(ns, q - ns);
-                        if (!objc_value_types.contains(pn)) {
-                            swift2ftlc::ObjCInterface iface;
-                            iface.name = pn;
-                            iface.is_protocol = true;
-                            iface.super_name = "NSObject";
-                            proxy_map.try_emplace(pn, std::move(iface));
-                        }
+            for (auto& sl : bslots) {
+                for (auto& pn : sl.proto_names) {
+                    if (!objc_value_types.contains(pn)) {
+                        swift2ftlc::ObjCInterface iface;
+                        iface.name = pn;
+                        iface.is_protocol = true;
+                        iface.super_name = "NSObject";
+                        proxy_map.try_emplace(std::move(pn), std::move(iface));
                     }
                 }
             }
@@ -1129,8 +1257,9 @@ int main(int argc, char** argv) {
                 }
                 for (const auto& hpath : c_scan_headers) {
                     if (hpath.ends_with("-Swift.h")) continue;
-                    std::string hsrc;
-                    if (!read_file(hpath.c_str(), hsrc)) continue;
+                    const std::string* hsrc_p = get_cached_hdr(hpath);
+                    if (!hsrc_p) continue;
+                    const std::string& hsrc = *hsrc_p;
                     const bool is_sdk_c_hdr = (sdk_dir && sdk_dir[0]) && hpath.starts_with(sdk_dir) && !hsrc.contains("@interface") && !hsrc.contains("@protocol");
                     const bool is_proj_hdr = !(sdk_dir && sdk_dir[0] && hpath.starts_with(sdk_dir));
                     const bool has_charp = hsrc.contains("char *") || hsrc.contains("char*") || (is_sdk_c_hdr && (hsrc.contains("uint8_t *") || hsrc.contains("uint8_t*")));
@@ -1352,8 +1481,9 @@ int main(int argc, char** argv) {
             }
             for (const auto& hpath : all_header_paths) {
                 if (hpath.ends_with("-Swift.h")) continue;
-                std::string hsrc;
-                if (!read_file(hpath.c_str(), hsrc)) continue;
+                const std::string* hsrc_p = get_cached_hdr(hpath);
+                if (!hsrc_p) continue;
+                const std::string& hsrc = *hsrc_p;
                 const bool is_proto_hdr = hpath.ends_with(".pbobjc.h");
                 if (hsrc.contains("NS_EXTENSIBLE_STRING_ENUM") || hsrc.contains("NS_TYPED_EXTENSIBLE_ENUM") || hsrc.contains("NS_TYPED_ENUM")) {
                     // Scan `typedef NSString *TypeName NS_EXTENSIBLE_STRING_ENUM;` + `extern TypeName ConstName;`
@@ -1791,14 +1921,38 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::unordered_set<std::string> keep_names;
-        keep_names.reserve(units.unit_cpps.size());
-        for (const auto& [fname, content] : units.unit_cpps) {
-            keep_names.insert(fname);
-            const std::string fpath = std::string(emit_units_dir) + "/" + fname;
-            if (!write_file_if_changed(fpath.c_str(), content)) {
-                std::fprintf(stderr, "swift2ftlc: cannot write %s\n", fpath.c_str());
-                return 1;
+        keep_names.reserve(units.unit_cpps.size() + 2);
+        for (const auto& [fname, _] : units.unit_cpps) keep_names.insert(fname);
+        if (units.unit_cpps.size() < 16) {
+            for (const auto& [fname, content] : units.unit_cpps) {
+                const std::string fpath = std::string(emit_units_dir) + "/" + fname;
+                if (!write_file_if_changed(fpath.c_str(), content)) {
+                    std::fprintf(stderr, "swift2ftlc: cannot write %s\n", fpath.c_str());
+                    return 1;
+                }
             }
+        } else {
+            std::atomic<std::size_t> wnext{0};
+            std::atomic<bool> wfail{false};
+            const unsigned wnt = std::min<unsigned>(hw_threads, static_cast<unsigned>(units.unit_cpps.size()));
+            std::vector<std::thread> wpool;
+            wpool.reserve(wnt);
+            for (unsigned t = 0; t < wnt; ++t) {
+                wpool.emplace_back([&]() {
+                    while (!wfail.load(std::memory_order_relaxed)) {
+                        const std::size_t wi = wnext.fetch_add(1, std::memory_order_relaxed);
+                        if (wi >= units.unit_cpps.size()) break;
+                        const std::string fpath = std::string(emit_units_dir) + "/" + units.unit_cpps[wi].first;
+                        if (!write_file_if_changed(fpath.c_str(), units.unit_cpps[wi].second)) {
+                            std::fprintf(stderr, "swift2ftlc: cannot write %s\n", fpath.c_str());
+                            wfail.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+            for (auto& th : wpool) th.join();
+            if (wfail.load()) return 1;
         }
         if (objc_exports.has_exports && !objc_exports.cpp_registration.empty()) {
             const std::string exp_name = "zzzz_swift_objc_exports.cpp";
