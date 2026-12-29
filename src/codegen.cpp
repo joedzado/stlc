@@ -3,14 +3,41 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace swift2ftlc {
 namespace {
+
+struct SvHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+struct KeyHash {
+    static void mix(std::size_t& seed, std::size_t v) noexcept {
+        seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+    }
+    template <typename A, typename B>
+    std::size_t operator()(const std::pair<A, B>& p) const noexcept {
+        std::size_t seed = std::hash<A>{}(p.first);
+        mix(seed, std::hash<B>{}(p.second));
+        return seed;
+    }
+    template <typename... Ts>
+    std::size_t operator()(const std::tuple<Ts...>& t) const noexcept {
+        std::size_t seed = 0;
+        std::apply([&](const auto&... xs) { (mix(seed, std::hash<std::decay_t<decltype(xs)>>{}(xs)), ...); }, t);
+        return seed;
+    }
+};
 
 bool is_swift_framework_import(const std::string& mod) {
     static const char* const kSkip[] = {
@@ -251,7 +278,7 @@ struct Codegen {
     std::unordered_set<std::string> pure_computed_prop_names;
     std::unordered_set<std::string> stored_field_names;
     std::unordered_set<std::string> method_names;
-    std::set<std::pair<std::string, std::string>> instance_method_names;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> instance_method_names;
     std::unordered_set<std::string> actor_types;
     std::unordered_set<std::string> emitted_method_sigs;
     std::unordered_set<std::string> emitted_struct_fields;
@@ -281,13 +308,13 @@ struct Codegen {
         "CGColorSpace", "CGImage", "CGContext", "State", "Host",
     };
     // Map (TypeName, field_or_param_name) -> C++ TypeName for resolving `.implicitMember`
-    std::map<std::pair<std::string, std::string>, std::string> field_types;
-    std::map<std::pair<std::string, std::string>, std::string> static_method_ret_types;
-    std::map<std::pair<std::string, std::string>, std::string> method_ret_types;
-    std::set<std::pair<std::string, std::string>> type_nested_types;
-    std::map<std::tuple<std::string, std::string, std::size_t>, std::string> func_param_types;
-    std::map<std::tuple<std::string, std::string, std::size_t, std::size_t>, std::string> func_param_types_arity;
-    std::map<std::tuple<std::string, std::string, std::size_t, std::size_t>, std::string> func_array_param_types_arity;
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> field_types;
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> static_method_ret_types;
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> method_ret_types;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> type_nested_types;
+    std::unordered_map<std::tuple<std::string, std::string, std::size_t>, std::string, KeyHash> func_param_types;
+    std::unordered_map<std::tuple<std::string, std::string, std::size_t, std::size_t>, std::string, KeyHash> func_param_types_arity;
+    std::unordered_map<std::tuple<std::string, std::string, std::size_t, std::size_t>, std::string, KeyHash> func_array_param_types_arity;
     struct InitParamInfo {
         std::string label;
         std::string name;
@@ -296,43 +323,85 @@ struct Codegen {
         bool has_implicit_nil = false;
     };
     std::unordered_map<std::string, std::vector<std::vector<InitParamInfo>>> struct_init_overloads;
-    std::map<std::pair<std::string, std::string>, std::vector<std::vector<InitParamInfo>>> func_param_overloads;
+    std::unordered_map<std::pair<std::string, std::string>, std::vector<std::vector<InitParamInfo>>, KeyHash> func_param_overloads;
     std::unordered_map<std::string, std::vector<InitParamInfo>> struct_field_defaults;
     // Set of (TypeName, prop_name) that are emitted as C++ 0-arg getter methods
-    std::set<std::pair<std::string, std::string>> computed_props;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> computed_props;
     std::unordered_set<std::string> static_computed_prop_names;
     std::unordered_set<const void*> lazy_static_lets;
-    std::set<std::pair<std::string, std::string>> stored_fields;
-    std::set<std::pair<std::string, std::string>> dict_fields;
-    std::set<std::pair<std::string, std::string>> instance_stored_fields;
-    std::set<std::pair<std::string, std::string>> static_field_collisions;
-    std::set<std::tuple<std::string, std::string, std::size_t>> static_method_arity_collisions;
-    std::set<std::pair<std::string, std::string>> instance_field_method_collisions;
-    std::set<std::pair<std::string, std::string>> instance_field_default_method_collisions;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> stored_fields;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> dict_fields;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> instance_stored_fields;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> static_field_collisions;
+    std::unordered_set<std::tuple<std::string, std::string, std::size_t>, KeyHash> static_method_arity_collisions;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> instance_field_method_collisions;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> instance_field_default_method_collisions;
     std::unordered_set<std::string> gpb_enum_names;
-    std::map<std::pair<std::string, std::string>, std::string> ext_static_members; // (SwiftType, member) -> _ftlc_ext_<SwiftType>
-    std::set<std::pair<std::string, std::string>> ext_static_props; // (SwiftType, member) for 0-arg static computed props
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> ext_static_members; // (SwiftType, member) -> _ftlc_ext_<SwiftType>
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> ext_static_props; // (SwiftType, member) for 0-arg static computed props
     std::unordered_set<std::string> ext_instance_funcs;
-    std::set<std::pair<std::string, std::string>> ext_funcs_by_type;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> ext_funcs_by_type;
     std::set<std::string> ns_attr_key_refs;
     std::unordered_set<std::string> ext_instance_props;
-    std::set<std::tuple<std::string, std::string, std::size_t>> objc_labeled_overloads; // (method, label2, arity)
+    std::unordered_set<std::tuple<std::string, std::string, std::size_t>, KeyHash> objc_labeled_overloads; // (method, label2, arity)
     std::map<std::string, std::vector<std::string>> named_tuple_defs; // struct_name -> field names
     mutable std::map<std::string, std::pair<std::string, std::vector<std::string>>> comp_type_defs; // _C_Base_P1 -> {Base, {P1...}}
     std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_props;
     std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_methods;
     std::unordered_map<std::string, std::unordered_map<std::string, std::unordered_set<std::size_t>>> type_emitted_method_arities;
     std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_any_member;
-    std::unordered_set<std::string> used_proxy_idents;
+    std::unordered_set<std::string, SvHash, std::equal_to<>> used_proxy_idents;
     std::unordered_set<std::string> used_proxy_classes;
+    std::unordered_map<std::string, std::string> first_field_type_by_name;
+    std::unordered_map<std::string, std::string> first_defined_field_type_by_name;
+    std::unordered_map<std::string, std::string> first_array_field_type_by_name;
+    bool field_name_indexes_ready = false;
+    void ensure_field_name_indexes() {
+        if (field_name_indexes_ready || field_types.empty()) return;
+        field_name_indexes_ready = true;
+        std::unordered_map<std::string, std::string> best_any_owner;
+        std::unordered_map<std::string, std::string> best_def_owner;
+        std::unordered_map<std::string, std::string> best_arr_owner;
+        first_field_type_by_name.reserve(field_types.size());
+        for (const auto& [fk, fv] : field_types) {
+            const std::string& owner = fk.first;
+            const std::string& fname = fk.second;
+            auto it_a = best_any_owner.find(fname);
+            if (it_a == best_any_owner.end() || owner < it_a->second) {
+                best_any_owner[fname] = owner;
+                first_field_type_by_name[fname] = fv;
+            }
+            if (defined_types.contains(fv)) {
+                auto it_d = best_def_owner.find(fname);
+                if (it_d == best_def_owner.end() || owner < it_d->second) {
+                    best_def_owner[fname] = owner;
+                    first_defined_field_type_by_name[fname] = fv;
+                }
+            }
+            if (fv.starts_with("swiftrt::Array<")) {
+                auto it_r = best_arr_owner.find(fname);
+                if (it_r == best_arr_owner.end() || owner < it_r->second) {
+                    best_arr_owner[fname] = owner;
+                    first_array_field_type_by_name[fname] = fv;
+                }
+            }
+        }
+    }
+    bool in_unit_body = false;
+    std::map<std::string, std::pair<std::string, std::string>> mem_get_helpers;
+    std::map<std::string, std::pair<std::string, std::string>> mem_get_ext_helpers;
+    std::set<std::string> mem_set_helpers;
+    std::set<std::string> mem_set0_helpers;
+    std::map<std::string, std::string> mem_call_helpers;
     std::unordered_map<std::string, const MergedType*> all_types_map;
     std::unordered_map<const Decl*, const std::vector<std::pair<std::string, TypeRefPtr>>*> member_where_eq;
     std::unordered_map<std::string, std::string> c_func_objc_ret_map;
-    std::map<std::tuple<std::string, std::string, std::string, std::size_t>, std::string> labeled_mangled_methods;
-    std::map<std::tuple<std::string, std::string, std::string, std::size_t>, std::string> labeled_mangled_methods2;
+    std::unordered_map<std::tuple<std::string, std::string, std::string, std::size_t>, std::string, KeyHash> labeled_mangled_methods;
+    std::unordered_map<std::pair<std::string, std::string>, std::pair<int, std::pair<std::string, std::string>>, KeyHash> labeled_1arg_index;
+    std::unordered_map<std::tuple<std::string, std::string, std::string, std::size_t>, std::string, KeyHash> labeled_mangled_methods2;
     std::unordered_map<const Decl*, std::string> pre_mangled_decl_names;
-    std::set<std::tuple<std::string, std::string, bool>> nsdict_dict_1arg_overloads;
-    std::map<std::tuple<std::string, std::string, std::size_t>, std::string> static_mangled_methods;
+    std::unordered_set<std::tuple<std::string, std::string, bool>, KeyHash> nsdict_dict_1arg_overloads;
+    std::unordered_map<std::tuple<std::string, std::string, std::size_t>, std::string, KeyHash> static_mangled_methods;
     std::unordered_map<std::string, std::vector<std::string>> struct_stored_field_order;
     std::unordered_set<std::string> local_ref_vars;
     std::string ext_self_type;
@@ -365,12 +434,12 @@ struct Codegen {
     std::unordered_set<std::string> never_funcs_set{"fatalError", "preconditionFailure", "assertionFailure"};
     std::unordered_map<std::string, std::string> c_func_ret_types_map;
     std::unordered_map<std::string, std::vector<std::string>> c_func_param_types_map;
-    std::set<std::pair<std::string, std::string>> type_static_or_case_names;
+    std::unordered_set<std::pair<std::string, std::string>, KeyHash> type_static_or_case_names;
     std::unordered_set<std::string> objc_nsstring_globals_set;
     std::unordered_set<std::string> c_global_int_enums_set;
     std::unordered_set<std::string> c_defined_macros_set;
     std::unordered_map<std::string, const ObjCInterface*> objc_iface_map;
-    std::map<std::pair<std::string, std::string>, std::string> objc_c_enum_members;
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> objc_c_enum_members;
     std::unordered_set<std::string> shared_ptr_field_names;
     std::unordered_set<std::string> leading_dot_names;
 
@@ -2182,6 +2251,10 @@ struct Codegen {
                                "(std::forward<decltype(_a)>(_a)...); }; }")
                             : "";
                     if (ext_instance_props.contains(e->text)) {
+                        if (in_unit_body) {
+                            mem_get_ext_helpers.try_emplace(sm, std::make_pair(pair_branch, method_ref_branch));
+                            return "_ftlc_mem::_ge_" + sm + "(" + emit_recv() + ")";
+                        }
                         return "([&](auto&& _r) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*> || requires { typename std::decay_t<decltype(_r)>::_is_ftlc_dot; }) { return swiftrt::Any(); } else if constexpr (requires { _r._fld_" + sm +
                                "; }) { return (_r._fld_" + sm + "); } else if constexpr (requires { _r." + sm +
                                "._is_swiftrt_fn; }) { return (_r." + sm + "); } else if constexpr (requires { _r." + sm +
@@ -2191,6 +2264,10 @@ struct Codegen {
                                "; }) { if constexpr (requires { &_r." + sm +
                                "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } }" + pair_branch + method_ref_branch +
                                " else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); } else { return swiftrt::Any(); } })(" + emit_recv() + ")";
+                    }
+                    if (in_unit_body) {
+                        mem_get_helpers.try_emplace(sm, std::make_pair(pair_branch, method_ref_branch));
+                        return "_ftlc_mem::_g_" + sm + "(" + emit_recv() + ")";
                     }
                     return "([&](auto&& _r) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*> || requires { typename std::decay_t<decltype(_r)>::_is_ftlc_dot; }) { return swiftrt::Any(); } else if constexpr (requires { _r._fld_" + sm +
                            "; }) { return (_r._fld_" + sm + "); } else if constexpr (requires { _r." + sm +
@@ -2240,11 +2317,9 @@ struct Codegen {
                     }
                 }
                 if (!is_callee && e->lhs->kind == Expr::Kind::Member && e->lhs->lhs) {
-                    auto ft = field_types.end();
-                    for (auto it = field_types.begin(); it != field_types.end(); ++it) {
-                        if (it->first.second == e->lhs->text) { ft = it; break; }
-                    }
-                    if (ft != field_types.end() && has_inherited_prop(ft->second, e->text) && !stored_fields.contains({ft->second, e->text})) {
+                    ensure_field_name_indexes();
+                    auto ft = first_field_type_by_name.find(e->lhs->text);
+                    if (ft != first_field_type_by_name.end() && has_inherited_prop(ft->second, e->text) && !stored_fields.contains({ft->second, e->text})) {
                         return emit_recv() + "." + sanitize_ident(e->text) + "()";
                     }
                 }
@@ -2553,10 +2628,18 @@ struct Codegen {
                         if (recv_ptr) recv_s = "swiftrt::deref_if_ptr(" + recv_s + ")";
                         const std::string rhs_s = lower_expr(e->rhs.get(), expected);
                         if (rhs_s == "{}") {
+                            if (in_unit_body) {
+                                mem_set0_helpers.insert(sm);
+                                return "_ftlc_mem::_s0_" + sm + "(" + recv_s + ")";
+                            }
                             return "([&](auto&& _r) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*>) {} else if constexpr (requires { _r.set_" + sm +
                                    "(swiftrt::Any{}); }) _r.set_" + sm + "(swiftrt::Any{}); else if constexpr (requires { _r._fld_" + sm +
                                    " = {}; }) _r._fld_" + sm + " = {}; else if constexpr (requires { _r." + sm +
                                    " = {}; }) _r." + sm + " = {}; })(" + recv_s + ")";
+                        }
+                        if (in_unit_body) {
+                            mem_set_helpers.insert(sm);
+                            return "_ftlc_mem::_s_" + sm + "(" + recv_s + ", " + rhs_s + ")";
                         }
                         return "([&](auto&& _r, auto&& _v) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*>) {} else if constexpr (requires { _r.set_" + sm +
                                "(_v); }) _r.set_" + sm + "(_v); else if constexpr (requires { _r._fld_" + sm +
@@ -4161,6 +4244,12 @@ struct Codegen {
                             (base->kind == Expr::Kind::Member && shared_ptr_field_names.contains(base->text))) {
                             r = "swiftrt::deref_if_ptr(" + r + ")";
                         }
+                        if (in_unit_body) {
+                            mem_call_helpers.try_emplace(alt, sm);
+                            std::string call = "_ftlc_mem::_c_" + alt + "(" + r;
+                            for (const auto& as : largs) call += ", " + as;
+                            return call + ")";
+                        }
                         std::string call = "([&](auto&& _r, auto&&... _a) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any>) { return swiftrt::Any(); } else if constexpr (requires { _r." + alt +
                                            "(_a...); }) { return _r." + alt + "(_a...); } else if constexpr (requires { _r." + sm +
                                            "(_a...); }) { return _r." + sm + "(_a...); } else if constexpr (requires { _r->" + sm +
@@ -4729,12 +4818,10 @@ struct Codegen {
                 } else if (e->lhs->lhs->kind == Expr::Kind::Call && e->args.size() == 1 && has_lbl0) {
                     std::string uniq_mn, uniq_rty;
                     int cnt = 0;
-                    for (const auto& [lk, lv] : labeled_mangled_methods) {
-                        if (std::get<1>(lk) == e->lhs->text && std::get<2>(lk) == e->args[0].label && std::get<3>(lk) == 1) {
-                            uniq_rty = std::get<0>(lk);
-                            uniq_mn = lv;
-                            ++cnt;
-                        }
+                    if (auto lit = labeled_1arg_index.find({e->lhs->text, e->args[0].label}); lit != labeled_1arg_index.end()) {
+                        cnt = lit->second.first;
+                        uniq_rty = lit->second.second.first;
+                        uniq_mn = lit->second.second.second;
                     }
                     if (cnt == 1 && !uniq_mn.empty()) {
                         const std::string old_dot = "." + sanitize_ident(e->lhs->text);
@@ -5117,11 +5204,9 @@ struct Codegen {
             if (a.value && a.value->kind == Expr::Kind::KeyPath) {
                 std::string prop = a.value->text;
                 if (auto dot = prop.find('.'); dot != std::string::npos) prop = prop.substr(dot + 1);
-                for (const auto& [k, v] : field_types) {
-                    if (k.second == prop && defined_types.contains(v)) {
-                        kp_val_type = v;
-                        break;
-                    }
+                ensure_field_name_indexes();
+                if (auto dit = first_defined_field_type_by_name.find(prop); dit != first_defined_field_type_by_name.end()) {
+                    kp_val_type = dit->second;
                 }
             }
         }
@@ -5573,11 +5658,9 @@ struct Codegen {
                                 }
                             }
                         } else if (st->expr->kind == Expr::Kind::Member && !st->expr->text.empty()) {
-                            for (const auto& [fk, fv] : field_types) {
-                                if (fk.second == st->expr->text && fv.starts_with("swiftrt::Array<")) {
-                                    inferred_arr_ret = fv;
-                                    break;
-                                }
+                            ensure_field_name_indexes();
+                            if (auto ait = first_array_field_type_by_name.find(st->expr->text); ait != first_array_field_type_by_name.end()) {
+                                inferred_arr_ret = ait->second;
                             }
                         } else if (st->expr->kind == Expr::Kind::Call && st->expr->lhs && st->expr->lhs->kind == Expr::Kind::Ident) {
                             if (!current_type.empty() && static_method_ret_types.contains({current_type, st->expr->lhs->text})) {
@@ -7669,7 +7752,10 @@ struct Codegen {
                             local_var_types.clear();
                             in_static_member = d->is_static;
                             current_ret_type = (ret == "auto" || ret == "void") ? "" : ret;
+                            bool prev_ub = in_unit_body;
+                            if (emit_prop_unit) in_unit_body = true;
                             emit_stmt_list(b.getter_body, ret != "void");
+                            in_unit_body = prev_ub;
                             current_param_names = std::move(saved_pnames);
                             local_var_types = std::move(saved_lvars);
                             current_ret_type = prev_ret;
@@ -8536,8 +8622,11 @@ struct Codegen {
                     out += (emit_init_unit ? "" : "inline ") + fq_s + "::" + struct_name + "(" + init_sig_no_def + ") {\n";
                     ++indent_level;
                     bool prev_init = in_init_body;
+                    bool prev_ub = in_unit_body;
                     in_init_body = true;
+                    if (emit_init_unit) in_unit_body = true;
                     emit_stmt_list(d->body, false);
+                    in_unit_body = prev_ub;
                     in_init_body = prev_init;
                     --indent_level;
                     out += "}\n\n";
@@ -8873,8 +8962,11 @@ struct Codegen {
                     current_ret_type = ret;
                     ++indent_level;
                     bool prev_static = in_static_member;
+                    bool prev_ub = in_unit_body;
                     in_static_member = d->is_static;
+                    if (emit_fn_unit) in_unit_body = true;
                     emit_stmt_list(d->body, ret != "void");
+                    in_unit_body = prev_ub;
                     in_static_member = prev_static;
                     --indent_level;
                     current_ret_type = saved_ret;
@@ -10247,52 +10339,117 @@ struct Codegen {
                             }
                         }
                     }
-                    // 6-pass priority: (0,1) exact non-void/void, (2,3) primary SE-0005 aliases (incl. trailing preps),
-                    // (4,5) mid-word preposition truncations. Exact > trailing prep > mid-word truncation.
-                    // Order methods within each pass so exact first_part == swift_name and shorter first_part win over longer ones.
-                    std::vector<std::size_t> om_order(mt.objc_iface->methods.size());
-                    for (std::size_t oi = 0; oi < om_order.size(); ++oi) om_order[oi] = oi;
-                    std::stable_sort(om_order.begin(), om_order.end(), [&](std::size_t a, std::size_t b) {
-                        const auto& ma = mt.objc_iface->methods[a];
-                        const auto& mb = mt.objc_iface->methods[b];
-                        auto ca = ma.selector.find(':');
-                        auto cb = mb.selector.find(':');
-                        std::string fa = (ca == std::string::npos) ? ma.selector : ma.selector.substr(0, ca);
-                        std::string fb = (cb == std::string::npos) ? mb.selector : mb.selector.substr(0, cb);
-                        bool ea = (fa == ma.swift_name);
-                        bool eb = (fb == mb.swift_name);
-                        if (ea != eb) return ea;
-                        return fa.size() < fb.size();
-                    });
+                    // Precompute per-class SE-0005 noun suffixes once per proxy class
+                    std::string mt_lnoun;
+                    std::vector<std::string> mt_nsufs;
+                    {
+                        std::size_t last_c = std::string::npos;
+                        for (std::size_t ci = 1; ci < mt.name.size(); ++ci) {
+                            if (std::isupper(static_cast<unsigned char>(mt.name[ci])) &&
+                                ci + 1 < mt.name.size() && std::islower(static_cast<unsigned char>(mt.name[ci + 1]))) {
+                                last_c = ci;
+                                std::string noun = mt.name.substr(ci);
+                                if (noun.size() >= 3) {
+                                    mt_nsufs.push_back(noun + "s");
+                                    mt_nsufs.push_back(noun);
+                                    if (noun.size() >= 4 && noun.ends_with("s")) {
+                                        mt_nsufs.push_back(noun.substr(0, noun.size() - 1));
+                                    }
+                                }
+                            }
+                        }
+                        if (last_c != std::string::npos) {
+                            std::string ln = mt.name.substr(last_c);
+                            ln[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(ln[0])));
+                            if (ln.size() >= 3) mt_lnoun = std::move(ln);
+                        }
+                    }
                     auto is_objc_init_sel = [](const ObjCMethod& m) {
                         if (m.is_class) return false;
                         return m.selector == "init" || m.selector.starts_with("initWith") ||
                                (m.selector.starts_with("init") && m.selector.size() > 4 &&
                                 std::isupper(static_cast<unsigned char>(m.selector[4])));
                     };
+                    struct PreObjCMethod {
+                        std::size_t omi;
+                        std::string_view first_part;
+                        std::string sw_ret;
+                        std::string abi_ret;
+                        bool is_v = false;
+                        bool needs_tpl = false;
+                        bool has_trailing_err = false;
+                        bool has_trailing_nullable_blk = false;
+                        bool has_trailing_async_completion = false;
+                    };
+                    std::vector<PreObjCMethod> pre_oms;
+                    pre_oms.reserve(mt.objc_iface->methods.size());
+                    for (std::size_t oi = 0; oi < mt.objc_iface->methods.size(); ++oi) {
+                        const auto& om = mt.objc_iface->methods[oi];
+                        if (om.selector.empty() || om.swift_name.empty()) continue;
+                        if (is_objc_init_sel(om) || om.swift_name == "init") continue;
+                        PreObjCMethod pm;
+                        pm.omi = oi;
+                        auto ca = om.selector.find(':');
+                        pm.first_part = (ca == std::string::npos)
+                                            ? std::string_view(om.selector)
+                                            : std::string_view(om.selector).substr(0, ca);
+                        map_objc_ret(om.ret_type, pm.sw_ret, pm.abi_ret, pm.is_v, pm.needs_tpl);
+                        if (om.selector == "CGImageForProposedRect:context:hints:" || om.selector == "CGImage") {
+                            pm.sw_ret = "CGImage";
+                            pm.abi_ret = "::ftlc_objc::id";
+                            pm.is_v = false;
+                            pm.needs_tpl = false;
+                        }
+                        const std::size_t nargs = om.params.size();
+                        pm.has_trailing_err = (nargs >= 1) && (om.selector.ends_with("error:") || om.selector.ends_with("Error:") ||
+                                              (!om.params.empty() && om.params.back().raw_type.contains("NSError")));
+                        pm.has_trailing_nullable_blk =
+                            !pm.has_trailing_err && nargs >= 2 &&
+                            om.params.back().raw_type.contains("^") &&
+                            (om.params.back().raw_type.contains("Nullable") || om.params.back().raw_type.contains("nullable"));
+                        pm.has_trailing_async_completion =
+                            pm.is_v && !pm.has_trailing_err && !pm.has_trailing_nullable_blk && nargs >= 2 &&
+                            (om.params.back().raw_type.contains("^") || om.params.back().raw_type.contains("Block") ||
+                             om.params.back().raw_type.contains("Handler")) &&
+                            (om.selector.ends_with("completion:") || om.selector.ends_with("Completion:") ||
+                             om.selector.ends_with("completionHandler:") || om.selector.ends_with("completionBlock:"));
+                        pre_oms.push_back(std::move(pm));
+                    }
+                    std::stable_sort(pre_oms.begin(), pre_oms.end(), [&](const PreObjCMethod& a, const PreObjCMethod& b) {
+                        const auto& ma = mt.objc_iface->methods[a.omi];
+                        const auto& mb = mt.objc_iface->methods[b.omi];
+                        bool ea = (a.first_part == ma.swift_name);
+                        bool eb = (b.first_part == mb.swift_name);
+                        if (ea != eb) return ea;
+                        return a.first_part.size() < b.first_part.size();
+                    });
+                    auto may_use_raw_fn = [&](std::string_view sv) -> bool {
+                        if (sv.empty()) return false;
+                        if (used_proxy_idents.empty()) return true;
+                        if (used_proxy_idents.contains(sv)) return true;
+                        for (unsigned char ch : sv) {
+                            if (!std::isalnum(ch) && ch != '_') return true;
+                        }
+                        return false;
+                    };
                     for (int pass = 0; pass < 6; ++pass) {
                     const bool pass_se = (pass >= 2);
                     const bool pass_se_mid = (pass >= 4);
                     const bool pass_void = ((pass & 1) != 0);
-                    for (std::size_t omi : om_order) {
-                        const auto& om = mt.objc_iface->methods[omi];
-                        if (om.selector.empty() || om.swift_name.empty()) continue;
-                        if (is_objc_init_sel(om) || om.swift_name == "init") continue;
-                        std::string sw_ret, abi_ret;
-                        bool is_v = false, needs_tpl = false;
-                        map_objc_ret(om.ret_type, sw_ret, abi_ret, is_v, needs_tpl);
-                        if (om.selector == "CGImageForProposedRect:context:hints:" || om.selector == "CGImage") {
-                            sw_ret = "CGImage";
-                            abi_ret = "::ftlc_objc::id";
-                            is_v = false;
-                            needs_tpl = false;
-                        }
-                        if (is_v != pass_void) continue;
+                    for (const auto& pm : pre_oms) {
+                        if (pm.is_v != pass_void) continue;
+                        const auto& om = mt.objc_iface->methods[pm.omi];
+                        const std::string& sw_ret = pm.sw_ret;
+                        const std::string& abi_ret = pm.abi_ret;
+                        const bool is_v = pm.is_v;
+                        const bool needs_tpl = pm.needs_tpl;
                         const std::size_t nargs = om.params.size();
-                        const bool has_trailing_err = (nargs >= 1) && (om.selector.ends_with("error:") || om.selector.ends_with("Error:") ||
-                                                      (!om.params.empty() && om.params.back().raw_type.contains("NSError")));
-                        auto emit_om_arity = [&](const std::string& raw_fn, std::size_t arity, bool pad_nil_err) {
-                            if (raw_fn.empty()) return;
+                        const bool has_trailing_err = pm.has_trailing_err;
+                        const bool has_trailing_nullable_blk = pm.has_trailing_nullable_blk;
+                        const bool has_trailing_async_completion = pm.has_trailing_async_completion;
+                        auto emit_om_arity = [&](std::string_view raw_fn_sv, std::size_t arity, bool pad_nil_err) {
+                            if (!may_use_raw_fn(raw_fn_sv)) return;
+                            std::string raw_fn(raw_fn_sv);
                             std::string cname = sanitize_ident(raw_fn);
                             if (!used_proxy_idents.empty() && !used_proxy_idents.contains(cname)) return;
                             if (reserved_names.contains(cname)) return;
@@ -10331,11 +10488,10 @@ struct Codegen {
                                         return;
                                     }
                                 } else if (arity == 1 && (swift_ext_fn_sigs.contains(sk) || (!is_v && sw_ret == "bool"))) {
-                                    auto c1 = om.selector.find(':');
-                                    std::string fp = (c1 == std::string::npos) ? om.selector : om.selector.substr(0, c1);
+                                    std::string_view fp = pm.first_part;
                                     if (fp.size() > raw_fn.size() && fp.starts_with(raw_fn) &&
                                         std::isupper(static_cast<unsigned char>(fp[raw_fn.size()]))) {
-                                        std::string lbl = fp.substr(raw_fn.size());
+                                        std::string lbl(fp.substr(raw_fn.size()));
                                         lbl[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(lbl[0])));
                                         std::string alt_name = cname + "_" + sanitize_ident(lbl);
                                         std::string alt_sk = (om.is_class ? "+" : "-") + alt_name + "#1";
@@ -10389,52 +10545,42 @@ struct Codegen {
                             }
                             actual_proxy_sigs.insert((om.is_class ? "+" : "-") + emit_name + "#" + std::to_string(arity));
                         };
-                        const bool has_trailing_nullable_blk =
-                            !has_trailing_err && nargs >= 2 &&
-                            om.params.back().raw_type.contains("^") &&
-                            (om.params.back().raw_type.contains("Nullable") || om.params.back().raw_type.contains("nullable"));
-                        const bool has_trailing_async_completion =
-                            is_v && !has_trailing_err && !has_trailing_nullable_blk && nargs >= 2 &&
-                            (om.params.back().raw_type.contains("^") || om.params.back().raw_type.contains("Block") ||
-                             om.params.back().raw_type.contains("Handler")) &&
-                            (om.selector.ends_with("completion:") || om.selector.ends_with("Completion:") ||
-                             om.selector.ends_with("completionHandler:") || om.selector.ends_with("completionBlock:"));
-                        auto emit_om = [&](const std::string& raw_fn) {
+                        auto emit_om = [&](std::string_view raw_fn) {
+                            if (!may_use_raw_fn(raw_fn)) return;
                             emit_om_arity(raw_fn, nargs, false);
                             if (has_trailing_err || has_trailing_nullable_blk || (nargs == 3 && om.selector.ends_with(":a:a:"))) emit_om_arity(raw_fn, nargs - 1, true);
-                            if (has_trailing_async_completion && (used_proxy_idents.empty() || used_proxy_idents.contains(sanitize_ident(raw_fn)))) {
-                                const std::string ac_sig = (om.is_class ? "+" : "-") + sanitize_ident(raw_fn) + "#" + std::to_string(nargs - 1);
-                                if (emitted_proxy_sigs.insert(ac_sig).second) {
-                                    actual_proxy_sigs.insert(ac_sig);
-                                    const std::string ac_ret = (om.params.back().raw_type.contains("BOOL") || om.params.back().raw_type.contains("bool"))
-                                                                   ? "bool" : "swiftrt::Any";
-                                    indent();
-                                    out += "template <";
-                                    for (std::size_t k = 0; k < nargs - 1; ++k) {
-                                        if (k) out += ", ";
-                                        out += "typename _A" + std::to_string(k);
+                            if (has_trailing_async_completion) {
+                                const std::string sfn = sanitize_ident(std::string(raw_fn));
+                                if (used_proxy_idents.empty() || used_proxy_idents.contains(sfn)) {
+                                    const std::string ac_sig = (om.is_class ? "+" : "-") + sfn + "#" + std::to_string(nargs - 1);
+                                    if (emitted_proxy_sigs.insert(ac_sig).second) {
+                                        actual_proxy_sigs.insert(ac_sig);
+                                        const std::string ac_ret = (om.params.back().raw_type.contains("BOOL") || om.params.back().raw_type.contains("bool"))
+                                                                       ? "bool" : "swiftrt::Any";
+                                        indent();
+                                        out += "template <";
+                                        for (std::size_t k = 0; k < nargs - 1; ++k) {
+                                            if (k) out += ", ";
+                                            out += "typename _A" + std::to_string(k);
+                                        }
+                                        out += "> ";
+                                        if (om.is_class) out += "static ";
+                                        out += ac_ret + " " + sfn + "(";
+                                        for (std::size_t k = 0; k < nargs - 1; ++k) {
+                                            if (k) out += ", ";
+                                            out += "const _A" + std::to_string(k) + "&";
+                                        }
+                                        out += ")" + std::string(om.is_class ? "" : " const") + " { return " + ac_ret + "{}; }\n";
                                     }
-                                    out += "> ";
-                                    if (om.is_class) out += "static ";
-                                    out += ac_ret + " " + sanitize_ident(raw_fn) + "(";
-                                    for (std::size_t k = 0; k < nargs - 1; ++k) {
-                                        if (k) out += ", ";
-                                        out += "const _A" + std::to_string(k) + "&";
-                                    }
-                                    out += ")" + std::string(om.is_class ? "" : " const") + " { return " + ac_ret + "{}; }\n";
                                 }
                             }
                         };
-                        auto col = om.selector.find(':');
-                        std::string first_part = (col == std::string::npos) ? om.selector : om.selector.substr(0, col);
                         if (!pass_se) {
                             emit_om(om.swift_name);
-                            if (first_part != om.swift_name) emit_om(first_part);
+                            if (pm.first_part != om.swift_name) emit_om(pm.first_part);
                             continue;
                         }
-                        // Apple SE-0005 Obj-C -> Swift method name aliases:
-                        // 1. `stringBy<Upper>...` -> `<lower>...` (e.g. `stringByAppendingPathComponent:` -> `appendingPathComponent`)
-                        auto emit_se0005_preps = [&](const std::string& cnd) {
+                        auto emit_se0005_preps = [&](std::string_view cnd) {
                             if (nargs < 1) return;
                             static constexpr std::string_view kSEPreps[] = {
                                 "With", "Without", "Using", "Matching", "Before", "After", "Between",
@@ -10444,7 +10590,7 @@ struct Codegen {
                             };
                             for (std::string_view prep : kSEPreps) {
                                 auto wp = cnd.rfind(prep);
-                                if (wp != std::string::npos && (wp > 2 || (wp == 2 && cnd.starts_with("is")))) {
+                                if (wp != std::string_view::npos && (wp > 2 || (wp == 2 && cnd.starts_with("is")))) {
                                     if (!pass_se_mid && wp + prep.size() == cnd.size()) {
                                         emit_om(cnd.substr(0, wp));
                                     } else if (pass_se_mid && wp + prep.size() < cnd.size() &&
@@ -10455,15 +10601,17 @@ struct Codegen {
                                 }
                             }
                         };
-                        auto emit_se0005 = [&](const std::string& cand) {
-                            if (std::string acro = lowercase_leading_acronym(cand); !acro.empty()) {
-                                emit_om(acro);
+                        auto emit_se0005 = [&](std::string_view cand) {
+                            if (cand.size() >= 2 && std::isupper(static_cast<unsigned char>(cand[0])) &&
+                                std::isupper(static_cast<unsigned char>(cand[1]))) {
+                                if (std::string acro = lowercase_leading_acronym(std::string(cand)); !acro.empty()) {
+                                    emit_om(acro);
+                                }
                             }
-                            for (const char* bp : {"stringBy", "dictionaryBy", "arrayBy", "setBy", "URLBy", "urlBy", "dataBy", "dateBy"}) {
-                                std::size_t bl = std::strlen(bp);
-                                if (cand.starts_with(bp) && cand.size() > bl &&
-                                    std::isupper(static_cast<unsigned char>(cand[bl]))) {
-                                    std::string s = cand.substr(bl);
+                            for (std::string_view bp : {std::string_view("stringBy"), "dictionaryBy", "arrayBy", "setBy", "URLBy", "urlBy", "dataBy", "dateBy"}) {
+                                if (cand.starts_with(bp) && cand.size() > bp.size() &&
+                                    std::isupper(static_cast<unsigned char>(cand[bp.size()]))) {
+                                    std::string s(cand.substr(bp.size()));
                                     s[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[0])));
                                     emit_om(s);
                                     emit_se0005_preps(s);
@@ -10474,87 +10622,58 @@ struct Codegen {
                                 (cand.ends_with("With") || cand.ends_with("In") || cand.ends_with("Of"))) {
                                 emit_om("is");
                             }
-                            // Apple Metal Swift overlay: `new<Upper>...` -> `make<Upper>...` (`newCommandQueue` -> `makeCommandQueue`)
                             if (mt.name.starts_with("MTL") && cand.starts_with("new") && cand.size() > 3 &&
                                 std::isupper(static_cast<unsigned char>(cand[3]))) {
-                                std::string mk = "make" + cand.substr(3);
+                                std::string mk = "make" + std::string(cand.substr(3));
                                 emit_om(mk);
                                 emit_se0005_preps(mk);
                             }
-                            // 2. Strip trailing generic Cocoa/Obj-C type nouns per SE-0005
-                            for (const char* suf : {"Objects", "Object", "ScriptMessageHandler", "UserScript", "Point", "Rect", "Size", "Response", "Data", "URL", "Error", "Range", "Animation", "Item", "AtIndex", "On", "AttributedString"}) {
-                                std::size_t sl = std::strlen(suf);
-                                if (cand.size() > sl + 1 && cand.ends_with(suf)) {
-                                    emit_om(cand.substr(0, cand.size() - sl));
+                            for (std::string_view suf : {std::string_view("Objects"), "Object", "ScriptMessageHandler", "UserScript", "Point", "Rect", "Size", "Response", "Data", "URL", "Error", "Range", "Animation", "Item", "AtIndex", "On", "AttributedString"}) {
+                                if (cand.size() > suf.size() + 1 && cand.ends_with(suf)) {
+                                    emit_om(cand.substr(0, cand.size() - suf.size()));
                                 }
                             }
                             if (nargs >= 1) {
-                                for (const char* suf : {"Variables", "Variable", "String", "Array", "Dictionary", "Set", "Values", "Value", "IndexSet", "Index", "Block", "Handler"}) {
-                                    std::size_t sl = std::strlen(suf);
-                                    if (cand.size() > sl + 2 && cand.ends_with(suf)) {
-                                        emit_om(cand.substr(0, cand.size() - sl));
+                                for (std::string_view suf : {std::string_view("Variables"), "Variable", "String", "Array", "Dictionary", "Set", "Values", "Value", "IndexSet", "Index", "Block", "Handler"}) {
+                                    if (cand.size() > suf.size() + 2 && cand.ends_with(suf)) {
+                                        emit_om(cand.substr(0, cand.size() - suf.size()));
                                     }
                                 }
                             }
-                            // 2a. Strip last SE-0005 preposition/participle suffix
                             emit_se0005_preps(cand);
-                            // 2b. Strip leading lowercase class-name noun (e.g. `NSColor::colorWithAlphaComponent:` -> `withAlphaComponent`)
-                            {
-                                std::size_t last_c = std::string::npos;
-                                for (std::size_t ci = 1; ci < mt.name.size(); ++ci) {
-                                    if (std::isupper(static_cast<unsigned char>(mt.name[ci])) &&
-                                        ci + 1 < mt.name.size() && std::islower(static_cast<unsigned char>(mt.name[ci + 1]))) {
-                                        last_c = ci;
-                                    }
+                            if (!mt_lnoun.empty() && cand.size() > mt_lnoun.size() + 1 && cand.starts_with(mt_lnoun) &&
+                                std::isupper(static_cast<unsigned char>(cand[mt_lnoun.size()]))) {
+                                std::string rest(cand.substr(mt_lnoun.size()));
+                                rest[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(rest[0])));
+                                emit_om(rest);
+                                emit_se0005_preps(rest);
+                            }
+                            for (const std::string& nsuf : mt_nsufs) {
+                                if (cand.size() > nsuf.size() + 1 && cand.ends_with(nsuf)) {
+                                    emit_om(cand.substr(0, cand.size() - nsuf.size()));
                                 }
-                                if (last_c != std::string::npos) {
-                                    std::string lnoun = mt.name.substr(last_c);
-                                    lnoun[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(lnoun[0])));
-                                    if (lnoun.size() >= 3 && cand.size() > lnoun.size() + 1 && cand.starts_with(lnoun) &&
-                                        std::isupper(static_cast<unsigned char>(cand[lnoun.size()]))) {
-                                        std::string rest = cand.substr(lnoun.size());
-                                        rest[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(rest[0])));
-                                        emit_om(rest);
-                                        emit_se0005_preps(rest);
+                                if (nsuf.size() >= 4) {
+                                    auto epos = cand.find(nsuf);
+                                    if (epos != std::string_view::npos && epos >= 2 &&
+                                        std::islower(static_cast<unsigned char>(cand[epos - 1])) &&
+                                        epos + nsuf.size() < cand.size() &&
+                                        std::isupper(static_cast<unsigned char>(cand[epos + nsuf.size()]))) {
+                                        std::string mid_s;
+                                        mid_s.reserve(cand.size() - nsuf.size());
+                                        mid_s.append(cand.data(), epos);
+                                        mid_s.append(cand.data() + epos + nsuf.size(), cand.size() - (epos + nsuf.size()));
+                                        emit_om(mid_s);
                                     }
                                 }
                             }
-                            // 3. Strip redundant trailing class-name noun suffixes singular/plural (e.g. `appendAttributedString` -> `append`, `showWarning` -> `show`, `activateConstraints` -> `activate`)
-                            for (std::size_t ci = 1; ci < mt.name.size(); ++ci) {
-                                if (std::isupper(static_cast<unsigned char>(mt.name[ci])) &&
-                                    (ci + 1 < mt.name.size() && std::islower(static_cast<unsigned char>(mt.name[ci + 1])))) {
-                                    std::string noun = mt.name.substr(ci);
-                                    if (noun.size() >= 3) {
-                                        std::vector<std::string> nsufs = {noun + "s", noun};
-                                        if (noun.size() >= 4 && noun.ends_with("s")) {
-                                            nsufs.push_back(noun.substr(0, noun.size() - 1));
-                                        }
-                                        for (const std::string& nsuf : nsufs) {
-                                            if (cand.size() > nsuf.size() + 1 && cand.ends_with(nsuf)) {
-                                                emit_om(cand.substr(0, cand.size() - nsuf.size()));
-                                            }
-                                            if (nsuf.size() >= 4) {
-                                                auto epos = cand.find(nsuf);
-                                                if (epos != std::string::npos && epos >= 2 &&
-                                                    std::islower(static_cast<unsigned char>(cand[epos - 1])) &&
-                                                    epos + nsuf.size() < cand.size() &&
-                                                    std::isupper(static_cast<unsigned char>(cand[epos + nsuf.size()]))) {
-                                                    emit_om(cand.substr(0, epos) + cand.substr(epos + nsuf.size()));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // 4. Apple SE-0005 "Omit Needless Words": strip trailing 1st-param type noun (e.g. `closeTab:(PTYTab *)` -> `close`, `removeSession:(PTYSession *)` -> `remove`)
                             if (nargs >= 1 && !om.params.empty()) {
-                                const std::string& p0 = om.params[0].raw_type;
-                                std::string pcls;
+                                std::string_view p0 = om.params[0].raw_type;
+                                std::string_view pcls;
                                 for (std::size_t pi = 0; pi < p0.size(); ) {
                                     if (std::isalpha(static_cast<unsigned char>(p0[pi])) || p0[pi] == '_') {
                                         std::size_t ps = pi;
                                         while (pi < p0.size() && (std::isalnum(static_cast<unsigned char>(p0[pi])) || p0[pi] == '_')) ++pi;
-                                        std::string tok = p0.substr(ps, pi - ps);
+                                        std::string_view tok = p0.substr(ps, pi - ps);
                                         if (tok != "const" && tok != "struct" && tok != "id" && tok != "nullable" && tok != "nonnull" &&
                                             tok != "_Nullable" && tok != "_Nonnull" && tok != "__nullable" && tok != "__nonnull" &&
                                             tok != "NSArray" && tok != "NSSet" && tok != "NSDictionary" && tok != "NSString") {
@@ -10569,12 +10688,14 @@ struct Codegen {
                                     for (std::size_t ci = 0; ci < pcls.size(); ++ci) {
                                         if (std::isupper(static_cast<unsigned char>(pcls[ci])) &&
                                             ci + 1 < pcls.size() && std::islower(static_cast<unsigned char>(pcls[ci + 1]))) {
-                                            std::string noun = pcls.substr(ci);
+                                            std::string_view noun = pcls.substr(ci);
                                             if (noun.size() >= 3) {
-                                                for (const std::string& nsuf : {noun + "s", noun}) {
-                                                    if (cand.size() >= nsuf.size() + 3 && cand.ends_with(nsuf)) {
-                                                        emit_om(cand.substr(0, cand.size() - nsuf.size()));
-                                                    }
+                                                if (cand.size() >= noun.size() + 4 && cand.back() == 's' &&
+                                                    cand.substr(cand.size() - noun.size() - 1, noun.size()) == noun) {
+                                                    emit_om(cand.substr(0, cand.size() - noun.size() - 1));
+                                                }
+                                                if (cand.size() >= noun.size() + 3 && cand.ends_with(noun)) {
+                                                    emit_om(cand.substr(0, cand.size() - noun.size()));
                                                 }
                                             }
                                         }
@@ -10583,7 +10704,7 @@ struct Codegen {
                             }
                         };
                         emit_se0005(om.swift_name);
-                        if (first_part != om.swift_name) emit_se0005(first_part);
+                        if (pm.first_part != om.swift_name) emit_se0005(pm.first_part);
                     }
                     }
                     // Inherit superclass `+ (instancetype)` factory methods with covariant return type `mt.name`
@@ -12359,7 +12480,8 @@ struct Codegen {
                             if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') pt.push_back(ch);
                             else if (!pt.empty()) break;
                         }
-                        if (!pt.empty() && objc_iface_map.contains(pt) && !objc_iface_map.at(pt)->super_name.empty() &&
+                        if (!pt.empty() && objc_proxy_types.contains(pt) && emitted_types.contains(pt) &&
+                            objc_iface_map.contains(pt) && !objc_iface_map.at(pt)->super_name.empty() &&
                             pt != mt.name && pt != mt.objc_super && emitted_opt_inits.insert(pt).second) {
                             indent();
                             out += "explicit " + mt.name + "(const std::optional<" + pt + ">& _o) : " +
@@ -13574,6 +13696,7 @@ struct Codegen {
             c_func_param_types_map.try_emplace("chmod", std::vector<std::string>{"cstr", ""});
             c_func_param_types_map.try_emplace("open", std::vector<std::string>{"cstr", "", ""});
             c_func_param_types_map.try_emplace("fopen", std::vector<std::string>{"cstr", "cstr"});
+            objc_c_enum_members.reserve(opts.objc_enums.size() * 6 + 32);
             objc_c_enum_members.try_emplace({"LAPolicy", "deviceOwnerAuthentication"}, "2");
             objc_c_enum_members.try_emplace({"LAPolicy", "deviceOwnerAuthenticationWithBiometrics"}, "1");
             objc_c_enum_members.try_emplace({"LAPolicy", "deviceOwnerAuthenticationWithWatch"}, "3");
@@ -14476,7 +14599,13 @@ struct Codegen {
                             std::size_t min_ar = 0;
                             for (const auto& prm : m->params) if (!prm.default_val) ++min_ar;
                             for (std::size_t a = min_ar; a <= ar; ++a) {
-                                labeled_mangled_methods[{mt.name, mname, lkey, a}] = fcn;
+                                auto [mit, inserted] = labeled_mangled_methods.insert_or_assign({mt.name, mname, lkey, a}, fcn);
+                                (void)mit;
+                                if (a == 1 && inserted) {
+                                    auto& slot = labeled_1arg_index[{mname, lkey}];
+                                    ++slot.first;
+                                    slot.second = {mt.name, fcn};
+                                }
                             }
                         } else {
                             labeled_mangled_methods2[{mt.name, mname, chosen_lbl, ar}] = fcn;
@@ -14659,17 +14788,22 @@ struct Codegen {
                            "auto operator||(const _L& l, const _R& r) { return static_cast<_R>(l) || r; }\n";
                     std::unordered_map<std::string, std::string> dot_c_int_enum;
                     {
+                        std::unordered_set<std::string> dots_fast(dots.begin(), dots.end());
                         std::unordered_map<std::string, std::string> stripped_c_enum;
                         for (const auto& ed : opts.objc_enums) {
                             if (ed.is_gpb_enum) continue;
                             for (const auto& [sw_c, raw_c] : ed.cases) {
+                                const std::string d_raw = sanitize_ident(raw_c);
+                                const std::string dsw = sanitize_ident(sw_c);
+                                if (!dots_fast.contains(d_raw) && !dots_fast.contains(dsw)) continue;
                                 if (!c_global_int_enums_set.contains(raw_c)) continue;
                                 const std::string ref = format_c_int_enum_ref(raw_c);
-                                dot_c_int_enum[sanitize_ident(raw_c)] = ref;
-                                const std::string dsw = sanitize_ident(sw_c);
-                                auto it = stripped_c_enum.find(dsw);
-                                if (it == stripped_c_enum.end()) stripped_c_enum.emplace(dsw, ref);
-                                else if (it->second != ref) it->second.clear();
+                                if (dots_fast.contains(d_raw)) dot_c_int_enum[d_raw] = ref;
+                                if (dots_fast.contains(dsw)) {
+                                    auto it = stripped_c_enum.find(dsw);
+                                    if (it == stripped_c_enum.end()) stripped_c_enum.emplace(dsw, ref);
+                                    else if (it->second != ref) it->second.clear();
+                                }
                             }
                         }
                         for (const auto& [dsw, ref] : stripped_c_enum) {
@@ -14748,6 +14882,7 @@ struct Codegen {
                 }
             }
             // Emit Swift-compatible structs for GPB/protobuf Obj-C enums not declared in bridging_c_decls.hpp
+            objc_c_enum_members.reserve(opts.objc_enums.size() * 6 + 32);
             objc_c_enum_members.try_emplace({"LAPolicy", "deviceOwnerAuthentication"}, "2");
             objc_c_enum_members.try_emplace({"LAPolicy", "deviceOwnerAuthenticationWithBiometrics"}, "1");
             objc_c_enum_members.try_emplace({"LAPolicy", "deviceOwnerAuthenticationWithWatch"}, "3");
@@ -15491,6 +15626,7 @@ struct Codegen {
             }
             out += "};\n}  // namespace _ftlc_comp\n\n";
         };
+        ensure_field_name_indexes();
         for (const auto& name : ordered) {
             emit_type(types[name]);
             emitted_types.insert(name);
@@ -15894,10 +16030,13 @@ struct Codegen {
                     std::string prev_ret = current_ret_type;
                     current_ret_type = ret;
                     bool prev_ext = in_ext_self;
+                    bool prev_ub = in_unit_body;
                     std::string prev_ext_ty = ext_self_type;
                     in_ext_self = !m->is_static;
+                    if (split_units) in_unit_body = true;
                     ext_self_type = tn;
                     emit_stmt_list(m->body, ret != "void");
+                    in_unit_body = prev_ub;
                     in_ext_self = prev_ext;
                     ext_self_type = std::move(prev_ext_ty);
                     current_ret_type = prev_ret;
@@ -16066,12 +16205,14 @@ struct Codegen {
                 out += "template <typename _C> inline std::int64_t distance(const _C&, std::size_t _a, std::size_t _b) { return static_cast<std::int64_t>(_b) - static_cast<std::int64_t>(_a); }\n";
                 out += "inline std::string removing(const std::string& _s, const std::string& _pfx) { return (!_pfx.empty() && _s.rfind(_pfx, 0) == 0) ? _s.substr(_pfx.size()) : _s; }\n";
                 // Bridge NSFileManager Obj-C category methods onto swiftrt::FileManager via UFCS
-                if (auto fmit = objc_iface_map.find("NSFileManager"); fmit != objc_iface_map.end() && fmit->second) {
+                if (auto fmit = objc_iface_map.find("NSFileManager"); fmit != objc_iface_map.end() && fmit->second && emitted_types.contains("NSFileManager")) {
+                    const auto& fm_emitted = type_emitted_any_member["NSFileManager"];
                     std::unordered_set<std::string> seen_fm;
                     for (const auto& om : fmit->second->methods) {
                         if (om.is_class || om.swift_name.empty() || om.params.size() > 4 ||
                             !std::islower(static_cast<unsigned char>(om.swift_name[0]))) continue;
                         std::string cn = sanitize_ident(om.swift_name);
+                        if (!fm_emitted.contains(cn)) continue;
                         if (cn == "fileExists" || cn == "removeItem" || cn == "createDirectory" || cn == "contentsOfDirectory" ||
                             cn == "copyItem" || cn == "moveItem" || cn == "attributesOfItem" || cn == "urls" ||
                             cn == "contents" || cn == "createFile" || cn == "isReadableFile" || cn == "isWritableFile" ||
@@ -16102,10 +16243,12 @@ struct Codegen {
                         "hash", "hashValue", "substring", "character", "boolValue", "intValue", "integerValue",
                         "doubleValue", "floatValue", "longLongValue", "UTF8String", "cString"
                     };
+                    const auto& nss_emitted = type_emitted_any_member["NSString"];
                     std::unordered_set<std::string> seen_nss;
                     for (const auto& pr : nsit->second->properties) {
                         if (pr.is_class || pr.name.empty() || !std::islower(static_cast<unsigned char>(pr.name[0]))) continue;
                         std::string cn = sanitize_ident(pr.name);
+                        if (!nss_emitted.contains(cn)) continue;
                         if (kSkipNsStr2.contains(cn) || kSkipNsStr2.contains(pr.name)) continue;
                         if (emitted_ext_sigs.contains("I:std::string::" + cn + "()")) continue;
                         if (!seen_nss.insert(cn + "#0").second) continue;
@@ -16120,6 +16263,7 @@ struct Codegen {
                             !std::islower(static_cast<unsigned char>(om.swift_name[0]))) continue;
                         auto emit_ns_ufcs = [&](const std::string& mname) {
                             std::string cn2 = sanitize_ident(mname);
+                            if (!nss_emitted.contains(cn2)) return;
                             if (kSkipNsStr2.contains(cn2) || kSkipNsStr2.contains(mname)) return;
                             if (om.params.empty() && emitted_ext_sigs.contains("I:std::string::" + cn2 + "()")) return;
                             if (!seen_nss.insert(cn2 + "#" + std::to_string(om.params.size())).second) return;
@@ -16487,7 +16631,10 @@ struct Codegen {
                 if (split_units && fn->has_body) {
                     std::string saved_out;
                     saved_out.swap(out);
+                    bool prev_ub = in_unit_body;
+                    in_unit_body = true;
                     emit_member(fn, "", unused);
+                    in_unit_body = prev_ub;
                     unit_bodies[file_idx_of(fn)] += out;
                     out.swap(saved_out);
                 } else {
@@ -16536,6 +16683,58 @@ struct Codegen {
                     }
                 }
             }
+        }
+
+        if (!mem_get_helpers.empty() || !mem_get_ext_helpers.empty() ||
+            !mem_set_helpers.empty() || !mem_set0_helpers.empty() || !mem_call_helpers.empty()) {
+            out += "\nnamespace _ftlc_mem {\n";
+            for (const auto& [sm, br] : mem_get_helpers) {
+                out += "template <typename _R> inline decltype(auto) _g_" + sm + "(_R&& _r) { "
+                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*> || requires { typename std::decay_t<_R>::_is_ftlc_dot; }) { return swiftrt::Any(); } "
+                       "else if constexpr (requires { _r._fld_" + sm + "; }) { return (_r._fld_" + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "(); }) { return _r." + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); }" + br.first +
+                       " else if constexpr (requires { _r." + sm + "; }) { if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } }" + br.second +
+                       " else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); }"
+                       " else { return auto(_r." + sm + "); } }\n";
+            }
+            for (const auto& [sm, br] : mem_get_ext_helpers) {
+                out += "template <typename _R> inline decltype(auto) _ge_" + sm + "(_R&& _r) { "
+                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*> || requires { typename std::decay_t<_R>::_is_ftlc_dot; }) { return swiftrt::Any(); } "
+                       "else if constexpr (requires { _r._fld_" + sm + "; }) { return (_r._fld_" + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "(); }) { return _r." + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "; }) { if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } }" + br.first + br.second +
+                       " else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); } else { return swiftrt::Any(); } }\n";
+            }
+            for (const auto& sm : mem_set_helpers) {
+                out += "template <typename _R, typename _V> inline void _s_" + sm + "(_R&& _r, _V&& _v) { "
+                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*>) {} "
+                       "else if constexpr (requires { _r.set_" + sm + "(_v); }) _r.set_" + sm + "(_v); "
+                       "else if constexpr (requires { _r._fld_" + sm + " = _v; }) _r._fld_" + sm + " = _v; "
+                       "else if constexpr (requires { _r." + sm + " = _v; }) _r." + sm + " = _v; "
+                       "else if constexpr (requires { _r->" + sm + " = _v; }) { if (_r) _r->" + sm + " = _v; } }\n";
+            }
+            for (const auto& sm : mem_set0_helpers) {
+                out += "template <typename _R> inline void _s0_" + sm + "(_R&& _r) { "
+                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*>) {} "
+                       "else if constexpr (requires { _r.set_" + sm + "(swiftrt::Any{}); }) _r.set_" + sm + "(swiftrt::Any{}); "
+                       "else if constexpr (requires { _r._fld_" + sm + " = {}; }) _r._fld_" + sm + " = {}; "
+                       "else if constexpr (requires { _r." + sm + " = {}; }) _r." + sm + " = {}; }\n";
+            }
+            for (const auto& [alt, sm] : mem_call_helpers) {
+                out += "template <typename _R, typename... _As> inline decltype(auto) _c_" + alt + "(_R&& _r, _As&&... _a) { "
+                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any>) { return swiftrt::Any(); } "
+                       "else if constexpr (requires { _r." + alt + "(_a...); }) { return _r." + alt + "(_a...); } "
+                       "else if constexpr (requires { _r." + sm + "(_a...); }) { return _r." + sm + "(_a...); } "
+                       "else if constexpr (requires { _r->" + sm + "(_a...); }) { return _r->" + sm + "(_a...); } "
+                       "else { return swiftrt::Any(); } }\n";
+            }
+            out += "}  // namespace _ftlc_mem\n";
         }
 
         if (!split_units && !opts.objc_swift_exports.empty()) {

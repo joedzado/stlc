@@ -1144,11 +1144,12 @@ int main(int argc, char** argv) {
         for (auto& [_, iface] : proxy_map) opts.objc_proxies.push_back(std::move(iface));
         std::sort(opts.objc_proxies.begin(), opts.objc_proxies.end(),
                   [](const auto& a, const auto& b) { return a.name < b.name; });
+        std::string bridging_txt;
+        if (swift_c_decls && sdk_dir) {
+            read_file((std::string(sdk_dir) + "/" + swift_c_decls).c_str(), bridging_txt);
+        }
         {
-            std::string bridging_txt0;
-            if (swift_c_decls && sdk_dir) {
-                read_file((std::string(sdk_dir) + "/" + swift_c_decls).c_str(), bridging_txt0);
-            }
+            const std::string& bridging_txt0 = bridging_txt;
             for (const auto& [vt, _] : objc_value_types) {
                 if (bridging_txt0.contains("} " + vt + ";") || bridging_txt0.contains("struct " + vt + " ")) {
                     opts.c_struct_types.push_back(vt);
@@ -1158,11 +1159,24 @@ int main(int argc, char** argv) {
             // Extract top-level C function names declared in bridging_c_decls.hpp so Swift types
             // sharing a C function name (e.g. `NSInteger Foo(void);` vs `struct Foo`) use elaborated lookup.
             {
-                std::istringstream bss(bridging_txt0);
-                std::string bl;
                 std::unordered_set<std::string> seen_cf;
                 auto is_idc2 = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
-                while (std::getline(bss, bl)) {
+                std::size_t bpos = 0;
+                auto next_bline = [&](std::string& out_ln) -> bool {
+                    if (bpos >= bridging_txt0.size()) return false;
+                    std::size_t nl = bridging_txt0.find('\n', bpos);
+                    if (nl == std::string::npos) {
+                        out_ln.assign(bridging_txt0.data() + bpos, bridging_txt0.size() - bpos);
+                        bpos = bridging_txt0.size();
+                    } else {
+                        out_ln.assign(bridging_txt0.data() + bpos, nl - bpos);
+                        bpos = nl + 1;
+                    }
+                    if (!out_ln.empty() && out_ln.back() == '\r') out_ln.pop_back();
+                    return true;
+                };
+                std::string bl;
+                while (next_bline(bl)) {
                     if (auto cm_pos = bl.find("//"); cm_pos != std::string::npos) bl.erase(cm_pos);
                     if (bl.empty() || bl[0] == '#' || bl[0] == '/' || bl[0] == ' ' || bl[0] == '\t') continue;
                     auto lp = bl.find('(');
@@ -1196,9 +1210,9 @@ int main(int argc, char** argv) {
                                 return std::string::npos;
                             };
                             auto rp = find_matching_rp(full_proto, lp);
+                            std::string cont;
                             while (rp == std::string::npos) {
-                                std::string cont;
-                                if (!std::getline(bss, cont)) break;
+                                if (!next_bline(cont)) break;
                                 if (auto cm2 = cont.find("//"); cm2 != std::string::npos) cont.erase(cm2);
                                 full_proto += " " + cont;
                                 rp = find_matching_rp(full_proto, lp);
@@ -1255,101 +1269,154 @@ int main(int argc, char** argv) {
                 for (const auto& op : opts.objc_proxies) {
                     if (!op.name.empty() && op.name != "NSString" && op.name != "NSObject") known_objc_cls.insert(op.name);
                 }
-                for (const auto& hpath : c_scan_headers) {
-                    if (hpath.ends_with("-Swift.h")) continue;
-                    const std::string* hsrc_p = get_cached_hdr(hpath);
-                    if (!hsrc_p) continue;
+                struct CScanSlot {
+                    std::vector<std::string> nss_ret;
+                    std::vector<std::pair<std::string, std::string>> objc_ret;
+                    std::vector<std::pair<std::string, std::vector<std::string>>> cf_params;
+                };
+                std::vector<CScanSlot> cslots(c_scan_headers.size());
+                auto scan_one_chdr = [&](std::size_t hi) {
+                    const std::string& hpath = c_scan_headers[hi];
+                    if (hpath.ends_with("-Swift.h")) return;
+                    const std::string* hsrc_p = nullptr;
+                    std::string disk_tmp;
+                    if (auto cit = hdr_content_cache.find(hpath); cit != hdr_content_cache.end()) {
+                        hsrc_p = &cit->second;
+                    } else if (read_file(hpath.c_str(), disk_tmp)) {
+                        hsrc_p = &disk_tmp;
+                    }
+                    if (!hsrc_p) return;
                     const std::string& hsrc = *hsrc_p;
                     const bool is_sdk_c_hdr = (sdk_dir && sdk_dir[0]) && hpath.starts_with(sdk_dir) && !hsrc.contains("@interface") && !hsrc.contains("@protocol");
                     const bool is_proj_hdr = !(sdk_dir && sdk_dir[0] && hpath.starts_with(sdk_dir));
                     const bool has_charp = hsrc.contains("char *") || hsrc.contains("char*") || (is_sdk_c_hdr && (hsrc.contains("uint8_t *") || hsrc.contains("uint8_t*")));
                     const bool has_nssp = hsrc.contains("NSString *") || hsrc.contains("NSString*");
                     const bool has_star = is_proj_hdr && hsrc.contains('*');
-                    if (!has_charp && !has_nssp && !has_star) continue;
-                    std::istringstream hss(hsrc);
-                    std::string hl;
-                    while (std::getline(hss, hl)) {
+                    if (!has_charp && !has_nssp && !has_star) return;
+                    auto& sl = cslots[hi];
+                    std::size_t lpos = 0;
+                    while (lpos < hsrc.size()) {
+                        std::size_t nl_p = hsrc.find('\n', lpos);
+                        std::string_view hl = (nl_p == std::string::npos)
+                                                  ? std::string_view(hsrc.data() + lpos, hsrc.size() - lpos)
+                                                  : std::string_view(hsrc.data() + lpos, nl_p - lpos);
+                        lpos = (nl_p == std::string::npos) ? hsrc.size() : (nl_p + 1);
+                        if (!hl.empty() && hl.back() == '\r') hl.remove_suffix(1);
                         if (hl.empty() || hl[0] == '#' || hl[0] == '/' || hl[0] == '-' || hl[0] == '+' || hl[0] == '@' || hl[0] == ' ' || hl[0] == '\t') continue;
                         auto lp = hl.find('(');
-                        auto rp = (lp != std::string::npos) ? hl.find(')', lp + 1) : std::string::npos;
-                        if (lp == std::string::npos || rp == std::string::npos || lp == 0) continue;
+                        auto rp = (lp != std::string_view::npos) ? hl.find(')', lp + 1) : std::string_view::npos;
+                        if (lp == std::string_view::npos || rp == std::string_view::npos || lp == 0) continue;
                         std::size_t e2 = lp;
                         while (e2 > 0 && hl[e2 - 1] == ' ') --e2;
                         std::size_t s2 = e2;
                         while (s2 > 0 && is_idc2(static_cast<unsigned char>(hl[s2 - 1]))) --s2;
                         if (s2 >= e2 || s2 == 0) continue;
-                        std::string fn = hl.substr(s2, e2 - s2);
-                        if (fn == "typedef" || fn == "struct" || fn == "enum" || fn == "union" || fn == "if" || fn == "while" || fn == "for" || fn == "switch" || fn == "return") continue;
-                        std::string ret_pfx = hl.substr(0, s2);
+                        std::string_view fn_sv = hl.substr(s2, e2 - s2);
+                        if (fn_sv == "typedef" || fn_sv == "struct" || fn_sv == "enum" || fn_sv == "union" || fn_sv == "if" || fn_sv == "while" || fn_sv == "for" || fn_sv == "switch" || fn_sv == "return") continue;
+                        std::string_view ret_pfx = hl.substr(0, s2);
                         if (has_nssp && (ret_pfx.contains("NSString *") || ret_pfx.contains("NSString*")) &&
-                            !ret_pfx.contains("typedef") && !ret_pfx.contains(",") && !ret_pfx.contains("@") &&
-                            seen_nss_ret.insert(fn).second) {
-                            opts.c_func_nsstring_ret.push_back(fn);
-                        } else if (has_star && ret_pfx.contains('*') && !ret_pfx.contains("typedef") && !ret_pfx.contains(",") && !ret_pfx.contains("@")) {
+                            !ret_pfx.contains("typedef") && !ret_pfx.contains(',') && !ret_pfx.contains('@')) {
+                            sl.nss_ret.emplace_back(fn_sv);
+                        } else if (has_star && ret_pfx.contains('*') && !ret_pfx.contains("typedef") && !ret_pfx.contains(',') && !ret_pfx.contains('@')) {
                             auto sp = ret_pfx.rfind('*');
                             std::size_t ce = sp;
                             while (ce > 0 && std::isspace(static_cast<unsigned char>(ret_pfx[ce - 1]))) --ce;
                             std::size_t cs = ce;
                             while (cs > 0 && is_idc2(static_cast<unsigned char>(ret_pfx[cs - 1]))) --cs;
                             if (cs < ce) {
-                                std::string rcls = ret_pfx.substr(cs, ce - cs);
-                                if (known_objc_cls.contains(rcls) && seen_objc_ret.insert(fn).second) {
-                                    opts.c_func_objc_ret.emplace_back(fn, rcls);
+                                std::string rcls(ret_pfx.substr(cs, ce - cs));
+                                if (known_objc_cls.contains(rcls)) {
+                                    sl.objc_ret.emplace_back(std::string(fn_sv), std::move(rcls));
                                 }
                             }
-                        } else if (ret_pfx.contains("id<") && !ret_pfx.contains("typedef") && !ret_pfx.contains(",") && !ret_pfx.contains("@")) {
+                        } else if (ret_pfx.contains("id<") && !ret_pfx.contains("typedef") && !ret_pfx.contains(',') && !ret_pfx.contains('@')) {
                             auto lp_p = ret_pfx.find("id<");
                             auto rp_p = ret_pfx.find('>', lp_p + 3);
-                            if (rp_p != std::string::npos) {
-                                std::string rproto = ret_pfx.substr(lp_p + 3, rp_p - (lp_p + 3));
+                            if (rp_p != std::string_view::npos) {
+                                std::string_view rproto = ret_pfx.substr(lp_p + 3, rp_p - (lp_p + 3));
                                 std::string clean_p;
                                 for (char ch : rproto) if (is_idc2(static_cast<unsigned char>(ch))) clean_p.push_back(ch);
-                                if (!clean_p.empty() && known_objc_cls.contains(clean_p) && seen_objc_ret.insert(fn).second) {
-                                    opts.c_func_objc_ret.emplace_back(fn, clean_p);
+                                if (!clean_p.empty() && known_objc_cls.contains(clean_p)) {
+                                    sl.objc_ret.emplace_back(std::string(fn_sv), std::move(clean_p));
                                 }
                             }
                         }
                         if (!has_charp || (!hl.contains("char *") && !hl.contains("char*") && !(is_sdk_c_hdr && (hl.contains("uint8_t *") || hl.contains("uint8_t*"))))) continue;
-                        if (!seen_cf.insert(fn).second) continue;
-                        std::string plist = hl.substr(lp + 1, rp - lp - 1);
+                        std::string_view plist = hl.substr(lp + 1, rp - lp - 1);
                         if (plist.contains('(')) continue;
                         std::vector<std::string> ptypes;
                         bool has_bridge_ptr = false;
                         std::size_t ps = 0;
                         while (ps <= plist.size()) {
                             auto cm = plist.find(',', ps);
-                            std::string p = (cm == std::string::npos) ? plist.substr(ps) : plist.substr(ps, cm - ps);
+                            std::string_view p = (cm == std::string_view::npos) ? plist.substr(ps) : plist.substr(ps, cm - ps);
                             if (p.contains("unsigned char *") || p.contains("unsigned char*") || p.contains("uint8_t *") || p.contains("uint8_t*")) {
-                                ptypes.push_back("ptr"); has_bridge_ptr = true;
+                                ptypes.emplace_back("ptr"); has_bridge_ptr = true;
                             } else if ((p.contains("char *") || p.contains("char*")) && !p.contains("unichar") && !p.contains("signed char")) {
-                                ptypes.push_back("cstr"); has_bridge_ptr = true;
+                                ptypes.emplace_back("cstr"); has_bridge_ptr = true;
                             } else if (p.contains('*')) {
-                                ptypes.push_back("ptr");
+                                ptypes.emplace_back("ptr");
                             } else {
-                                ptypes.push_back("");
+                                ptypes.emplace_back("");
                             }
-                            if (cm == std::string::npos) break;
+                            if (cm == std::string_view::npos) break;
                             ps = cm + 1;
                         }
                         if (has_bridge_ptr) {
+                            sl.cf_params.emplace_back(std::string(fn_sv), std::move(ptypes));
+                        }
+                    }
+                };
+                if (c_scan_headers.size() < 64) {
+                    for (std::size_t hi = 0; hi < c_scan_headers.size(); ++hi) scan_one_chdr(hi);
+                } else {
+                    std::atomic<std::size_t> cnext{0};
+                    const unsigned cnt = std::min<unsigned>(hw_threads, static_cast<unsigned>(c_scan_headers.size()));
+                    std::vector<std::thread> cpool;
+                    cpool.reserve(cnt);
+                    for (unsigned t = 0; t < cnt; ++t) {
+                        cpool.emplace_back([&]() {
+                            while (true) {
+                                std::size_t hi = cnext.fetch_add(1, std::memory_order_relaxed);
+                                if (hi >= c_scan_headers.size()) break;
+                                scan_one_chdr(hi);
+                            }
+                        });
+                    }
+                    for (auto& th : cpool) th.join();
+                }
+                for (auto& sl : cslots) {
+                    for (auto& fn : sl.nss_ret) {
+                        if (seen_nss_ret.insert(fn).second) opts.c_func_nsstring_ret.push_back(std::move(fn));
+                    }
+                    for (auto& [fn, cls] : sl.objc_ret) {
+                        if (seen_objc_ret.insert(fn).second) opts.c_func_objc_ret.emplace_back(std::move(fn), std::move(cls));
+                    }
+                    for (auto& [fn, pts] : sl.cf_params) {
+                        if (seen_cf.insert(fn).second) {
                             opts.c_func_names.push_back(fn);
-                            opts.c_func_param_types.emplace_back(fn, std::move(ptypes));
+                            opts.c_func_param_types.emplace_back(std::move(fn), std::move(pts));
                         }
                     }
                 }
                 // Extract NSNotificationName and NSString *const globals for Swift bridging
-                std::istringstream nss(bridging_txt0);
-                std::string nl;
                 std::unordered_set<std::string> seen_notif;
                 std::unordered_set<std::string> seen_nssg;
-                while (std::getline(nss, nl)) {
+                std::size_t npos = 0;
+                while (npos < bridging_txt0.size()) {
+                    std::size_t nl_p = bridging_txt0.find('\n', npos);
+                    std::string_view nl = (nl_p == std::string::npos)
+                                              ? std::string_view(bridging_txt0.data() + npos, bridging_txt0.size() - npos)
+                                              : std::string_view(bridging_txt0.data() + npos, nl_p - npos);
+                    npos = (nl_p == std::string::npos) ? bridging_txt0.size() : (nl_p + 1);
+                    if (!nl.empty() && nl.back() == '\r') nl.remove_suffix(1);
                     if (nl.starts_with("#define ") && nl.contains("::ftlc_objc::ns_string(")) {
                         std::size_t ms = 8;
                         while (ms < nl.size() && nl[ms] == ' ') ++ms;
                         std::size_t me = ms;
                         while (me < nl.size() && is_idc2(static_cast<unsigned char>(nl[me]))) ++me;
                         if (me > ms && (me >= nl.size() || nl[me] != '(')) {
-                            std::string mname = nl.substr(ms, me - ms);
+                            std::string mname(nl.substr(ms, me - ms));
                             if (seen_nssg.insert(mname).second) opts.objc_nsstring_globals.push_back(mname);
                         }
                         continue;
@@ -1368,8 +1435,8 @@ int main(int argc, char** argv) {
                             std::size_t tail = ve;
                             while (tail < nl.size() && (nl[tail] == ' ' || nl[tail] == '\r')) ++tail;
                             if (ve > vs && (tail == nl.size() || (tail + 1 < nl.size() && nl[tail] == '/' && nl[tail + 1] == '/'))) {
-                                std::string alias = nl.substr(ms, me - ms);
-                                std::string target = nl.substr(vs, ve - vs);
+                                std::string alias(nl.substr(ms, me - ms));
+                                std::string target(nl.substr(vs, ve - vs));
                                 if (!alias.empty() && !target.empty() && alias != target &&
                                     std::isupper(static_cast<unsigned char>(alias[0])) &&
                                     std::isupper(static_cast<unsigned char>(target[0]))) {
@@ -1381,7 +1448,7 @@ int main(int argc, char** argv) {
                     }
                     if (nl.starts_with("typedef ") && !nl.contains('(') && !nl.contains('{')) {
                         auto semi = nl.rfind(';');
-                        if (semi != std::string::npos) {
+                        if (semi != std::string_view::npos) {
                             std::size_t ae = semi;
                             while (ae > 8 && nl[ae - 1] == ' ') --ae;
                             std::size_t as = ae;
@@ -1391,8 +1458,8 @@ int main(int argc, char** argv) {
                             std::size_t be = bs;
                             while (be < as && is_idc2(static_cast<unsigned char>(nl[be]))) ++be;
                             if (ae > as && be > bs && as > be) {
-                                std::string base = nl.substr(bs, be - bs);
-                                std::string alias = nl.substr(as, ae - as);
+                                std::string base(nl.substr(bs, be - bs));
+                                std::string alias(nl.substr(as, ae - as));
                                 if (base != alias && base != "struct" && base != "enum" && base != "union" &&
                                     base != "NS_ENUM" && base != "NS_OPTIONS" && base != "NS_CLOSED_ENUM" &&
                                     !objc_value_types.contains(alias) && !proxy_map.contains(alias) &&
@@ -1405,16 +1472,16 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     if (!nl.starts_with("extern ")) continue;
-                    std::string nl_code = nl;
-                    if (auto cm = nl_code.find("//"); cm != std::string::npos) nl_code.resize(cm);
+                    std::string_view nl_code = nl;
+                    if (auto cm = nl_code.find("//"); cm != std::string_view::npos) nl_code = nl_code.substr(0, cm);
                     auto semi = nl_code.rfind(';');
-                    if (semi == std::string::npos) continue;
+                    if (semi == std::string_view::npos) continue;
                     std::size_t e2 = semi;
                     while (e2 > 0 && nl_code[e2 - 1] == ' ') --e2;
                     std::size_t s2 = e2;
                     while (s2 > 0 && is_idc2(static_cast<unsigned char>(nl_code[s2 - 1]))) --s2;
                     if (s2 >= e2) continue;
-                    std::string nname = nl_code.substr(s2, e2 - s2);
+                    std::string nname(nl_code.substr(s2, e2 - s2));
                     if ((nl_code.contains("NSString *") || nl_code.contains("NSString*") || nl_code.contains("NSNotificationName") ||
                          (nl_code.contains("::ftlc_objc::id") && nl_code.contains("const "))) &&
                         !nl_code.contains('(') && seen_nssg.insert(nname).second) {
@@ -1434,10 +1501,6 @@ int main(int argc, char** argv) {
 
         // Also scan all project Obj-C headers for GPB_ENUM / NS_ENUM / NS_OPTIONS so Swift EnumName.caseName resolves cleanly
         {
-            std::string bridging_txt;
-            if (swift_c_decls && sdk_dir) {
-                read_file((std::string(sdk_dir) + "/" + swift_c_decls).c_str(), bridging_txt);
-            }
             std::unordered_map<std::string, swift2ftlc::ObjCEnumDef> enum_map;
             auto is_idc = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
             auto strip_enum_prefix = [](const std::string& ename, const std::string& raw_case) -> std::string {
@@ -1461,17 +1524,20 @@ int main(int argc, char** argv) {
             if (sdk_dir) {
                 std::string se_txt;
                 if (read_file((std::string(sdk_dir) + "/sdk_enums.txt").c_str(), se_txt)) {
+                    enum_map.reserve(2048);
                     std::size_t p = 0;
                     while (p < se_txt.size()) {
                         std::size_t nl = se_txt.find('\n', p);
-                        std::string ln = (nl == std::string::npos) ? se_txt.substr(p) : se_txt.substr(p, nl - p);
-                        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                        std::string_view ln = (nl == std::string::npos)
+                                                  ? std::string_view(se_txt.data() + p, se_txt.size() - p)
+                                                  : std::string_view(se_txt.data() + p, nl - p);
+                        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
                         auto tab = ln.find('\t');
-                        if (tab != std::string::npos) {
-                            std::string ename = ln.substr(0, tab);
-                            std::string raw_c = ln.substr(tab + 1);
+                        if (tab != std::string_view::npos) {
+                            std::string ename(ln.substr(0, tab));
+                            std::string raw_c(ln.substr(tab + 1));
                             auto& ed = enum_map[ename];
-                            ed.name = ename;
+                            if (ed.name.empty()) ed.name = ename;
                             ed.cases.emplace_back(strip_enum_prefix(ename, raw_c), std::move(raw_c));
                         }
                         if (nl == std::string::npos) break;
@@ -1479,14 +1545,23 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            for (const auto& hpath : all_header_paths) {
-                if (hpath.ends_with("-Swift.h")) continue;
-                const std::string* hsrc_p = get_cached_hdr(hpath);
-                if (!hsrc_p) continue;
+            std::vector<std::vector<swift2ftlc::ObjCEnumDef>> hdr_enums(all_header_paths.size());
+            auto scan_enum_hdr = [&](std::size_t hi) {
+                const std::string& hpath = all_header_paths[hi];
+                if (hpath.ends_with("-Swift.h")) return;
+                const std::string* hsrc_p = nullptr;
+                if (auto cit = hdr_content_cache.find(hpath); cit != hdr_content_cache.end()) hsrc_p = &cit->second;
+                if (!hsrc_p) return;
                 const std::string& hsrc = *hsrc_p;
                 const bool is_proto_hdr = hpath.ends_with(".pbobjc.h");
+                auto& out_vec = hdr_enums[hi];
+                auto get_local_ed = [&](const std::string& en) -> swift2ftlc::ObjCEnumDef& {
+                    for (auto& e : out_vec) if (e.name == en) return e;
+                    out_vec.push_back({});
+                    out_vec.back().name = en;
+                    return out_vec.back();
+                };
                 if (hsrc.contains("NS_EXTENSIBLE_STRING_ENUM") || hsrc.contains("NS_TYPED_EXTENSIBLE_ENUM") || hsrc.contains("NS_TYPED_ENUM")) {
-                    // Scan `typedef NSString *TypeName NS_EXTENSIBLE_STRING_ENUM;` + `extern TypeName ConstName;`
                     std::unordered_set<std::string> str_enums;
                     std::size_t q = 0;
                     while (q < hsrc.size()) {
@@ -1495,8 +1570,8 @@ int main(int argc, char** argv) {
                         q = (nl == std::string::npos) ? hsrc.size() : nl + 1;
                         if (line.contains("typedef") && (line.contains("NS_EXTENSIBLE_STRING_ENUM") || line.contains("NS_TYPED_EXTENSIBLE_ENUM") || line.contains("NS_TYPED_ENUM"))) {
                             std::size_t kwpos = line.find("NS_EXTENSIBLE_STRING_ENUM");
-                            if (kwpos == std::string::npos) kwpos = line.find("NS_TYPED_EXTENSIBLE_ENUM");
-                            if (kwpos == std::string::npos) kwpos = line.find("NS_TYPED_ENUM");
+                            if (kwpos == std::string_view::npos) kwpos = line.find("NS_TYPED_EXTENSIBLE_ENUM");
+                            if (kwpos == std::string_view::npos) kwpos = line.find("NS_TYPED_ENUM");
                             std::size_t ce = kwpos;
                             while (ce > 0 && std::isspace(static_cast<unsigned char>(line[ce - 1]))) --ce;
                             std::size_t cs = ce;
@@ -1504,16 +1579,15 @@ int main(int argc, char** argv) {
                             if (cs < ce) {
                                 std::string en(line.substr(cs, ce - cs));
                                 str_enums.insert(en);
-                                enum_map[en].name = en;
+                                (void)get_local_ed(en);
                             }
                         } else if (!str_enums.empty() && line.contains("extern ")) {
                             for (const auto& en : str_enums) {
                                 auto ep = line.find(en);
-                                if (ep == std::string::npos) continue;
+                                if (ep == std::string_view::npos) continue;
                                 std::size_t p2 = ep + en.size();
                                 if (p2 < line.size() && (std::isalnum(static_cast<unsigned char>(line[p2])) || line[p2] == '_')) continue;
                                 while (p2 < line.size() && (std::isspace(static_cast<unsigned char>(line[p2])) || line[p2] == '*')) ++p2;
-                                // Skip optional `const`
                                 if (line.substr(p2).starts_with("const ")) {
                                     p2 += 6;
                                     while (p2 < line.size() && std::isspace(static_cast<unsigned char>(line[p2]))) ++p2;
@@ -1529,14 +1603,14 @@ int main(int argc, char** argv) {
                                     else if (cname.starts_with(pfx) && cname.size() > pfx.size()) sw_c = cname.substr(pfx.size());
                                     if (!sw_c.empty()) {
                                         sw_c[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(sw_c[0])));
-                                        enum_map[en].cases.emplace_back(sw_c, cname);
+                                        get_local_ed(en).cases.emplace_back(std::move(sw_c), std::move(cname));
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if (!hsrc.contains("GPB_ENUM(") && !hsrc.contains("NS_ENUM(") && !hsrc.contains("NS_OPTIONS(")) continue;
+                if (!hsrc.contains("GPB_ENUM(") && !hsrc.contains("NS_ENUM(") && !hsrc.contains("NS_OPTIONS(")) return;
                 for (const char* kw : {"GPB_ENUM(", "NS_ENUM(", "NS_OPTIONS("}) {
                     const std::size_t kwlen = std::strlen(kw);
                     const bool is_gpb = (kw[0] == 'G');
@@ -1569,14 +1643,12 @@ int main(int argc, char** argv) {
                             ++p;
                         }
                         if (depth != 0) { q = rp + 1; continue; }
-                        std::string body = hsrc.substr(lb + 1, (p - 1) - lb - 1);
-                        auto& ed = enum_map[ename];
-                        ed.name = ename;
+                        std::string_view body(hsrc.data() + lb + 1, (p - 1) - lb - 1);
+                        auto& ed = get_local_ed(ename);
                         if ((is_gpb || is_proto_hdr) && !bridging_txt.contains(ename)) ed.is_gpb_enum = true;
                         std::size_t cur = 0;
                         long long next_v = 0;
                         while (cur < body.size()) {
-                            // Skip comments & whitespace
                             while (cur < body.size()) {
                                 if (std::isspace(static_cast<unsigned char>(body[cur])) || body[cur] == ',') { ++cur; continue; }
                                 if (cur + 1 < body.size() && body[cur] == '/' && body[cur + 1] == '/') {
@@ -1599,20 +1671,20 @@ int main(int argc, char** argv) {
                                 else if (body[comma] == ')') --pd;
                                 ++comma;
                             }
-                            std::string item = body.substr(cur, comma - cur);
+                            std::string_view item = body.substr(cur, comma - cur);
                             cur = (comma < body.size()) ? comma + 1 : body.size();
                             std::size_t ie = 0;
                             while (ie < item.size() && is_idc(static_cast<unsigned char>(item[ie]))) ++ie;
                             if (ie == 0) continue;
-                            std::string raw_c = item.substr(0, ie);
+                            std::string raw_c(item.substr(0, ie));
                             std::string sw_c = strip_enum_prefix(ename, raw_c);
                             std::string val_s;
                             if (ed.is_gpb_enum) {
                                 auto eq = item.find('=', ie);
-                                if (eq != std::string::npos) {
-                                    std::string vs = item.substr(eq + 1);
+                                if (eq != std::string_view::npos) {
+                                    std::string vs(item.substr(eq + 1));
                                     while (!vs.empty() && std::isspace(static_cast<unsigned char>(vs.front()))) vs.erase(vs.begin());
-                                    if (auto cm_p = vs.find("//"); cm_p != std::string::npos) vs = vs.substr(0, cm_p);
+                                    if (auto cm_p = vs.find("//"); cm_p != std::string::npos) vs.resize(cm_p);
                                     while (!vs.empty() && std::isspace(static_cast<unsigned char>(vs.back()))) vs.pop_back();
                                     char* ep = nullptr;
                                     long long parsed = std::strtoll(vs.c_str(), &ep, 0);
@@ -1632,6 +1704,32 @@ int main(int argc, char** argv) {
                         }
                         q = p;
                     }
+                }
+            };
+            if (all_header_paths.size() < 64) {
+                for (std::size_t hi = 0; hi < all_header_paths.size(); ++hi) scan_enum_hdr(hi);
+            } else {
+                std::atomic<std::size_t> enext{0};
+                const unsigned ent = std::min<unsigned>(hw_threads, static_cast<unsigned>(all_header_paths.size()));
+                std::vector<std::thread> epool;
+                epool.reserve(ent);
+                for (unsigned t = 0; t < ent; ++t) {
+                    epool.emplace_back([&]() {
+                        while (true) {
+                            std::size_t hi = enext.fetch_add(1, std::memory_order_relaxed);
+                            if (hi >= all_header_paths.size()) break;
+                            scan_enum_hdr(hi);
+                        }
+                    });
+                }
+                for (auto& th : epool) th.join();
+            }
+            for (auto& slot : hdr_enums) {
+                for (auto& src_ed : slot) {
+                    auto& dst = enum_map[src_ed.name];
+                    if (dst.name.empty()) dst.name = src_ed.name;
+                    if (src_ed.is_gpb_enum) dst.is_gpb_enum = true;
+                    for (auto& c : src_ed.cases) dst.cases.push_back(std::move(c));
                 }
             }
             opts.objc_enums.reserve(enum_map.size());
@@ -1711,63 +1809,85 @@ int main(int argc, char** argv) {
             // Collect global C++ integer enum constants and active object-like macros actually declared in
             // Cocoa.hpp + AppleSDK_c_types.hpp + bridging_c_decls.hpp so Swift leading-dot `.ENUM_CASE`
             // comparisons and conversions resolve to declared C++ global enumerators with zero false symbols.
-            std::unordered_set<std::string> c_int_syms;
-            std::unordered_set<std::string> c_macros;
-            auto harvest_c_int_enums = [&](const std::string& htxt) {
+            struct HarvestOut {
+                std::vector<std::string> syms;
+                std::vector<std::pair<bool, std::string>> macro_ops;
+            };
+            auto harvest_c_int_enums = [&](std::string_view htxt, HarvestOut& hout) {
                 if (htxt.empty()) return;
+                const bool may_have_enums = htxt.contains("enum") || htxt.contains("_ENUM") || htxt.contains("_OPTIONS");
                 std::string clean;
-                clean.reserve(htxt.size());
+                if (may_have_enums) clean.reserve(htxt.size());
+                std::string line_buf;
+                std::string sline;
                 int dead_pp = 0;
                 bool in_block_comment = false;
                 std::size_t pos = 0;
                 while (pos < htxt.size()) {
                     std::size_t nl = htxt.find('\n', pos);
-                    std::string line = (nl == std::string::npos) ? htxt.substr(pos) : htxt.substr(pos, nl - pos);
-                    pos = (nl == std::string::npos) ? htxt.size() : (nl + 1);
-                    while (!line.empty() && line.back() == '\r') line.pop_back();
-                    while (!line.empty() && line.back() == '\\' && pos < htxt.size()) {
-                        line.pop_back();
-                        std::size_t nl2 = htxt.find('\n', pos);
-                        std::string cont = (nl2 == std::string::npos) ? htxt.substr(pos) : htxt.substr(pos, nl2 - pos);
-                        pos = (nl2 == std::string::npos) ? htxt.size() : (nl2 + 1);
-                        while (!cont.empty() && cont.back() == '\r') cont.pop_back();
-                        line += ' ';
-                        line += cont;
+                    std::string_view raw_ln = (nl == std::string_view::npos) ? htxt.substr(pos) : htxt.substr(pos, nl - pos);
+                    pos = (nl == std::string_view::npos) ? htxt.size() : (nl + 1);
+                    while (!raw_ln.empty() && raw_ln.back() == '\r') raw_ln.remove_suffix(1);
+                    std::string_view line_sv = raw_ln;
+                    if (!raw_ln.empty() && raw_ln.back() == '\\' && pos < htxt.size()) {
+                        line_buf.assign(raw_ln.data(), raw_ln.size());
+                        while (!line_buf.empty() && line_buf.back() == '\\' && pos < htxt.size()) {
+                            line_buf.pop_back();
+                            std::size_t nl2 = htxt.find('\n', pos);
+                            std::string_view cont = (nl2 == std::string_view::npos) ? htxt.substr(pos) : htxt.substr(pos, nl2 - pos);
+                            pos = (nl2 == std::string_view::npos) ? htxt.size() : (nl2 + 1);
+                            while (!cont.empty() && cont.back() == '\r') cont.remove_suffix(1);
+                            line_buf.push_back(' ');
+                            line_buf.append(cont.data(), cont.size());
+                        }
+                        line_sv = line_buf;
                     }
-                    // Strip comments & string/char literals from this logical line
-                    std::string sline;
-                    sline.reserve(line.size());
-                    for (std::size_t i = 0; i < line.size(); ++i) {
-                        if (in_block_comment) {
-                            if (i + 1 < line.size() && line[i] == '*' && line[i + 1] == '/') {
-                                in_block_comment = false;
-                                ++i;
+                    std::string_view sv_clean = line_sv;
+                    bool needs_strip = in_block_comment;
+                    if (!needs_strip) {
+                        for (std::size_t i = 0; i < line_sv.size(); ++i) {
+                            const char c = line_sv[i];
+                            if (c == '"' || c == '\'' || (c == '/' && i + 1 < line_sv.size() && (line_sv[i + 1] == '/' || line_sv[i + 1] == '*'))) {
+                                needs_strip = true;
+                                break;
                             }
-                            sline.push_back(' ');
-                            continue;
                         }
-                        if (i + 1 < line.size() && line[i] == '/' && line[i + 1] == '/') break;
-                        if (i + 1 < line.size() && line[i] == '/' && line[i + 1] == '*') {
-                            in_block_comment = true;
-                            ++i;
-                            sline.push_back(' ');
-                            continue;
-                        }
-                        if (line[i] == '"' || line[i] == '\'') {
-                            const char q = line[i];
-                            sline.push_back(' ');
-                            ++i;
-                            while (i < line.size() && line[i] != q) {
-                                if (line[i] == '\\' && i + 1 < line.size()) ++i;
-                                ++i;
+                    }
+                    if (needs_strip) {
+                        sline.clear();
+                        for (std::size_t i = 0; i < line_sv.size(); ++i) {
+                            if (in_block_comment) {
+                                if (i + 1 < line_sv.size() && line_sv[i] == '*' && line_sv[i + 1] == '/') {
+                                    in_block_comment = false;
+                                    ++i;
+                                }
+                                sline.push_back(' ');
+                                continue;
                             }
-                            continue;
+                            if (i + 1 < line_sv.size() && line_sv[i] == '/' && line_sv[i + 1] == '/') break;
+                            if (i + 1 < line_sv.size() && line_sv[i] == '/' && line_sv[i + 1] == '*') {
+                                in_block_comment = true;
+                                ++i;
+                                sline.push_back(' ');
+                                continue;
+                            }
+                            if (line_sv[i] == '"' || line_sv[i] == '\'') {
+                                const char q = line_sv[i];
+                                sline.push_back(' ');
+                                ++i;
+                                while (i < line_sv.size() && line_sv[i] != q) {
+                                    if (line_sv[i] == '\\' && i + 1 < line_sv.size()) ++i;
+                                    ++i;
+                                }
+                                continue;
+                            }
+                            sline.push_back(line_sv[i]);
                         }
-                        sline.push_back(line[i]);
+                        sv_clean = sline;
                     }
                     std::size_t ls = 0;
-                    while (ls < sline.size() && std::isspace(static_cast<unsigned char>(sline[ls]))) ++ls;
-                    std::string_view tv(sline.data() + ls, sline.size() - ls);
+                    while (ls < sv_clean.size() && std::isspace(static_cast<unsigned char>(sv_clean[ls]))) ++ls;
+                    std::string_view tv = sv_clean.substr(ls);
                     if (!tv.empty() && tv[0] == '#') {
                         std::size_t ks = 1;
                         while (ks < tv.size() && std::isspace(static_cast<unsigned char>(tv[ks]))) ++ks;
@@ -1789,19 +1909,18 @@ int main(int argc, char** argv) {
                             std::size_t me = ms;
                             while (me < directive.size() && is_idc(static_cast<unsigned char>(directive[me]))) ++me;
                             if (me > ms && (me >= directive.size() || directive[me] != '(')) {
-                                c_macros.emplace(directive.substr(ms, me - ms));
+                                hout.macro_ops.emplace_back(true, std::string(directive.substr(ms, me - ms)));
                             }
                         } else if (directive.starts_with("undef ")) {
                             std::size_t ms = 6;
                             while (ms < directive.size() && std::isspace(static_cast<unsigned char>(directive[ms]))) ++ms;
                             std::size_t me = ms;
                             while (me < directive.size() && is_idc(static_cast<unsigned char>(directive[me]))) ++me;
-                            if (me > ms) c_macros.erase(std::string(directive.substr(ms, me - ms)));
+                            if (me > ms) hout.macro_ops.emplace_back(false, std::string(directive.substr(ms, me - ms)));
                         }
                         continue;
                     }
                     if (dead_pp > 0) continue;
-                    // Check top-level `constexpr` integer constant lines (e.g. AppleSDK_c_types.hpp)
                     if ((tv.starts_with("inline constexpr ") || tv.starts_with("static constexpr ") || tv.starts_with("constexpr ")) &&
                         tv.contains('=') && tv.contains(';') && !tv.contains('*') && !tv.contains("NSString") &&
                         !tv.contains("::ftlc_objc::id") && !tv.contains("double") && !tv.contains("float") &&
@@ -1814,13 +1933,15 @@ int main(int argc, char** argv) {
                         std::size_t ns = ne;
                         while (ns > 0 && is_idc(static_cast<unsigned char>(tv[ns - 1]))) --ns;
                         if (ne > ns && std::isalpha(static_cast<unsigned char>(tv[ns]))) {
-                            c_int_syms.emplace(tv.substr(ns, ne - ns));
+                            hout.syms.emplace_back(tv.substr(ns, ne - ns));
                         }
                     }
-                    clean += sline;
-                    clean.push_back('\n');
+                    if (may_have_enums) {
+                        clean.append(sv_clean.data(), sv_clean.size());
+                        clean.push_back('\n');
+                    }
                 }
-                // Scan top-level (brace_depth == 0) non-scoped enum / NS_ENUM / NS_OPTIONS / CF_ENUM / CF_OPTIONS blocks
+                if (!may_have_enums) return;
                 int bdepth = 0;
                 std::size_t i = 0;
                 while (i < clean.size()) {
@@ -1879,7 +2000,7 @@ int main(int argc, char** argv) {
                                         std::size_t ie = 0;
                                         while (ie < item.size() && is_idc(static_cast<unsigned char>(item[ie]))) ++ie;
                                         if (ie > 0 && (std::isalpha(static_cast<unsigned char>(item[0])) || item[0] == '_')) {
-                                            c_int_syms.emplace(item.substr(0, ie));
+                                            hout.syms.emplace_back(item.substr(0, ie));
                                         }
                                     }
                                     i = p;
@@ -1893,19 +2014,37 @@ int main(int argc, char** argv) {
                 }
             };
             {
-                std::string cocoa_txt;
-                std::filesystem::path exe_root = std::filesystem::path(argv[0]).parent_path().parent_path();
-                std::filesystem::path cocoa_p = exe_root / "include" / "fw" / "Cocoa.hpp";
-                if (!std::filesystem::exists(cocoa_p)) cocoa_p = std::filesystem::path("include/fw/Cocoa.hpp");
-                if (std::filesystem::exists(cocoa_p)) read_file(cocoa_p.string().c_str(), cocoa_txt);
-                harvest_c_int_enums(cocoa_txt);
-                if (sdk_dir && sdk_dir[0]) {
-                    std::string sdk_ct_txt;
-                    if (read_file((std::string(sdk_dir) + "/AppleSDK_c_types.hpp").c_str(), sdk_ct_txt)) {
-                        harvest_c_int_enums(sdk_ct_txt);
+                HarvestOut houts[3];
+                std::thread t0([&]() {
+                    std::string cocoa_txt;
+                    std::filesystem::path exe_root = std::filesystem::path(argv[0]).parent_path().parent_path();
+                    std::filesystem::path cocoa_p = exe_root / "include" / "fw" / "Cocoa.hpp";
+                    if (!std::filesystem::exists(cocoa_p)) cocoa_p = std::filesystem::path("include/fw/Cocoa.hpp");
+                    if (std::filesystem::exists(cocoa_p)) read_file(cocoa_p.string().c_str(), cocoa_txt);
+                    harvest_c_int_enums(cocoa_txt, houts[0]);
+                });
+                std::thread t1([&]() {
+                    if (sdk_dir && sdk_dir[0]) {
+                        std::string sdk_ct_txt;
+                        if (read_file((std::string(sdk_dir) + "/AppleSDK_c_types.hpp").c_str(), sdk_ct_txt)) {
+                            harvest_c_int_enums(sdk_ct_txt, houts[1]);
+                        }
+                    }
+                });
+                harvest_c_int_enums(bridging_txt, houts[2]);
+                t0.join();
+                t1.join();
+                std::unordered_set<std::string> c_int_syms;
+                std::unordered_set<std::string> c_macros;
+                c_int_syms.reserve(houts[0].syms.size() + houts[1].syms.size() + houts[2].syms.size() + 64);
+                c_macros.reserve(houts[0].macro_ops.size() + houts[1].macro_ops.size() + houts[2].macro_ops.size() + 64);
+                for (int k = 0; k < 3; ++k) {
+                    for (auto& s : houts[k].syms) c_int_syms.insert(std::move(s));
+                    for (auto& [is_def, m] : houts[k].macro_ops) {
+                        if (is_def) c_macros.insert(std::move(m));
+                        else c_macros.erase(m);
                     }
                 }
-                harvest_c_int_enums(bridging_txt);
                 opts.c_global_int_enums.assign(c_int_syms.begin(), c_int_syms.end());
                 std::sort(opts.c_global_int_enums.begin(), opts.c_global_int_enums.end());
                 opts.c_defined_macros.assign(c_macros.begin(), c_macros.end());
