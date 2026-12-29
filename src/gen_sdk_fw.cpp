@@ -3,13 +3,18 @@
 //   2. <out_dir>/sdk_selectors.txt  (selector -> normalized C++ return type)
 //   3. <out_dir>/AppleSDK_gen.hpp   (all class aliases, enums/constants, extern data & function shims)
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -17,10 +22,29 @@
 namespace fs = std::filesystem;
 
 static std::string read_all(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return {};
+    struct stat st {};
+    std::string out;
+    if (fstat(fileno(f), &st) == 0 && st.st_size >= 0) {
+        out.resize(static_cast<std::size_t>(st.st_size));
+        if (st.st_size > 0) {
+            out.resize(std::fread(out.data(), 1, static_cast<std::size_t>(st.st_size), f));
+        }
+        std::fclose(f);
+        return out;
+    }
+    char buf[8192];
+    while (const std::size_t n = std::fread(buf, 1, sizeof(buf), f)) out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+
+static void write_all(const fs::path& p, const std::string& data) {
+    FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) return;
+    if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
 }
 
 static std::string strip_comments(const std::string& src) {
@@ -61,6 +85,7 @@ static std::string trim(std::string_view s) {
 
 static std::string compact(std::string_view s) {
     std::string out;
+    out.reserve(s.size());
     for (char c : s) if (!std::isspace(static_cast<unsigned char>(c))) out += c;
     return out;
 }
@@ -129,6 +154,7 @@ static std::string normalize_ret_type(std::string_view raw_in,
                                       const std::unordered_set<std::string>* string_typedefs = nullptr) {
     // Strip Obj-C qualifiers and generics
     std::string cleaned;
+    cleaned.reserve(raw_in.size());
     std::size_t i = 0;
     while (i < raw_in.size()) {
         if (raw_in[i] == '<') {
@@ -247,17 +273,42 @@ int main(int argc, char** argv) {
         "ColorSync"
     };
 
+    unsigned nt = std::thread::hardware_concurrency();
+    if (nt == 0) nt = 8;
+
+    std::vector<std::vector<fs::path>> fw_hdrs(sys_fws.size());
+    {
+        std::atomic<std::size_t> fnext{0};
+        const unsigned fnt = std::min<unsigned>(nt, static_cast<unsigned>(sys_fws.size()));
+        std::vector<std::thread> fpool;
+        fpool.reserve(fnt);
+        for (unsigned t = 0; t < fnt; ++t) {
+            fpool.emplace_back([&]() {
+                while (true) {
+                    const std::size_t fi = fnext.fetch_add(1, std::memory_order_relaxed);
+                    if (fi >= sys_fws.size()) break;
+                    fs::path base = sdk / "System/Library/Frameworks" / (sys_fws[fi] + ".framework");
+                    std::error_code ec;
+                    if (!fs::exists(base, ec)) continue;
+                    auto& dst = fw_hdrs[fi];
+                    for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, ec);
+                         !ec && it != fs::recursive_directory_iterator(); ++it) {
+                        if (it->is_regular_file(ec) && it->path().extension() == ".h") {
+                            dst.push_back(it->path());
+                        }
+                    }
+                    std::sort(dst.begin(), dst.end());
+                }
+            });
+        }
+        for (auto& th : fpool) th.join();
+    }
+
     std::vector<std::pair<fs::path, bool>> header_files;
     for (std::size_t fi = 0; fi < sys_fws.size(); ++fi) {
-        const auto& fw = sys_fws[fi];
         const bool is_core = (fi < 2);  // Foundation, AppKit take priority for global selector return types
-        fs::path base = sdk / "System/Library/Frameworks" / (fw + ".framework");
-        if (!fs::exists(base)) continue;
-        for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied);
-             it != fs::recursive_directory_iterator(); ++it) {
-            if (it->is_regular_file() && it->path().extension() == ".h") {
-                header_files.emplace_back(it->path(), is_core);
-            }
+        for (auto& hp : fw_hdrs[fi]) {
+            header_files.emplace_back(std::move(hp), is_core);
         }
     }
     // Also auto-discover embedded *.framework/Headers directories under project_root
@@ -379,315 +430,447 @@ int main(int argc, char** argv) {
         }
     };
 
-    std::vector<std::string> stripped_srcs;
-    stripped_srcs.reserve(header_files.size());
-    for (const auto& [hf, _] : header_files) {
-        stripped_srcs.push_back(strip_comments(read_all(hf)));
-    }
-
-    // Pass 0: discover `typedef NSString * SomeExtensibleStringEnum` and `SWIFT_CLASS_NAMED`/`SWIFT_PROTOCOL_NAMED`
-    std::unordered_map<std::string, std::string> swift_named_to_objc;
-    for (std::size_t si_idx = 0; si_idx < stripped_srcs.size(); ++si_idx) {
-        const std::string& src = stripped_srcs[si_idx];
-        for (const char* skw : {"SWIFT_CLASS_NAMED(\"", "SWIFT_PROTOCOL_NAMED(\""}) {
-            const std::size_t slen = std::strlen(skw);
-            std::size_t sp = 0;
-            while ((sp = src.find(skw, sp)) != std::string::npos) {
-                sp += slen;
-                std::size_t eq = src.find('"', sp);
-                if (eq == std::string::npos || eq <= sp) break;
-                std::string sn = src.substr(sp, eq - sp);
-                if (auto dot = sn.rfind('.'); dot != std::string::npos) sn = sn.substr(dot + 1);
-                bool valid = !sn.empty() && is_id_start(static_cast<unsigned char>(sn[0]));
-                for (char ch : sn) if (!is_id_cont(static_cast<unsigned char>(ch))) { valid = false; break; }
-                if (valid) {
-                    if (skw[6] == 'P') protocols.insert(sn);
-                    else {
-                        classes.insert(sn);
-                        // Capture following `@interface ObjcName` so SwiftName inherits its superclass & members
-                        auto at_if = src.find("@interface", eq);
-                        if (at_if != std::string::npos && at_if - eq < 160) {
-                            std::size_t ip = at_if + 10;
-                            while (ip < src.size() && std::isspace(static_cast<unsigned char>(src[ip]))) ++ip;
-                            std::size_t ie = ip;
-                            while (ie < src.size() && is_id_cont(static_cast<unsigned char>(src[ie]))) ++ie;
-                            if (ie > ip) {
-                                std::string objc_n = src.substr(ip, ie - ip);
-                                if (objc_n != sn) swift_named_to_objc[sn] = objc_n;
-                            }
-                        }
-                    }
-                }
-                sp = eq + 1;
-            }
-        }
-        const bool is_core_fw = header_files[si_idx].second;
-        std::size_t n = src.size();
-        for (std::size_t pos = 0; pos < n; ) {
-            std::size_t td = src.find("typedef", pos);
-            if (td == std::string::npos) break;
-            pos = td + 7;
-            if (td > 0 && is_id_cont(static_cast<unsigned char>(src[td - 1]))) continue;
-            if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
-            while (pos < n && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
-            if (src.compare(pos, 8, "NSString") == 0) {
-                std::size_t semi = src.find(';', pos);
-                if (semi != std::string::npos && semi - pos < 160) {
-                    std::string tail = trim(std::string_view(src).substr(pos + 8, semi - (pos + 8)));
-                    if (!tail.empty() && tail[0] == '*') {
-                        std::size_t p2 = 1;
-                        while (p2 < tail.size() && std::isspace(static_cast<unsigned char>(tail[p2]))) ++p2;
-                        std::size_t ne = p2;
-                        while (ne < tail.size() && is_id_cont(static_cast<unsigned char>(tail[ne]))) ++ne;
-                        if (ne > p2) {
-                            std::string tname = tail.substr(p2, ne - p2);
-                            if (!is_cpp_keyword(tname) && tname.size() > 3) string_typedefs.insert(tname);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (std::size_t si_idx = 0; si_idx < stripped_srcs.size(); ++si_idx) {
-        const std::string& src = stripped_srcs[si_idx];
-        const bool is_core_fw = header_files[si_idx].second;
-        std::size_t n = src.size();
-
-        // 1. Scan @interface / @protocol / @class
-        for (std::size_t pos = 0; pos < n; ) {
-            std::size_t at = src.find('@', pos);
-            if (at == std::string::npos) break;
-            pos = at + 1;
-            std::size_t ks = pos;
-            while (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) ++pos;
-            std::string_view kw = std::string_view(src).substr(ks, pos - ks);
-            if (kw == "interface" || kw == "protocol") {
-                while (pos < n && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
-                std::size_t ns = pos;
-                while (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) ++pos;
-                std::string cur_cls;
-                if (pos > ns) {
-                    cur_cls = src.substr(ns, pos - ns);
-                    if (kw == "interface") {
-                        classes.insert(cur_cls);
-                        // Capture `: SuperClass` if present (ignoring generic `<...>`)
-                        std::size_t sp = pos;
-                        while (sp < n && std::isspace(static_cast<unsigned char>(src[sp]))) ++sp;
-                        if (sp < n && src[sp] == '<') {
-                            int ad = 1; ++sp;
-                            while (sp < n && ad > 0) { if (src[sp] == '<') ++ad; else if (src[sp] == '>') --ad; ++sp; }
-                            while (sp < n && std::isspace(static_cast<unsigned char>(src[sp]))) ++sp;
-                        }
-                        if (sp < n && src[sp] == ':') {
-                            ++sp;
-                            while (sp < n && std::isspace(static_cast<unsigned char>(src[sp]))) ++sp;
-                            std::size_t ss = sp;
-                            while (sp < n && is_id_cont(static_cast<unsigned char>(src[sp]))) ++sp;
-                            if (sp > ss) class_super_map.try_emplace(cur_cls, src.substr(ss, sp - ss));
-                        }
-                    }
-                    else protocols.insert(cur_cls);
-                }
-                // Check if forward `@protocol A, B;`
-                std::size_t p2 = pos;
-                while (p2 < n && std::isspace(static_cast<unsigned char>(src[p2]))) ++p2;
-                if (kw == "protocol" && p2 < n && (src[p2] == ';' || src[p2] == ',')) continue;
-                std::size_t endp = src.find("@end", pos);
-                if (endp == std::string::npos) continue;
-
-                // Scan methods & @property inside block
-                std::size_t p = pos;
-                while (p < endp) {
-                    while (p < endp && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
-                    if (p >= endp) break;
-                    if (src.compare(p, 9, "@property") == 0) {
-                        p += 9;
-                        std::string getter_override;
-                        bool prop_ro = false;
-                        bool prop_cls = false;
-                        while (p < endp && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
-                        if (p < endp && src[p] == '(') {
-                            std::size_t ao = p++;
-                            int d = 1;
-                            while (p < endp && d > 0) {
-                                if (src[p] == '(') ++d;
-                                else if (src[p] == ')') --d;
-                                ++p;
-                            }
-                            std::string attrs = src.substr(ao + 1, (p - 1) - ao - 1);
-                            if (attrs.contains("readonly")) prop_ro = true;
-                            if (attrs.contains("class")) prop_cls = true;
-                            if (auto gp = attrs.find("getter="); gp != std::string::npos) {
-                                std::size_t gs = gp + 7;
-                                while (gs < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[gs]))) ++gs;
-                                std::size_t ge = gs;
-                                while (ge < attrs.size() && is_id_cont(static_cast<unsigned char>(attrs[ge]))) ++ge;
-                                if (ge > gs) getter_override = attrs.substr(gs, ge - gs);
-                            }
-                        }
-                        std::size_t semi = src.find(';', p);
-                        if (semi == std::string::npos || semi > endp) break;
-                        std::string decl = trim(std::string_view(src).substr(p, semi - p));
-                        // Strip availability / swift / memory-attribute macros at end
-                        for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_SWIFT", "MAC_OS", "__attribute__", "CF_SWIFT",
-                                                "NS_RETURNS_INNER_POINTER", "NS_RETURNS_RETAINED", "NS_AUTOMATED_REFCOUNT_UNAVAILABLE",
-                                                "NS_CLASS_AVAILABLE", "NS_UNAVAILABLE", "_NS_", "CF_RETURNS_", "AVF_", "WK_", "MTL_", "CA_", "SWIFT_"}) {
-                            if (auto mp = decl.find(mac); mp != std::string::npos) {
-                                decl = trim(std::string_view(decl).substr(0, mp));
-                            }
-                        }
-                        // Strip any remaining trailing ALL_CAPS_MACRO annotation tokens (e.g. `AVF_DEPLOYING_TO_...`)
-                        while (!decl.empty()) {
-                            std::size_t ei2 = decl.size();
-                            while (ei2 > 0 && std::isspace(static_cast<unsigned char>(decl[ei2 - 1]))) --ei2;
-                            std::size_t si2 = ei2;
-                            while (si2 > 0 && is_id_cont(static_cast<unsigned char>(decl[si2 - 1]))) --si2;
-                            if (si2 == 0 || si2 == ei2) break;
-                            std::string_view last_tok = std::string_view(decl).substr(si2, ei2 - si2);
-                            bool all_caps_macro = last_tok.size() >= 4 && last_tok.contains('_');
-                            for (char ch : last_tok) {
-                                if (!(std::isupper(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)) || ch == '_')) {
-                                    all_caps_macro = false;
-                                    break;
-                                }
-                            }
-                            if (!all_caps_macro) break;
-                            decl = trim(std::string_view(decl).substr(0, si2));
-                        }
-                        if (!decl.contains('(')) {
-                            std::size_t ei = decl.size();
-                            while (ei > 0 && std::isspace(static_cast<unsigned char>(decl[ei - 1]))) --ei;
-                            std::size_t si = ei;
-                            while (si > 0 && is_id_cont(static_cast<unsigned char>(decl[si - 1]))) --si;
-                            if (si < ei) {
-                                std::string pname = decl.substr(si, ei - si);
-                                std::string_view raw_pt = std::string_view(decl).substr(0, si);
-                                std::string ptype = normalize_ret_type(raw_pt, &string_typedefs);
-                                std::string gsel = getter_override.empty() ? pname : getter_override;
-                                record_sel(cur_cls, gsel, ptype, is_core_fw);
-                                std::string rcls = extract_ret_class(raw_pt);
-                                if (!rcls.empty()) {
-                                    if (!cur_cls.empty()) class_selector_ret_cls[cur_cls][gsel] = rcls;
-                                    if (is_core_fw || !selector_ret_cls.contains(gsel)) selector_ret_cls[gsel] = rcls;
-                                }
-                                if (!cur_cls.empty() && pname != "raw") {
-                                    sdk_class_props[cur_cls].push_back(SdkPropRec{
-                                        pname, gsel, rcls.empty() ? ptype : (rcls + "*"), prop_ro, prop_cls
-                                    });
-                                }
-                                std::string setter = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])))) + pname.substr(1) + ":";
-                                record_sel(cur_cls, setter, "void", is_core_fw);
-                            }
-                        }
-                        p = semi + 1;
-                        continue;
-                    }
-                    if ((src[p] == '-' || src[p] == '+') && p + 1 < endp) {
-                        const bool is_cls_m = (src[p] == '+');
-                        std::size_t q = p + 1;
-                        while (q < endp && std::isspace(static_cast<unsigned char>(src[q]))) ++q;
-                        if (q < endp && src[q] == '(') {
-                            std::size_t ro = q++;
-                            int d = 1;
-                            while (q < endp && d > 0) {
-                                if (src[q] == '(') ++d;
-                                else if (src[q] == ')') --d;
-                                ++q;
-                            }
-                            std::string_view raw_rt = std::string_view(src).substr(ro + 1, (q - 1) - ro - 1);
-                            std::string rty = normalize_ret_type(raw_rt, &string_typedefs);
-                            std::string rcls = extract_ret_class(raw_rt);
-                            std::size_t semi = src.find(';', q);
-                            if (semi == std::string::npos || semi > endp) break;
-                            // Parse selector parts
-                            std::string sel;
-                            int nargs = 0;
-                            std::size_t cur = q;
-                            while (cur < semi) {
-                                while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
-                                if (cur >= semi) break;
-                                if (is_id_start(static_cast<unsigned char>(src[cur]))) {
-                                    std::size_t is = cur;
-                                    while (cur < semi && is_id_cont(static_cast<unsigned char>(src[cur]))) ++cur;
-                                    std::string part = src.substr(is, cur - is);
-                                    while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
-                                    if (cur < semi && src[cur] == ':') {
-                                        sel += part + ":";
-                                        ++nargs;
-                                        ++cur;
-                                        while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
-                                        if (cur < semi && src[cur] == '(') {
-                                            int pd = 1; ++cur;
-                                            while (cur < semi && pd > 0) {
-                                                if (src[cur] == '(') ++pd;
-                                                else if (src[cur] == ')') --pd;
-                                                ++cur;
-                                            }
+    std::vector<std::string> stripped_srcs(header_files.size());
+    struct Pass0Slot {
+        std::vector<std::string> classes;
+        std::vector<std::string> protocols;
+        std::vector<std::pair<std::string, std::string>> swift_named;
+        std::vector<std::string> str_typedefs;
+    };
+    std::vector<Pass0Slot> p0_slots(header_files.size());
+    if (!header_files.empty()) {
+        std::atomic<std::size_t> hnext{0};
+        const unsigned hnt = std::min<unsigned>(nt, static_cast<unsigned>(header_files.size()));
+        std::vector<std::thread> hpool;
+        hpool.reserve(hnt);
+        for (unsigned t = 0; t < hnt; ++t) {
+            hpool.emplace_back([&]() {
+                while (true) {
+                    const std::size_t si_idx = hnext.fetch_add(1, std::memory_order_relaxed);
+                    if (si_idx >= header_files.size()) break;
+                    stripped_srcs[si_idx] = strip_comments(read_all(header_files[si_idx].first));
+                    const std::string& src = stripped_srcs[si_idx];
+                    auto& dst = p0_slots[si_idx];
+                    for (const char* skw : {"SWIFT_CLASS_NAMED(\"", "SWIFT_PROTOCOL_NAMED(\""}) {
+                        const std::size_t slen = std::strlen(skw);
+                        std::size_t sp = 0;
+                        while ((sp = src.find(skw, sp)) != std::string::npos) {
+                            sp += slen;
+                            std::size_t eq = src.find('"', sp);
+                            if (eq == std::string::npos || eq <= sp) break;
+                            std::string sn = src.substr(sp, eq - sp);
+                            if (auto dot = sn.rfind('.'); dot != std::string::npos) sn = sn.substr(dot + 1);
+                            bool valid = !sn.empty() && is_id_start(static_cast<unsigned char>(sn[0]));
+                            for (char ch : sn) if (!is_id_cont(static_cast<unsigned char>(ch))) { valid = false; break; }
+                            if (valid) {
+                                if (skw[6] == 'P') dst.protocols.push_back(std::move(sn));
+                                else {
+                                    auto at_if = src.find("@interface", eq);
+                                    if (at_if != std::string::npos && at_if - eq < 160) {
+                                        std::size_t ip = at_if + 10;
+                                        while (ip < src.size() && std::isspace(static_cast<unsigned char>(src[ip]))) ++ip;
+                                        std::size_t ie = ip;
+                                        while (ie < src.size() && is_id_cont(static_cast<unsigned char>(src[ie]))) ++ie;
+                                        if (ie > ip) {
+                                            std::string objc_n = src.substr(ip, ie - ip);
+                                            if (objc_n != sn) dst.swift_named.emplace_back(sn, std::move(objc_n));
                                         }
-                                        while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
-                                        while (cur < semi && is_id_cont(static_cast<unsigned char>(src[cur]))) ++cur;
-                                    } else if (sel.empty()) {
-                                        sel = part;
-                                        break;
-                                    } else {
-                                        break;
+                                    }
+                                    dst.classes.push_back(std::move(sn));
+                                }
+                            }
+                            sp = eq + 1;
+                        }
+                    }
+                    const std::size_t n = src.size();
+                    for (std::size_t pos = 0; pos < n; ) {
+                        std::size_t td = src.find("typedef", pos);
+                        if (td == std::string::npos) break;
+                        pos = td + 7;
+                        if (td > 0 && is_id_cont(static_cast<unsigned char>(src[td - 1]))) continue;
+                        if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
+                        while (pos < n && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
+                        if (src.compare(pos, 8, "NSString") == 0) {
+                            std::size_t semi = src.find(';', pos);
+                            if (semi != std::string::npos && semi - pos < 160) {
+                                std::string tail = trim(std::string_view(src).substr(pos + 8, semi - (pos + 8)));
+                                if (!tail.empty() && tail[0] == '*') {
+                                    std::size_t p2 = 1;
+                                    while (p2 < tail.size() && std::isspace(static_cast<unsigned char>(tail[p2]))) ++p2;
+                                    std::size_t ne = p2;
+                                    while (ne < tail.size() && is_id_cont(static_cast<unsigned char>(tail[ne]))) ++ne;
+                                    if (ne > p2) {
+                                        std::string tname = tail.substr(p2, ne - p2);
+                                        if (!is_cpp_keyword(tname) && tname.size() > 3) dst.str_typedefs.push_back(std::move(tname));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : hpool) th.join();
+    }
+    std::unordered_map<std::string, std::string> swift_named_to_objc;
+    for (auto& sl : p0_slots) {
+        for (auto& c : sl.classes) classes.insert(std::move(c));
+        for (auto& p : sl.protocols) protocols.insert(std::move(p));
+        for (auto& [sn, on] : sl.swift_named) swift_named_to_objc[sn] = std::move(on);
+        for (auto& st : sl.str_typedefs) string_typedefs.insert(std::move(st));
+    }
+    p0_slots.clear();
+
+    struct Pass1Slot {
+        std::vector<std::string> classes;
+        std::vector<std::string> protocols;
+        std::vector<std::pair<std::string, std::string>> class_super;
+        std::vector<std::tuple<std::string, std::string, std::string>> sels;
+        std::vector<std::tuple<std::string, std::string, std::string>> ret_cls;
+        std::vector<std::pair<std::string, SdkPropRec>> props;
+        std::vector<std::pair<std::string, SdkMethodRec>> methods;
+        std::vector<std::pair<std::string, std::string>> enum_types;
+        std::vector<std::pair<std::string, std::string>> sdk_enum_members;
+        std::vector<std::pair<std::string, std::string>> enum_defs;
+        std::vector<std::pair<std::string, std::string>> deferred_aliases;
+        std::vector<std::string> str_typedefs;
+        std::vector<std::pair<std::string, std::string>> anon_enum_defs;
+        std::vector<std::string> extern_ids;
+        std::vector<std::string> extern_blocks;
+    };
+    std::vector<Pass1Slot> p1_slots(stripped_srcs.size());
+    if (!stripped_srcs.empty()) {
+        std::atomic<std::size_t> p1next{0};
+        const unsigned p1nt = std::min<unsigned>(nt, static_cast<unsigned>(stripped_srcs.size()));
+        std::vector<std::thread> p1pool;
+        p1pool.reserve(p1nt);
+        for (unsigned t = 0; t < p1nt; ++t) {
+            p1pool.emplace_back([&]() {
+                while (true) {
+                    const std::size_t si_idx = p1next.fetch_add(1, std::memory_order_relaxed);
+                    if (si_idx >= stripped_srcs.size()) break;
+                    const std::string& src = stripped_srcs[si_idx];
+                    auto& dst = p1_slots[si_idx];
+                    const std::size_t n = src.size();
+
+                    // 1. Scan @interface / @protocol / @class
+                    for (std::size_t pos = 0; pos < n; ) {
+                        std::size_t at = src.find('@', pos);
+                        if (at == std::string::npos) break;
+                        pos = at + 1;
+                        std::size_t ks = pos;
+                        while (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) ++pos;
+                        std::string_view kw = std::string_view(src).substr(ks, pos - ks);
+                        if (kw == "interface" || kw == "protocol") {
+                            while (pos < n && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
+                            std::size_t ns = pos;
+                            while (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) ++pos;
+                            std::string cur_cls;
+                            if (pos > ns) {
+                                cur_cls = src.substr(ns, pos - ns);
+                                if (kw == "interface") {
+                                    dst.classes.push_back(cur_cls);
+                                    std::size_t sp = pos;
+                                    while (sp < n && std::isspace(static_cast<unsigned char>(src[sp]))) ++sp;
+                                    if (sp < n && src[sp] == '<') {
+                                        int ad = 1; ++sp;
+                                        while (sp < n && ad > 0) { if (src[sp] == '<') ++ad; else if (src[sp] == '>') --ad; ++sp; }
+                                        while (sp < n && std::isspace(static_cast<unsigned char>(src[sp]))) ++sp;
+                                    }
+                                    if (sp < n && src[sp] == ':') {
+                                        ++sp;
+                                        while (sp < n && std::isspace(static_cast<unsigned char>(src[sp]))) ++sp;
+                                        std::size_t ss = sp;
+                                        while (sp < n && is_id_cont(static_cast<unsigned char>(src[sp]))) ++sp;
+                                        if (sp > ss) dst.class_super.emplace_back(cur_cls, src.substr(ss, sp - ss));
                                     }
                                 } else {
-                                    break;
+                                    dst.protocols.push_back(cur_cls);
                                 }
                             }
-                            record_sel(cur_cls, sel, rty, is_core_fw);
-                            if (!cur_cls.empty() && !sel.empty()) {
-                                std::string rt_out = (trim(raw_rt) == "instancetype") ? (cur_cls + "*")
-                                                   : (rcls.empty() ? rty : (rcls + "*"));
-                                sdk_class_methods[cur_cls].push_back(SdkMethodRec{is_cls_m, sel, rt_out, nargs});
+                            std::size_t p2 = pos;
+                            while (p2 < n && std::isspace(static_cast<unsigned char>(src[p2]))) ++p2;
+                            if (kw == "protocol" && p2 < n && (src[p2] == ';' || src[p2] == ',')) continue;
+                            std::size_t endp = src.find("@end", pos);
+                            if (endp == std::string::npos) continue;
+
+                            std::size_t p = pos;
+                            while (p < endp) {
+                                while (p < endp && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+                                if (p >= endp) break;
+                                if (src.compare(p, 9, "@property") == 0) {
+                                    p += 9;
+                                    std::string getter_override;
+                                    bool prop_ro = false;
+                                    bool prop_cls = false;
+                                    while (p < endp && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+                                    if (p < endp && src[p] == '(') {
+                                        std::size_t ao = p++;
+                                        int d = 1;
+                                        while (p < endp && d > 0) {
+                                            if (src[p] == '(') ++d;
+                                            else if (src[p] == ')') --d;
+                                            ++p;
+                                        }
+                                        std::string attrs = src.substr(ao + 1, (p - 1) - ao - 1);
+                                        if (attrs.contains("readonly")) prop_ro = true;
+                                        if (attrs.contains("class")) prop_cls = true;
+                                        if (auto gp = attrs.find("getter="); gp != std::string::npos) {
+                                            std::size_t gs = gp + 7;
+                                            while (gs < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[gs]))) ++gs;
+                                            std::size_t ge = gs;
+                                            while (ge < attrs.size() && is_id_cont(static_cast<unsigned char>(attrs[ge]))) ++ge;
+                                            if (ge > gs) getter_override = attrs.substr(gs, ge - gs);
+                                        }
+                                    }
+                                    std::size_t semi = src.find(';', p);
+                                    if (semi == std::string::npos || semi > endp) break;
+                                    std::string decl = trim(std::string_view(src).substr(p, semi - p));
+                                    for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_SWIFT", "MAC_OS", "__attribute__", "CF_SWIFT",
+                                                            "NS_RETURNS_INNER_POINTER", "NS_RETURNS_RETAINED", "NS_AUTOMATED_REFCOUNT_UNAVAILABLE",
+                                                            "NS_CLASS_AVAILABLE", "NS_UNAVAILABLE", "_NS_", "CF_RETURNS_", "AVF_", "WK_", "MTL_", "CA_", "SWIFT_"}) {
+                                        if (auto mp = decl.find(mac); mp != std::string::npos) {
+                                            decl = trim(std::string_view(decl).substr(0, mp));
+                                        }
+                                    }
+                                    while (!decl.empty()) {
+                                        std::size_t ei2 = decl.size();
+                                        while (ei2 > 0 && std::isspace(static_cast<unsigned char>(decl[ei2 - 1]))) --ei2;
+                                        std::size_t si2 = ei2;
+                                        while (si2 > 0 && is_id_cont(static_cast<unsigned char>(decl[si2 - 1]))) --si2;
+                                        if (si2 == 0 || si2 == ei2) break;
+                                        std::string_view last_tok = std::string_view(decl).substr(si2, ei2 - si2);
+                                        bool all_caps_macro = last_tok.size() >= 4 && last_tok.contains('_');
+                                        for (char ch : last_tok) {
+                                            if (!(std::isupper(static_cast<unsigned char>(ch)) || std::isdigit(static_cast<unsigned char>(ch)) || ch == '_')) {
+                                                all_caps_macro = false;
+                                                break;
+                                            }
+                                        }
+                                        if (!all_caps_macro) break;
+                                        decl = trim(std::string_view(decl).substr(0, si2));
+                                    }
+                                    if (!decl.contains('(')) {
+                                        std::size_t ei = decl.size();
+                                        while (ei > 0 && std::isspace(static_cast<unsigned char>(decl[ei - 1]))) --ei;
+                                        std::size_t si = ei;
+                                        while (si > 0 && is_id_cont(static_cast<unsigned char>(decl[si - 1]))) --si;
+                                        if (si < ei) {
+                                            std::string pname = decl.substr(si, ei - si);
+                                            std::string_view raw_pt = std::string_view(decl).substr(0, si);
+                                            std::string ptype = normalize_ret_type(raw_pt, &string_typedefs);
+                                            std::string gsel = getter_override.empty() ? pname : getter_override;
+                                            dst.sels.emplace_back(cur_cls, gsel, ptype);
+                                            std::string rcls = extract_ret_class(raw_pt);
+                                            if (!rcls.empty()) dst.ret_cls.emplace_back(cur_cls, gsel, rcls);
+                                            if (!cur_cls.empty() && pname != "raw") {
+                                                dst.props.emplace_back(cur_cls, SdkPropRec{
+                                                    pname, gsel, rcls.empty() ? ptype : (rcls + "*"), prop_ro, prop_cls
+                                                });
+                                            }
+                                            std::string setter = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])))) + pname.substr(1) + ":";
+                                            dst.sels.emplace_back(cur_cls, std::move(setter), "void");
+                                        }
+                                    }
+                                    p = semi + 1;
+                                    continue;
+                                }
+                                if ((src[p] == '-' || src[p] == '+') && p + 1 < endp) {
+                                    const bool is_cls_m = (src[p] == '+');
+                                    std::size_t q = p + 1;
+                                    while (q < endp && std::isspace(static_cast<unsigned char>(src[q]))) ++q;
+                                    if (q < endp && src[q] == '(') {
+                                        std::size_t ro = q++;
+                                        int d = 1;
+                                        while (q < endp && d > 0) {
+                                            if (src[q] == '(') ++d;
+                                            else if (src[q] == ')') --d;
+                                            ++q;
+                                        }
+                                        std::string_view raw_rt = std::string_view(src).substr(ro + 1, (q - 1) - ro - 1);
+                                        std::string rty = normalize_ret_type(raw_rt, &string_typedefs);
+                                        std::string rcls = extract_ret_class(raw_rt);
+                                        std::size_t semi = src.find(';', q);
+                                        if (semi == std::string::npos || semi > endp) break;
+                                        std::string sel;
+                                        int nargs = 0;
+                                        std::size_t cur = q;
+                                        while (cur < semi) {
+                                            while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
+                                            if (cur >= semi) break;
+                                            if (is_id_start(static_cast<unsigned char>(src[cur]))) {
+                                                std::size_t is = cur;
+                                                while (cur < semi && is_id_cont(static_cast<unsigned char>(src[cur]))) ++cur;
+                                                std::string part = src.substr(is, cur - is);
+                                                while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
+                                                if (cur < semi && src[cur] == ':') {
+                                                    sel += part + ":";
+                                                    ++nargs;
+                                                    ++cur;
+                                                    while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
+                                                    if (cur < semi && src[cur] == '(') {
+                                                        int pd = 1; ++cur;
+                                                        while (cur < semi && pd > 0) {
+                                                            if (src[cur] == '(') ++pd;
+                                                            else if (src[cur] == ')') --pd;
+                                                            ++cur;
+                                                        }
+                                                    }
+                                                    while (cur < semi && std::isspace(static_cast<unsigned char>(src[cur]))) ++cur;
+                                                    while (cur < semi && is_id_cont(static_cast<unsigned char>(src[cur]))) ++cur;
+                                                } else if (sel.empty()) {
+                                                    sel = part;
+                                                    break;
+                                                } else {
+                                                    break;
+                                                }
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        dst.sels.emplace_back(cur_cls, sel, rty);
+                                        if (!cur_cls.empty() && !sel.empty()) {
+                                            std::string rt_out = (trim(raw_rt) == "instancetype") ? (cur_cls + "*")
+                                                               : (rcls.empty() ? rty : (rcls + "*"));
+                                            dst.methods.emplace_back(cur_cls, SdkMethodRec{is_cls_m, std::move(sel), std::move(rt_out), nargs});
+                                        }
+                                        p = semi + 1;
+                                        continue;
+                                    }
+                                }
+                                while (p < endp && src[p] != '\n') ++p;
                             }
-                            p = semi + 1;
+                            pos = endp + 4;
+                        }
+                    }
+
+                    // 2. Scan `typedef NS_ENUM(Type, Name) { ... };` and `typedef NS_OPTIONS(...)`
+                    for (std::size_t pos = 0; pos < n; ) {
+                        std::size_t td = src.find("typedef", pos);
+                        if (td == std::string::npos) break;
+                        pos = td + 7;
+                        if (td > 0 && is_id_cont(static_cast<unsigned char>(src[td - 1]))) continue;
+                        if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
+                        while (pos < n && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
+
+                        if (src.compare(pos, 7, "NS_ENUM") == 0 || src.compare(pos, 10, "NS_OPTIONS") == 0 ||
+                            src.compare(pos, 14, "NS_CLOSED_ENUM") == 0 || src.compare(pos, 7, "CF_ENUM") == 0 ||
+                            src.compare(pos, 10, "CF_OPTIONS") == 0 || src.compare(pos, 10, "SWIFT_ENUM") == 0) {
+                            std::size_t lp = src.find('(', pos);
+                            std::size_t rp = (lp != std::string::npos) ? src.find(')', lp) : std::string::npos;
+                            if (rp != std::string::npos && rp - lp < 120) {
+                                std::string inside = src.substr(lp + 1, rp - lp - 1);
+                                auto comma = inside.find(',');
+                                std::string cur_ename;
+                                if (comma != std::string::npos) {
+                                    std::string uty = trim(std::string_view(inside).substr(0, comma));
+                                    std::string rest = trim(std::string_view(inside).substr(comma + 1));
+                                    if (auto c2 = rest.find(','); c2 != std::string::npos) rest = trim(std::string_view(rest).substr(0, c2));
+                                    std::string ename = rest;
+                                    if (!ename.empty() && is_id_start(static_cast<unsigned char>(ename[0])) && !is_cpp_keyword(ename)) {
+                                        std::string norm_u = (uty.contains("UInteger") || uty.contains("unsigned") || uty.contains("uint") || uty.contains("OptionFlags"))
+                                                                 ? "unsigned long" : "long";
+                                        dst.enum_types.emplace_back(ename, norm_u);
+                                        cur_ename = ename;
+                                    }
+                                }
+                                std::size_t p = rp + 1;
+                                while (p < n && src[p] != '{' && src[p] != ';') ++p;
+                                if (p < n && src[p] == '{') {
+                                    std::size_t lb = p++;
+                                    int d = 1;
+                                    while (p < n && d > 0) {
+                                        if (src[p] == '{') ++d;
+                                        else if (src[p] == '}') --d;
+                                        ++p;
+                                    }
+                                    if (d == 0) {
+                                        std::string body = src.substr(lb + 1, (p - 1) - lb - 1);
+                                        std::size_t cur = 0;
+                                        long long next_val = 0;
+                                        while (cur < body.size()) {
+                                            int pd = 0;
+                                            std::size_t start = cur;
+                                            while (cur < body.size() && !(body[cur] == ',' && pd == 0)) {
+                                                if (body[cur] == '(') ++pd;
+                                                else if (body[cur] == ')') --pd;
+                                                ++cur;
+                                            }
+                                            std::string item = trim(std::string_view(body).substr(start, cur - start));
+                                            if (cur < body.size()) ++cur;
+                                            if (item.empty() || item[0] == '#') continue;
+                                            std::size_t id_e = 0;
+                                            while (id_e < item.size() && is_id_cont(static_cast<unsigned char>(item[id_e]))) ++id_e;
+                                            if (id_e == 0 || !is_id_start(static_cast<unsigned char>(item[0]))) continue;
+                                            std::string cname = item.substr(0, id_e);
+                                            if (is_cpp_keyword(cname) || cname.starts_with("_")) continue;
+                                            if (!cur_ename.empty()) dst.sdk_enum_members.emplace_back(cur_ename, cname);
+                                            std::size_t eq = item.find('=', id_e);
+                                            if (eq != std::string::npos) {
+                                                std::string val = trim(std::string_view(item).substr(eq + 1));
+                                                for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_ENUM_DEPRECATED", "NS_SWIFT", "__attribute__", "CF_SWIFT", "MAC_OS"}) {
+                                                    if (auto mp = val.find(mac); mp != std::string::npos) {
+                                                        val = trim(std::string_view(val).substr(0, mp));
+                                                    }
+                                                }
+                                                bool simple = !val.empty() && val.size() < 64;
+                                                for (char ch : val) {
+                                                    if (!(std::isdigit(static_cast<unsigned char>(ch)) ||
+                                                          (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
+                                                          ch == 'x' || ch == 'X' || ch == 'U' || ch == 'L' || ch == 'u' || ch == 'l' ||
+                                                          ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '|' ||
+                                                          ch == '&' || ch == '+' || ch == '-' || ch == '~' || ch == ' ')) {
+                                                        simple = false;
+                                                        break;
+                                                    }
+                                                }
+                                                if (simple) {
+                                                    char* ep = nullptr;
+                                                    long long parsed = std::strtoll(val.c_str(), &ep, 0);
+                                                    if (ep && *ep == '\0') next_val = parsed + 1;
+                                                    dst.enum_defs.emplace_back(std::move(cname), std::move(val));
+                                                } else if (!val.empty() && is_id_start(static_cast<unsigned char>(val[0]))) {
+                                                    bool is_ident = true;
+                                                    for (char ch : val) if (!is_id_cont(static_cast<unsigned char>(ch))) { is_ident = false; break; }
+                                                    if (is_ident) dst.deferred_aliases.emplace_back(std::move(cname), std::move(val));
+                                                }
+                                            } else {
+                                                dst.enum_defs.emplace_back(std::move(cname), std::to_string(next_val++));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             continue;
                         }
-                    }
-                    while (p < endp && src[p] != '\n') ++p;
-                }
-                pos = endp + 4;
-            }
-        }
-
-        // 2. Scan `typedef NS_ENUM(Type, Name) { ... };` and `typedef NS_OPTIONS(...)` and `typedef NSString * Name;`
-        for (std::size_t pos = 0; pos < n; ) {
-            std::size_t td = src.find("typedef", pos);
-            if (td == std::string::npos) break;
-            pos = td + 7;
-            if (td > 0 && is_id_cont(static_cast<unsigned char>(src[td - 1]))) continue;
-            if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
-            while (pos < n && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
-
-            // `typedef NS_ENUM(Underlying, Name)` / `NS_OPTIONS` / `CF_ENUM` / `CF_OPTIONS` / `NS_CLOSED_ENUM` / `SWIFT_ENUM`
-            if (src.compare(pos, 7, "NS_ENUM") == 0 || src.compare(pos, 10, "NS_OPTIONS") == 0 ||
-                src.compare(pos, 14, "NS_CLOSED_ENUM") == 0 || src.compare(pos, 7, "CF_ENUM") == 0 ||
-                src.compare(pos, 10, "CF_OPTIONS") == 0 || src.compare(pos, 10, "SWIFT_ENUM") == 0) {
-                std::size_t lp = src.find('(', pos);
-                std::size_t rp = (lp != std::string::npos) ? src.find(')', lp) : std::string::npos;
-                if (rp != std::string::npos && rp - lp < 120) {
-                    std::string inside = src.substr(lp + 1, rp - lp - 1);
-                    auto comma = inside.find(',');
-                    std::string cur_ename;
-                    if (comma != std::string::npos) {
-                        std::string uty = trim(std::string_view(inside).substr(0, comma));
-                        std::string rest = trim(std::string_view(inside).substr(comma + 1));
-                        if (auto c2 = rest.find(','); c2 != std::string::npos) rest = trim(std::string_view(rest).substr(0, c2));
-                        std::string ename = rest;
-                        if (!ename.empty() && is_id_start(static_cast<unsigned char>(ename[0])) && !is_cpp_keyword(ename)) {
-                            std::string norm_u = (uty.contains("UInteger") || uty.contains("unsigned") || uty.contains("uint") || uty.contains("OptionFlags"))
-                                                     ? "unsigned long" : "long";
-                            enum_types[ename] = norm_u;
-                            cur_ename = ename;
+                        if (src.compare(pos, 8, "NSString") == 0) {
+                            std::size_t semi = src.find(';', pos);
+                            if (semi != std::string::npos && semi - pos < 120) {
+                                std::string tail = trim(std::string_view(src).substr(pos + 8, semi - (pos + 8)));
+                                if (!tail.empty() && tail[0] == '*') {
+                                    std::size_t p2 = 1;
+                                    while (p2 < tail.size() && std::isspace(static_cast<unsigned char>(tail[p2]))) ++p2;
+                                    std::size_t ne = p2;
+                                    while (ne < tail.size() && is_id_cont(static_cast<unsigned char>(tail[ne]))) ++ne;
+                                    if (ne > p2) {
+                                        std::string tname = tail.substr(p2, ne - p2);
+                                        if (!is_cpp_keyword(tname) && tname.size() > 3) dst.str_typedefs.push_back(std::move(tname));
+                                    }
+                                }
+                            }
                         }
                     }
-                    // Also extract enumerators inside `{ ... }`
-                    std::size_t p = rp + 1;
-                    while (p < n && src[p] != '{' && src[p] != ';') ++p;
-                    if (p < n && src[p] == '{') {
+
+                    // 2b. Scan plain anonymous C `enum { ... };`
+                    for (std::size_t pos = 0; pos < n; ) {
+                        std::size_t ep = src.find("enum", pos);
+                        if (ep == std::string::npos) break;
+                        pos = ep + 4;
+                        if (ep > 0 && is_id_cont(static_cast<unsigned char>(src[ep - 1]))) continue;
+                        if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
+                        std::size_t p = pos;
+                        while (p < n && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+                        if (p >= n || src[p] != '{') continue;
                         std::size_t lb = p++;
                         int d = 1;
                         while (p < n && d > 0) {
@@ -695,235 +878,164 @@ int main(int argc, char** argv) {
                             else if (src[p] == '}') --d;
                             ++p;
                         }
-                        if (d == 0) {
-                            std::string body = src.substr(lb + 1, (p - 1) - lb - 1);
-                            // Split by commas at paren depth 0
-                            std::vector<std::pair<std::string, std::string>> deferred_aliases;
-                            std::size_t cur = 0;
-                            long long next_val = 0;
-                            while (cur < body.size()) {
-                                int pd = 0;
-                                std::size_t start = cur;
-                                while (cur < body.size() && !(body[cur] == ',' && pd == 0)) {
-                                    if (body[cur] == '(') ++pd;
-                                    else if (body[cur] == ')') --pd;
-                                    ++cur;
-                                }
-                                std::string item = trim(std::string_view(body).substr(start, cur - start));
-                                if (cur < body.size()) ++cur;
-                                if (item.empty() || item[0] == '#') continue;
-                                // Name is leading identifier
-                                std::size_t id_e = 0;
-                                while (id_e < item.size() && is_id_cont(static_cast<unsigned char>(item[id_e]))) ++id_e;
-                                if (id_e == 0 || !is_id_start(static_cast<unsigned char>(item[0]))) continue;
-                                std::string cname = item.substr(0, id_e);
-                                if (is_cpp_keyword(cname) || cname.starts_with("_")) continue;
-                                if (!cur_ename.empty()) sdk_enum_members[cur_ename].push_back(cname);
-                                // Strip macros before '='
-                                std::size_t eq = item.find('=', id_e);
-                                if (eq != std::string::npos) {
-                                    std::string val = trim(std::string_view(item).substr(eq + 1));
-                                    for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_ENUM_DEPRECATED", "NS_SWIFT", "__attribute__", "CF_SWIFT", "MAC_OS"}) {
-                                        if (auto mp = val.find(mac); mp != std::string::npos) {
-                                            val = trim(std::string_view(val).substr(0, mp));
-                                        }
-                                    }
-                                    // Accept simple integer/shift/hex expressions OR identifier aliases
-                                    bool simple = !val.empty() && val.size() < 64;
-                                    for (char ch : val) {
-                                        if (!(std::isdigit(static_cast<unsigned char>(ch)) ||
-                                              (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
-                                              ch == 'x' || ch == 'X' || ch == 'U' || ch == 'L' || ch == 'u' || ch == 'l' ||
-                                              ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '|' ||
-                                              ch == '&' || ch == '+' || ch == '-' || ch == '~' || ch == ' ')) {
-                                            simple = false;
-                                            break;
-                                        }
-                                    }
-                                    if (simple) {
-                                        enum_consts.insert(cname);
-                                        enum_values[cname] = val;
-                                        // Update next_val if pure integer
-                                        char* ep = nullptr;
-                                        long long parsed = std::strtoll(val.c_str(), &ep, 0);
-                                        if (ep && *ep == '\0') next_val = parsed + 1;
-                                    } else if (!val.empty() && is_id_start(static_cast<unsigned char>(val[0]))) {
-                                        bool is_ident = true;
-                                        for (char ch : val) if (!is_id_cont(static_cast<unsigned char>(ch))) { is_ident = false; break; }
-                                        if (is_ident) deferred_aliases.emplace_back(cname, val);
-                                    }
-                                } else {
-                                    enum_consts.insert(cname);
-                                    enum_values[cname] = std::to_string(next_val++);
-                                }
+                        if (d != 0) continue;
+                        pos = p;
+                        std::string body = src.substr(lb + 1, (p - 1) - lb - 1);
+                        std::size_t cur = 0;
+                        long long next_val = 0;
+                        while (cur < body.size()) {
+                            int pd = 0;
+                            std::size_t start = cur;
+                            while (cur < body.size() && !(body[cur] == ',' && pd == 0)) {
+                                if (body[cur] == '(') ++pd;
+                                else if (body[cur] == ')') --pd;
+                                ++cur;
                             }
-                            for (const auto& [al_name, al_target] : deferred_aliases) {
-                                if (auto it = enum_values.find(al_target); it != enum_values.end()) {
-                                    enum_consts.insert(al_name);
-                                    enum_values[al_name] = it->second;
-                                } else {
-                                    global_deferred_aliases.emplace_back(al_name, al_target);
+                            std::string item = trim(std::string_view(body).substr(start, cur - start));
+                            if (cur < body.size()) ++cur;
+                            if (item.empty() || item[0] == '#') continue;
+                            std::size_t id_e = 0;
+                            while (id_e < item.size() && is_id_cont(static_cast<unsigned char>(item[id_e]))) ++id_e;
+                            if (id_e == 0 || !is_id_start(static_cast<unsigned char>(item[0]))) continue;
+                            std::string cname = item.substr(0, id_e);
+                            if (is_cpp_keyword(cname) || cname.starts_with("_") || cname.size() < 4) continue;
+                            if (!(cname.starts_with("NS") || cname.starts_with("kVK_") || cname.starts_with("CG") ||
+                                  cname.starts_with("CF") || cname.starts_with("kCF") || cname.starts_with("kCG"))) continue;
+                            std::size_t eq = item.find('=', id_e);
+                            if (eq != std::string::npos) {
+                                std::string val = trim(std::string_view(item).substr(eq + 1));
+                                for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_ENUM_DEPRECATED", "NS_SWIFT", "__attribute__", "CF_SWIFT", "MAC_OS"}) {
+                                    if (auto mp = val.find(mac); mp != std::string::npos) {
+                                        val = trim(std::string_view(val).substr(0, mp));
+                                    }
                                 }
+                                bool simple = !val.empty() && val.size() < 48;
+                                for (char ch : val) {
+                                    if (!(std::isdigit(static_cast<unsigned char>(ch)) ||
+                                          (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
+                                          ch == 'x' || ch == 'X' || ch == 'U' || ch == 'L' || ch == 'u' || ch == 'l' ||
+                                          ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '|' ||
+                                          ch == '&' || ch == '+' || ch == '-' || ch == '~' || ch == ' ')) {
+                                        simple = false;
+                                        break;
+                                    }
+                                }
+                                if (simple) {
+                                    char* ep2 = nullptr;
+                                    long long parsed = std::strtoll(val.c_str(), &ep2, 0);
+                                    if (ep2 && *ep2 == '\0') next_val = parsed + 1;
+                                    dst.anon_enum_defs.emplace_back(std::move(cname), std::move(val));
+                                }
+                            } else {
+                                dst.anon_enum_defs.emplace_back(std::move(cname), std::to_string(next_val++));
                             }
                         }
                     }
-                }
-                continue;
-            }
 
-            // `typedef NSString * SomeExtensibleStringEnum`
-            if (src.compare(pos, 8, "NSString") == 0) {
-                std::size_t semi = src.find(';', pos);
-                if (semi != std::string::npos && semi - pos < 120) {
-                    std::string tail = trim(std::string_view(src).substr(pos + 8, semi - (pos + 8)));
-                    if (!tail.empty() && tail[0] == '*') {
-                        std::size_t p2 = 1;
-                        while (p2 < tail.size() && std::isspace(static_cast<unsigned char>(tail[p2]))) ++p2;
-                        std::size_t ne = p2;
-                        while (ne < tail.size() && is_id_cont(static_cast<unsigned char>(tail[ne]))) ++ne;
-                        if (ne > p2) {
-                            std::string tname = tail.substr(p2, ne - p2);
-                            if (!is_cpp_keyword(tname) && tname.size() > 3) string_typedefs.insert(tname);
+                    // 3. Scan `FOUNDATION_EXPORT` / `APPKIT_EXTERN` / `UT_EXPORT` / etc.
+                    for (const char* kw : {"APPKIT_EXTERN", "FOUNDATION_EXPORT", "CA_EXTERN", "WK_EXTERN", "MTL_EXTERN", "COREDATA_EXTERN", "UT_EXPORT", "AVF_EXPORT"}) {
+                        const std::size_t kwlen = std::strlen(kw);
+                        for (std::size_t pos = 0; pos < n; ) {
+                            std::size_t p = src.find(kw, pos);
+                            if (p == std::string::npos) break;
+                            pos = p + kwlen;
+                            std::size_t semi = src.find(';', pos);
+                            if (semi == std::string::npos || semi - pos > 200) continue;
+                            std::string decl = trim(std::string_view(src).substr(pos, semi - pos));
+                            std::string head = decl;
+                            for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_SWIFT", "NS_REFINED_FOR_SWIFT", "__attribute__"}) {
+                                if (auto mp = head.find(mac); mp != std::string::npos) head = trim(std::string_view(head).substr(0, mp));
+                            }
+                            if (head.contains('(')) continue;
+                            std::size_t ei = head.size();
+                            while (ei > 0 && std::isspace(static_cast<unsigned char>(head[ei - 1]))) --ei;
+                            std::size_t si = ei;
+                            while (si > 0 && is_id_cont(static_cast<unsigned char>(head[si - 1]))) --si;
+                            if (si < ei) {
+                                std::string sym = head.substr(si, ei - si);
+                                std::string ty = trim(std::string_view(head).substr(0, si));
+                                if (!is_cpp_keyword(sym) && sym.size() > 3 &&
+                                    (ty.contains("NSString") || ty.contains("UTType") || ty.contains("Name") || ty.contains("Key") ||
+                                     ty.contains("Type") || ty.contains("Mode") || ty.contains("Domain") ||
+                                     ty.contains("Exception") || ty.contains("Option") || ty.contains("Attribute") ||
+                                     ty.contains("Identifier") || ty.contains("NSApplication"))) {
+                                    dst.extern_ids.push_back(std::move(sym));
+                                }
+                            }
+                        }
+                    }
+                    // 3b. Scan `extern void (^ [nullable/_Nullable] sym)(...);`
+                    for (std::size_t pos = 0; pos < n; ) {
+                        std::size_t p = src.find("extern", pos);
+                        if (p == std::string::npos) break;
+                        pos = p + 6;
+                        if (p > 0 && is_id_cont(static_cast<unsigned char>(src[p - 1]))) continue;
+                        if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
+                        std::size_t semi = src.find(';', pos);
+                        if (semi == std::string::npos || semi - pos > 160) continue;
+                        std::string_view decl = std::string_view(src).substr(pos, semi - pos);
+                        std::size_t caret = decl.find("(^");
+                        if (caret == std::string_view::npos) continue;
+                        std::size_t rp = decl.find(')', caret + 2);
+                        if (rp == std::string_view::npos) continue;
+                        std::size_t ei = rp;
+                        while (ei > caret + 2 && std::isspace(static_cast<unsigned char>(decl[ei - 1]))) --ei;
+                        std::size_t si = ei;
+                        while (si > caret + 2 && is_id_cont(static_cast<unsigned char>(decl[si - 1]))) --si;
+                        if (si < ei) {
+                            std::string sym(decl.substr(si, ei - si));
+                            if (!is_cpp_keyword(sym) && sym.size() > 3) {
+                                dst.extern_blocks.push_back(std::move(sym));
+                            }
                         }
                     }
                 }
-            }
+            });
         }
-
-        // 2b. Scan plain anonymous C `enum { ... };` (e.g. HIToolbox kVK_* key codes, NSEvent NS*FunctionKey)
-        for (std::size_t pos = 0; pos < n; ) {
-            std::size_t ep = src.find("enum", pos);
-            if (ep == std::string::npos) break;
-            pos = ep + 4;
-            if (ep > 0 && is_id_cont(static_cast<unsigned char>(src[ep - 1]))) continue;
-            if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
-            std::size_t p = pos;
-            while (p < n && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
-            if (p >= n || src[p] != '{') continue;
-            std::size_t lb = p++;
-            int d = 1;
-            while (p < n && d > 0) {
-                if (src[p] == '{') ++d;
-                else if (src[p] == '}') --d;
-                ++p;
-            }
-            if (d != 0) continue;
-            pos = p;
-            std::string body = src.substr(lb + 1, (p - 1) - lb - 1);
-            std::size_t cur = 0;
-            long long next_val = 0;
-            while (cur < body.size()) {
-                int pd = 0;
-                std::size_t start = cur;
-                while (cur < body.size() && !(body[cur] == ',' && pd == 0)) {
-                    if (body[cur] == '(') ++pd;
-                    else if (body[cur] == ')') --pd;
-                    ++cur;
-                }
-                std::string item = trim(std::string_view(body).substr(start, cur - start));
-                if (cur < body.size()) ++cur;
-                if (item.empty() || item[0] == '#') continue;
-                std::size_t id_e = 0;
-                while (id_e < item.size() && is_id_cont(static_cast<unsigned char>(item[id_e]))) ++id_e;
-                if (id_e == 0 || !is_id_start(static_cast<unsigned char>(item[0]))) continue;
-                std::string cname = item.substr(0, id_e);
-                if (is_cpp_keyword(cname) || cname.starts_with("_") || cname.size() < 4) continue;
-                if (!(cname.starts_with("NS") || cname.starts_with("kVK_") || cname.starts_with("CG") ||
-                      cname.starts_with("CF") || cname.starts_with("kCF") || cname.starts_with("kCG"))) continue;
-                std::size_t eq = item.find('=', id_e);
-                if (eq != std::string::npos) {
-                    std::string val = trim(std::string_view(item).substr(eq + 1));
-                    for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_ENUM_DEPRECATED", "NS_SWIFT", "__attribute__", "CF_SWIFT", "MAC_OS"}) {
-                        if (auto mp = val.find(mac); mp != std::string::npos) {
-                            val = trim(std::string_view(val).substr(0, mp));
-                        }
-                    }
-                    bool simple = !val.empty() && val.size() < 48;
-                    for (char ch : val) {
-                        if (!(std::isdigit(static_cast<unsigned char>(ch)) ||
-                              (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') ||
-                              ch == 'x' || ch == 'X' || ch == 'U' || ch == 'L' || ch == 'u' || ch == 'l' ||
-                              ch == '(' || ch == ')' || ch == '<' || ch == '>' || ch == '|' ||
-                              ch == '&' || ch == '+' || ch == '-' || ch == '~' || ch == ' ')) {
-                            simple = false;
-                            break;
-                        }
-                    }
-                    if (simple && !enum_consts.contains(cname)) {
-                        enum_consts.insert(cname);
-                        enum_values[cname] = val;
-                        char* ep2 = nullptr;
-                        long long parsed = std::strtoll(val.c_str(), &ep2, 0);
-                        if (ep2 && *ep2 == '\0') next_val = parsed + 1;
-                    }
-                } else if (!enum_consts.contains(cname)) {
-                    enum_consts.insert(cname);
-                    enum_values[cname] = std::to_string(next_val++);
-                }
-            }
-        }
-
-        // 3. Scan `FOUNDATION_EXPORT` / `APPKIT_EXTERN` / `UT_EXPORT` / etc. extern id/UTType/NSString constants
-        for (const char* kw : {"APPKIT_EXTERN", "FOUNDATION_EXPORT", "CA_EXTERN", "WK_EXTERN", "MTL_EXTERN", "COREDATA_EXTERN", "UT_EXPORT", "AVF_EXPORT"}) {
-            const std::size_t kwlen = std::strlen(kw);
-            for (std::size_t pos = 0; pos < n; ) {
-                std::size_t p = src.find(kw, pos);
-                if (p == std::string::npos) break;
-                pos = p + kwlen;
-                std::size_t semi = src.find(';', pos);
-                if (semi == std::string::npos || semi - pos > 200) continue;
-                std::string decl = trim(std::string_view(src).substr(pos, semi - pos));
-                // Skip function prototypes (have `(` before API macros)
-                std::string head = decl;
-                for (const char* mac : {"API_", "NS_AVAILABLE", "NS_DEPRECATED", "NS_SWIFT", "NS_REFINED_FOR_SWIFT", "__attribute__"}) {
-                    if (auto mp = head.find(mac); mp != std::string::npos) head = trim(std::string_view(head).substr(0, mp));
-                }
-                if (head.contains('(')) continue;
-                // Extract last identifier
-                std::size_t ei = head.size();
-                while (ei > 0 && std::isspace(static_cast<unsigned char>(head[ei - 1]))) --ei;
-                std::size_t si = ei;
-                while (si > 0 && is_id_cont(static_cast<unsigned char>(head[si - 1]))) --si;
-                if (si < ei) {
-                    std::string sym = head.substr(si, ei - si);
-                    std::string ty = trim(std::string_view(head).substr(0, si));
-                    if (!is_cpp_keyword(sym) && sym.size() > 3 &&
-                        (ty.contains("NSString") || ty.contains("UTType") || ty.contains("Name") || ty.contains("Key") ||
-                         ty.contains("Type") || ty.contains("Mode") || ty.contains("Domain") ||
-                         ty.contains("Exception") || ty.contains("Option") || ty.contains("Attribute") ||
-                         ty.contains("Identifier") || ty.contains("NSApplication"))) {
-                        extern_id_consts.insert(sym);
-                    }
-                }
-            }
-        }
-        // 3b. Scan `extern void (^ [nullable/_Nullable] sym)(...);` global Obj-C block hooks in frameworks
-        for (std::size_t pos = 0; pos < n; ) {
-            std::size_t p = src.find("extern", pos);
-            if (p == std::string::npos) break;
-            pos = p + 6;
-            if (p > 0 && is_id_cont(static_cast<unsigned char>(src[p - 1]))) continue;
-            if (pos < n && is_id_cont(static_cast<unsigned char>(src[pos]))) continue;
-            std::size_t semi = src.find(';', pos);
-            if (semi == std::string::npos || semi - pos > 160) continue;
-            std::string_view decl = std::string_view(src).substr(pos, semi - pos);
-            std::size_t caret = decl.find("(^");
-            if (caret == std::string_view::npos) continue;
-            std::size_t rp = decl.find(')', caret + 2);
-            if (rp == std::string_view::npos) continue;
-            // Extract identifier immediately before ')'
-            std::size_t ei = rp;
-            while (ei > caret + 2 && std::isspace(static_cast<unsigned char>(decl[ei - 1]))) --ei;
-            std::size_t si = ei;
-            while (si > caret + 2 && is_id_cont(static_cast<unsigned char>(decl[si - 1]))) --si;
-            if (si < ei) {
-                std::string sym(decl.substr(si, ei - si));
-                if (!is_cpp_keyword(sym) && sym.size() > 3) {
-                    extern_void_id_blocks.insert(sym);
-                }
-            }
-        }
+        for (auto& th : p1pool) th.join();
     }
+    stripped_srcs.clear();
+    stripped_srcs.shrink_to_fit();
+
+    for (std::size_t si_idx = 0; si_idx < p1_slots.size(); ++si_idx) {
+        const bool is_core_fw = header_files[si_idx].second;
+        auto& sl = p1_slots[si_idx];
+        for (auto& c : sl.classes) classes.insert(std::move(c));
+        for (auto& p : sl.protocols) protocols.insert(std::move(p));
+        for (auto& [sub, sup] : sl.class_super) class_super_map.try_emplace(sub, std::move(sup));
+        for (const auto& [cls, sel, rty] : sl.sels) record_sel(cls, sel, rty, is_core_fw);
+        for (const auto& [cls, gsel, rcls] : sl.ret_cls) {
+            if (!cls.empty()) class_selector_ret_cls[cls][gsel] = rcls;
+            if (is_core_fw || !selector_ret_cls.contains(gsel)) selector_ret_cls[gsel] = rcls;
+        }
+        for (auto& [cls, pr] : sl.props) sdk_class_props[cls].push_back(std::move(pr));
+        for (auto& [cls, m] : sl.methods) sdk_class_methods[cls].push_back(std::move(m));
+        for (auto& [en, ut] : sl.enum_types) enum_types[en] = std::move(ut);
+        for (auto& [en, cn] : sl.sdk_enum_members) sdk_enum_members[en].push_back(std::move(cn));
+        for (auto& [cn, val] : sl.enum_defs) {
+            enum_consts.insert(cn);
+            enum_values[cn] = std::move(val);
+        }
+        for (auto& [al_name, al_target] : sl.deferred_aliases) {
+            if (auto it = enum_values.find(al_target); it != enum_values.end()) {
+                enum_consts.insert(al_name);
+                enum_values[al_name] = it->second;
+            } else {
+                global_deferred_aliases.emplace_back(std::move(al_name), std::move(al_target));
+            }
+        }
+        for (auto& st : sl.str_typedefs) string_typedefs.insert(std::move(st));
+        for (auto& [cn, val] : sl.anon_enum_defs) {
+            if (!enum_consts.contains(cn)) {
+                enum_consts.insert(cn);
+                enum_values[cn] = std::move(val);
+            }
+        }
+        for (auto& ex : sl.extern_ids) extern_id_consts.insert(std::move(ex));
+        for (auto& eb : sl.extern_blocks) extern_void_id_blocks.insert(std::move(eb));
+    }
+    p1_slots.clear();
+    p1_slots.shrink_to_fit();
 
     // Resolve cross-header enum aliases (e.g. NSNumberFormatterDecimalStyle = kCFNumberFormatterDecimalStyle)
     for (int pass = 0; pass < 3; ++pass) {
@@ -968,12 +1080,22 @@ int main(int argc, char** argv) {
         "Element", "Result", "Error", "Style", "State", "Type", "Key", "Value",
         "Position", "Range", "Token", "Node", "Line", "Header", "Scanner", "Parser", "Logger"
     };
+    std::string swift_demangle_bin = "xcrun swift demangle";
+    if (fs::exists("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-demangle")) {
+        swift_demangle_bin = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-demangle";
+    } else if (fs::exists("/Library/Developer/CommandLineTools/usr/bin/swift-demangle")) {
+        swift_demangle_bin = "/Library/Developer/CommandLineTools/usr/bin/swift-demangle";
+    }
     for (const auto& hdr_dir : tp_dirs) {
         fs::path fw_dir = hdr_dir.parent_path();
         std::string fw_name = fw_dir.stem().string();
         fs::path bin_path = fw_dir / fw_name;
         if (!fs::exists(bin_path)) continue;
-        std::string cmd = "nm -gU \"" + bin_path.string() + "\" 2>/dev/null | xcrun swift demangle 2>/dev/null";
+        {
+            std::string bin_bytes = read_all(bin_path);
+            if (!bin_bytes.contains("_$s") && !bin_bytes.contains("$s")) continue;
+        }
+        std::string cmd = "/usr/bin/nm -gU \"" + bin_path.string() + "\" 2>/dev/null | " + swift_demangle_bin + " 2>/dev/null";
         FILE* pipe = ::popen(cmd.c_str(), "r");
         if (!pipe) continue;
         char buf[4096];
@@ -1108,162 +1230,145 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Write sdk_classes.txt & sdk_protocols.txt
+    // Write all SDK table and C++ header files in parallel using buffered fwrite
     {
-        std::vector<std::string> all_cls(classes.begin(), classes.end());
-        std::sort(all_cls.begin(), all_cls.end());
-        std::ofstream out(out_dir / "sdk_classes.txt");
-        for (const auto& c : all_cls) out << c << "\n";
-    }
-    {
-        std::vector<std::string> all_pro(protocols.begin(), protocols.end());
-        std::sort(all_pro.begin(), all_pro.end());
-        std::ofstream out(out_dir / "sdk_protocols.txt");
-        for (const auto& p : all_pro) out << p << "\n";
-    }
-    // Write sdk_selectors.txt
-    {
-        std::vector<std::pair<std::string, std::string>> all_sels(selectors.begin(), selectors.end());
-        std::sort(all_sels.begin(), all_sels.end());
-        std::ofstream out(out_dir / "sdk_selectors.txt");
-        for (const auto& [s, r] : all_sels) out << s << "\t" << r << "\n";
-    }
-    // Write sdk_class_selectors.txt
-    {
-        std::ofstream out(out_dir / "sdk_class_selectors.txt");
+        std::string cls_buf;
+        {
+            std::vector<std::string> all_cls(classes.begin(), classes.end());
+            std::sort(all_cls.begin(), all_cls.end());
+            cls_buf.reserve(all_cls.size() * 24);
+            for (const auto& c : all_cls) { cls_buf += c; cls_buf += '\n'; }
+        }
+        std::string pro_buf;
+        {
+            std::vector<std::string> all_pro(protocols.begin(), protocols.end());
+            std::sort(all_pro.begin(), all_pro.end());
+            pro_buf.reserve(all_pro.size() * 28);
+            for (const auto& p : all_pro) { pro_buf += p; pro_buf += '\n'; }
+        }
+        std::string sel_buf;
+        {
+            std::vector<std::pair<std::string, std::string>> all_sels(selectors.begin(), selectors.end());
+            std::sort(all_sels.begin(), all_sels.end());
+            sel_buf.reserve(all_sels.size() * 36);
+            for (const auto& [s, r] : all_sels) { sel_buf += s; sel_buf += '\t'; sel_buf += r; sel_buf += '\n'; }
+        }
+        std::string csel_buf;
+        csel_buf.reserve(class_selectors.size() * 128);
         for (const auto& [cls, smap] : class_selectors) {
             for (const auto& [s, r] : smap) {
-                out << cls << "\t" << s << "\t" << r << "\n";
+                csel_buf += cls; csel_buf += '\t'; csel_buf += s; csel_buf += '\t'; csel_buf += r; csel_buf += '\n';
             }
         }
-    }
-    // Write sdk_extern_ids.txt
-    {
         std::vector<std::string> all_ex(extern_id_consts.begin(), extern_id_consts.end());
         std::sort(all_ex.begin(), all_ex.end());
-        std::ofstream out(out_dir / "sdk_extern_ids.txt");
-        for (const auto& ex : all_ex) out << ex << "\n";
-    }
-    // Write AppleSDK_c_types.hpp (shared global-scope C/SDK typedefs, enums, and extern symbols — identical in Obj-C and Swift),
-    // AppleSDK_gen.hpp (Obj-C class/protocol `using T = void;`), and AppleSDK_swift_gen.hpp (Swift `NSStringName` aliases for `namespace ftlc_swift`).
-    {
-        std::unordered_set<std::string> defined_names;
+        std::string ex_buf;
+        ex_buf.reserve(all_ex.size() * 32);
+        for (const auto& ex : all_ex) { ex_buf += ex; ex_buf += '\n'; }
 
+        std::unordered_set<std::string> defined_names;
         std::vector<std::string> all_types;
+        all_types.reserve(classes.size() + protocols.size());
         for (const auto& c : classes) all_types.push_back(c);
         for (const auto& p : protocols) all_types.push_back(p);
         std::sort(all_types.begin(), all_types.end());
         all_types.erase(std::unique(all_types.begin(), all_types.end()), all_types.end());
 
-        {
-            std::ofstream out(out_dir / "AppleSDK_gen.hpp");
-            out << "#pragma once\n"
-                << "// Auto-generated Obj-C class/protocol aliases from MacOSX.sdk + ThirdParty frameworks by gen_sdk_fw.\n"
-                << "#include \"ftlc_objc.hpp\"\n"
-                << "#include \"AppleSDK_c_types.hpp\"\n\n"
-                << "#ifndef FTLC_SWIFT_OBJC_CLASSES\n";
-            for (const auto& t : all_types) {
-                if (is_cpp_keyword(t) || !defined_names.insert(t).second) continue;
-                out << "using " << t << " = void;\n";
-            }
-            out << "#endif\n";
+        std::string gen_buf;
+        gen_buf.reserve(all_types.size() * 32 + 256);
+        gen_buf += "#pragma once\n"
+                   "// Auto-generated Obj-C class/protocol aliases from MacOSX.sdk + ThirdParty frameworks by gen_sdk_fw.\n"
+                   "#include \"ftlc_objc.hpp\"\n"
+                   "#include \"AppleSDK_c_types.hpp\"\n\n"
+                   "#ifndef FTLC_SWIFT_OBJC_CLASSES\n";
+        for (const auto& t : all_types) {
+            if (is_cpp_keyword(t) || !defined_names.insert(t).second) continue;
+            gen_buf += "using " + t + " = void;\n";
         }
+        gen_buf += "#endif\n";
 
         std::vector<std::string> all_st(string_typedefs.begin(), string_typedefs.end());
         std::sort(all_st.begin(), all_st.end());
 
-        {
-            std::ofstream out(out_dir / "AppleSDK_swift_gen.hpp");
-            out << "#pragma once\n"
-                << "// Auto-generated Swift extensible NSStringName aliases for namespace ftlc_swift.\n";
-            for (const auto& st : all_st) {
-                if (is_cpp_keyword(st) || defined_names.contains(st)) continue;
-                out << "using " << st << " = ::ftlc_bridge::NSStringName;\n";
-            }
+        std::string sw_gen_buf;
+        sw_gen_buf.reserve(all_st.size() * 64 + 128);
+        sw_gen_buf += "#pragma once\n"
+                      "// Auto-generated Swift extensible NSStringName aliases for namespace ftlc_swift.\n";
+        for (const auto& st : all_st) {
+            if (is_cpp_keyword(st) || defined_names.contains(st)) continue;
+            sw_gen_buf += "using " + st + " = ::ftlc_bridge::NSStringName;\n";
         }
 
-        {
-            std::ofstream out(out_dir / "AppleSDK_c_types.hpp");
-            out << "#pragma once\n"
-                << "// Auto-generated shared SDK C/Obj-C typedefs, enums, and extern symbols (identical in Obj-C and Swift).\n"
-                << "#include \"ftlc_objc.hpp\"\n\n";
-
-            for (const auto& st : all_st) {
-                if (is_cpp_keyword(st) || !defined_names.insert(st).second) continue;
-                out << "using " << st << " = ::ftlc_objc::id;\n";
-            }
-            out << "\n";
-
-            // NS_ENUM / NS_OPTIONS types
-            std::vector<std::pair<std::string, std::string>> all_et(enum_types.begin(), enum_types.end());
-            std::sort(all_et.begin(), all_et.end());
-            for (const auto& [en, ut] : all_et) {
-                if (is_cpp_keyword(en) || !defined_names.insert(en).second) continue;
-                out << "using " << en << " = " << ut << ";\n";
-            }
-            out << "\n";
-
-            // Enumerator constants
-            std::vector<std::string> all_ec(enum_consts.begin(), enum_consts.end());
-            std::sort(all_ec.begin(), all_ec.end());
-            for (const auto& ec : all_ec) {
-                if (is_cpp_keyword(ec) || !defined_names.insert(ec).second) continue;
-                out << "inline constexpr long long " << ec << " = static_cast<long long>(" << enum_values[ec] << ");\n";
-            }
-            out << "\n";
-
-            // Lazy dlsym_default accessors for extern framework global id constants
-            out << "namespace ftlc_sdk_sym {\n"
-                << "inline ::ftlc_objc::id& load_id(const char* name) {\n"
-                << "    static ::ftlc_objc::id dummy = nullptr;\n"
-                << "    auto* p = reinterpret_cast<::ftlc_objc::id*>(::ftlc_objc::dlsym_default(name));\n"
-                << "    return p ? *p : dummy;\n"
-                << "}\n"
-                << "}  // namespace ftlc_sdk_sym\n\n";
-
-            std::vector<std::string> all_ex(extern_id_consts.begin(), extern_id_consts.end());
-            std::sort(all_ex.begin(), all_ex.end());
-            for (const auto& ex : all_ex) {
-                if (is_cpp_keyword(ex) || !defined_names.insert(ex).second) continue;
-                out << "inline ::ftlc_objc::id& __ftlc_sym_" << ex << "() { "
-                    << "static ::ftlc_objc::id& ref = ::ftlc_sdk_sym::load_id(\"" << ex << "\"); return ref; }\n"
-                    << "#define " << ex << " (__ftlc_sym_" << ex << "())\n";
-            }
-            std::vector<std::string> all_eb(extern_void_id_blocks.begin(), extern_void_id_blocks.end());
-            std::sort(all_eb.begin(), all_eb.end());
-            for (const auto& eb : all_eb) {
-                if (is_cpp_keyword(eb) || !defined_names.insert(eb).second) continue;
-                out << "inline ::ftlc_objc::Block<void(::ftlc_objc::id)> " << eb << " = nullptr;\n";
-            }
+        std::string c_types_buf;
+        c_types_buf.reserve(enum_consts.size() * 80 + all_ex.size() * 180 + 4096);
+        c_types_buf += "#pragma once\n"
+                       "// Auto-generated shared SDK C/Obj-C typedefs, enums, and extern symbols (identical in Obj-C and Swift).\n"
+                       "#include \"ftlc_objc.hpp\"\n\n";
+        for (const auto& st : all_st) {
+            if (is_cpp_keyword(st) || !defined_names.insert(st).second) continue;
+            c_types_buf += "using " + st + " = ::ftlc_objc::id;\n";
         }
-    }
-    {
-        std::ofstream out(out_dir / "sdk_super.txt");
-        for (const auto& [sub, sup] : class_super_map) {
-            out << sub << '\t' << sup << '\n';
+        c_types_buf += "\n";
+
+        std::vector<std::pair<std::string, std::string>> all_et(enum_types.begin(), enum_types.end());
+        std::sort(all_et.begin(), all_et.end());
+        for (const auto& [en, ut] : all_et) {
+            if (is_cpp_keyword(en) || !defined_names.insert(en).second) continue;
+            c_types_buf += "using " + en + " = " + ut + ";\n";
         }
-    }
-    {
-        std::ofstream out(out_dir / "sdk_ret_class.txt");
+        c_types_buf += "\n";
+
+        std::vector<std::string> all_ec(enum_consts.begin(), enum_consts.end());
+        std::sort(all_ec.begin(), all_ec.end());
+        for (const auto& ec : all_ec) {
+            if (is_cpp_keyword(ec) || !defined_names.insert(ec).second) continue;
+            c_types_buf += "inline constexpr long long " + ec + " = static_cast<long long>(" + enum_values[ec] + ");\n";
+        }
+        c_types_buf += "\nnamespace ftlc_sdk_sym {\n"
+                       "inline ::ftlc_objc::id& load_id(const char* name) {\n"
+                       "    static ::ftlc_objc::id dummy = nullptr;\n"
+                       "    auto* p = reinterpret_cast<::ftlc_objc::id*>(::ftlc_objc::dlsym_default(name));\n"
+                       "    return p ? *p : dummy;\n"
+                       "}\n"
+                       "}  // namespace ftlc_sdk_sym\n\n";
+        for (const auto& ex : all_ex) {
+            if (is_cpp_keyword(ex) || !defined_names.insert(ex).second) continue;
+            c_types_buf += "inline ::ftlc_objc::id& __ftlc_sym_" + ex + "() { "
+                           "static ::ftlc_objc::id& ref = ::ftlc_sdk_sym::load_id(\"" + ex + "\"); return ref; }\n"
+                           "#define " + ex + " (__ftlc_sym_" + ex + "())\n";
+        }
+        std::vector<std::string> all_eb(extern_void_id_blocks.begin(), extern_void_id_blocks.end());
+        std::sort(all_eb.begin(), all_eb.end());
+        for (const auto& eb : all_eb) {
+            if (is_cpp_keyword(eb) || !defined_names.insert(eb).second) continue;
+            c_types_buf += "inline ::ftlc_objc::Block<void(::ftlc_objc::id)> " + eb + " = nullptr;\n";
+        }
+
+        std::string sup_buf;
+        sup_buf.reserve(class_super_map.size() * 32);
+        for (const auto& [sub, sup] : class_super_map) { sup_buf += sub; sup_buf += '\t'; sup_buf += sup; sup_buf += '\n'; }
+
+        std::string retc_buf;
+        retc_buf.reserve(65536);
         for (const auto& [cls, smap] : class_selector_ret_cls) {
             for (const auto& [sel, rc] : smap) {
-                out << cls << '\t' << sel << '\t' << rc << '\n';
+                retc_buf += cls; retc_buf += '\t'; retc_buf += sel; retc_buf += '\t'; retc_buf += rc; retc_buf += '\n';
             }
         }
         for (const auto& [sel, rc] : selector_ret_cls) {
-            out << "*\t" << sel << '\t' << rc << '\n';
+            retc_buf += "*\t"; retc_buf += sel; retc_buf += '\t'; retc_buf += rc; retc_buf += '\n';
         }
-    }
-    // Write sdk_members.txt: P\tcls\tname\tgsel\traw_type\tro\tis_cls and M\tcls\tis_cls\tsel\traw_ret\tnargs
-    {
-        std::ofstream out(out_dir / "sdk_members.txt");
+
+        std::string mem_buf;
+        mem_buf.reserve(1024 * 1024);
         for (const auto& [cls, plist] : sdk_class_props) {
             std::unordered_set<std::string> seen;
             for (const auto& pr : plist) {
                 if (!seen.insert(pr.name).second) continue;
-                out << "P\t" << cls << '\t' << pr.name << '\t' << pr.gsel << '\t'
-                    << pr.raw_type << '\t' << (pr.is_readonly ? '1' : '0') << '\t'
-                    << (pr.is_class ? '1' : '0') << '\n';
+                mem_buf += "P\t"; mem_buf += cls; mem_buf += '\t'; mem_buf += pr.name; mem_buf += '\t';
+                mem_buf += pr.gsel; mem_buf += '\t'; mem_buf += pr.raw_type; mem_buf += '\t';
+                mem_buf += (pr.is_readonly ? '1' : '0'); mem_buf += '\t';
+                mem_buf += (pr.is_class ? '1' : '0'); mem_buf += '\n';
             }
         }
         for (const auto& [cls, mlist] : sdk_class_methods) {
@@ -1271,22 +1376,36 @@ int main(int argc, char** argv) {
             for (const auto& m : mlist) {
                 std::string k = (m.is_class ? "+" : "-") + m.sel;
                 if (!seen.insert(k).second) continue;
-                out << "M\t" << cls << '\t' << (m.is_class ? '1' : '0') << '\t'
-                    << m.sel << '\t' << m.raw_ret << '\t' << m.nargs << '\n';
+                mem_buf += "M\t"; mem_buf += cls; mem_buf += '\t';
+                mem_buf += (m.is_class ? '1' : '0'); mem_buf += '\t';
+                mem_buf += m.sel; mem_buf += '\t'; mem_buf += m.raw_ret; mem_buf += '\t';
+                mem_buf += std::to_string(m.nargs); mem_buf += '\n';
             }
         }
-    }
-    // Write sdk_enums.txt: EnumName\tRawConstName (only constants actually emitted into AppleSDK_gen.hpp)
-    {
-        std::ofstream out(out_dir / "sdk_enums.txt");
+
+        std::string enum_buf;
+        enum_buf.reserve(262144);
         for (const auto& [ename, clist] : sdk_enum_members) {
             std::unordered_set<std::string> seen;
             for (const auto& cn : clist) {
                 if (enum_consts.contains(cn) && seen.insert(cn).second) {
-                    out << ename << '\t' << cn << '\n';
+                    enum_buf += ename; enum_buf += '\t'; enum_buf += cn; enum_buf += '\n';
                 }
             }
         }
+
+        write_all(out_dir / "sdk_classes.txt", cls_buf);
+        write_all(out_dir / "sdk_protocols.txt", pro_buf);
+        write_all(out_dir / "sdk_selectors.txt", sel_buf);
+        write_all(out_dir / "sdk_class_selectors.txt", csel_buf);
+        write_all(out_dir / "sdk_extern_ids.txt", ex_buf);
+        write_all(out_dir / "AppleSDK_gen.hpp", gen_buf);
+        write_all(out_dir / "AppleSDK_swift_gen.hpp", sw_gen_buf);
+        write_all(out_dir / "AppleSDK_c_types.hpp", c_types_buf);
+        write_all(out_dir / "sdk_super.txt", sup_buf);
+        write_all(out_dir / "sdk_ret_class.txt", retc_buf);
+        write_all(out_dir / "sdk_members.txt", mem_buf);
+        write_all(out_dir / "sdk_enums.txt", enum_buf);
     }
 
     std::printf("gen_sdk_fw complete:\n"
