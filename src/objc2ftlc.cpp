@@ -720,6 +720,13 @@ struct Transpiler {
     std::unordered_set<std::string> declared_classes;
     std::unordered_set<std::string> nsstring_macros;
     std::unordered_set<std::string> active_macro_params;
+    struct FileRegEntry {
+        std::string reg_id;
+        std::string cls_name;
+        std::string super_name;
+        bool is_category = false;
+    };
+    std::vector<FileRegEntry> file_reg_entries;
     bool parse_only = false;
     bool is_objcxx = false;
     bool is_c_source = false;
@@ -817,6 +824,8 @@ struct Transpiler {
     std::unordered_set<std::string> void_ret_funcs = {"malloc", "calloc", "realloc", "reallocf", "alloca"};
     std::unordered_set<std::string> objc_ret_funcs;
     std::unordered_map<std::string, std::string> struct_objc_fields;
+    std::unordered_map<std::string, std::vector<std::string>> struct_type_objc_fields;
+    std::unordered_map<std::string, std::string> var_struct_type;
     std::unordered_map<std::string, std::string> objc_method_macros;
     struct FuncMacroDef {
         std::vector<std::string> params;
@@ -839,6 +848,18 @@ struct Transpiler {
     std::unordered_map<std::string, std::string> objc_var_class = {{"NSApp", "NSApplication"}};
     std::unordered_map<std::string, std::string> objc_ptr_array_vars;
     std::unordered_map<std::string, std::string> objc_ret_blocks;
+    std::unordered_set<std::string> block_typedefs = {"dispatch_block_t", "NSComparator"};
+    bool is_block_val_type(std::string_view t) const {
+        while (!t.empty() && t.front() == ' ') t.remove_prefix(1);
+        while (!t.empty() && t.back() == ' ') t.remove_suffix(1);
+        if (t.starts_with("const ")) {
+            t.remove_prefix(6);
+            while (!t.empty() && t.front() == ' ') t.remove_prefix(1);
+        }
+        if (t.ends_with("*") || t.ends_with("&") || t.ends_with("]")) return false;
+        if (t.starts_with("::ftlc_objc::Block<")) return true;
+        return block_typedefs.contains(std::string(t));
+    }
     std::unordered_map<std::string, std::string> pending_param_var_class;
     std::unordered_set<std::string> emitted_class_aliases;
     std::unordered_set<std::string> emitted_ivar_tags;
@@ -846,9 +867,52 @@ struct Transpiler {
     std::string current_impl_class;
     std::unordered_set<std::string> current_generic_params;
     std::unordered_map<std::string, std::string> class_super;
+    std::unordered_map<std::string, std::string> class_alias_macros;
     std::unordered_map<std::string, std::vector<std::string>> class_protocols;
     std::unordered_map<std::string, std::unordered_set<std::string>> class_generic_params;
     std::unordered_map<std::string, std::string> selector_ret_class;
+    std::unordered_map<std::string, std::vector<std::string>> selector_param_types;
+    void record_sel_float_params(const std::string& sel, const std::vector<std::string>& pts) {
+        bool any_fp = false;
+        for (const auto& p : pts) if (p == "double" || p == "float") { any_fp = true; break; }
+        auto it = selector_param_types.find(sel);
+        if (it == selector_param_types.end()) {
+            if (any_fp) selector_param_types.emplace(sel, pts);
+        } else {
+            const std::size_t n = std::min(it->second.size(), pts.size());
+            for (std::size_t i = 0; i < n; ++i) {
+                if (it->second[i] != pts[i]) it->second[i].clear();
+            }
+        }
+    }
+    std::string lookup_sel_float_param(const std::string& sel, std::size_t idx) const {
+        if (auto it = selector_param_types.find(sel); it != selector_param_types.end() && idx < it->second.size()) {
+            return it->second[idx];
+        }
+        static const std::unordered_map<std::string, std::vector<std::string>> kCoreFpSels = {
+            {"performSelector:withObject:afterDelay:", {"", "", "double"}},
+            {"performSelector:withObject:afterDelay:inModes:", {"", "", "double", ""}},
+            {"scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", {"double", "", "", "", ""}},
+            {"scheduledTimerWithTimeInterval:repeats:block:", {"double", "", ""}},
+            {"timerWithTimeInterval:target:selector:userInfo:repeats:", {"double", "", "", "", ""}},
+            {"timerWithTimeInterval:repeats:block:", {"double", "", ""}},
+            {"dateWithTimeIntervalSinceNow:", {"double"}},
+            {"dateByAddingTimeInterval:", {"double"}},
+            {"initWithTimeIntervalSinceNow:", {"double"}},
+            {"initWithTimeIntervalSinceReferenceDate:", {"double"}},
+            {"initWithTimeIntervalSince1970:", {"double"}},
+            {"sleepForTimeInterval:", {"double"}},
+            {"setAlphaValue:", {"double"}},
+            {"setDoubleValue:", {"double"}},
+            {"setFloatValue:", {"float"}},
+            {"setMinValue:", {"double"}},
+            {"setMaxValue:", {"double"}},
+        };
+        if (auto it = kCoreFpSels.find(sel); it != kCoreFpSels.end() && idx < it->second.size()) {
+            return it->second[idx];
+        }
+        return {};
+    }
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivars;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivar_accessor;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> class_ivar_objc_class;
@@ -1670,6 +1734,15 @@ struct Transpiler {
                 return;
             }
         }
+        if (!parse_only && raw.starts_with("#undef ")) {
+            std::size_t ns = 7;
+            while (ns < raw.size() && (raw[ns] == ' ' || raw[ns] == '\t')) ++ns;
+            std::size_t ne = ns;
+            while (ne < raw.size() && is_ident_cont(static_cast<unsigned char>(raw[ne]))) ++ne;
+            if (ne > ns) class_alias_macros.erase(std::string(raw.substr(ns, ne - ns)));
+            out += raw;
+            return;
+        }
         if (!parse_only && raw.starts_with("#define ")) {
             // Rewrite forward-enum macros `#define MACRO(X) enum X : <T>` to `typedef <T> X` so they match integer-typed `NS_ENUM` in C++23
             if (raw.contains("enum ") && raw.contains(':')) {
@@ -1762,6 +1835,9 @@ struct Transpiler {
                     std::string_view target_cls = std::string_view(flat).substr(fs, ve - fs);
                     if (is_known_objc_class(target_cls)) {
                         declared_classes.insert(std::string(mname));
+                        if (!class_alias_macros.contains(std::string(mname))) {
+                            class_alias_macros[std::string(mname)] = std::string(target_cls);
+                        }
                     }
                 }
                 // Detect object-like `#define MACRO` whose body is an Obj-C method (`- (...)sel { ... }` or `+ (...)sel { ... }`)
@@ -2180,7 +2256,8 @@ struct Transpiler {
     }
 
     bool inline_objc_header(const std::string& resolved, std::string& out) {
-        if (imported_headers && !imported_headers->insert(resolved).second) {
+        const bool is_reinclude_m = resolved.ends_with(".m") || resolved.ends_with(".mm");
+        if (!is_reinclude_m && imported_headers && !imported_headers->insert(resolved).second) {
             return true;
         }
         std::string hdr_src;
@@ -2233,19 +2310,23 @@ struct Transpiler {
                 htp.no_arc = no_arc;
                 htp.selector_ret_types = std::move(selector_ret_types);
                 htp.selector_ret_class = std::move(selector_ret_class);
+                htp.selector_param_types = std::move(selector_param_types);
                 htp.class_selector_ret = std::move(class_selector_ret);
                 htp.class_selector_ret_class = std::move(class_selector_ret_class);
                 htp.class_selector_ret_elem = std::move(class_selector_ret_elem);
                 htp.void_ret_funcs = std::move(void_ret_funcs);
                 htp.objc_ret_funcs = std::move(objc_ret_funcs);
                 htp.struct_objc_fields = std::move(struct_objc_fields);
+                htp.struct_type_objc_fields = std::move(struct_type_objc_fields);
                 htp.objc_method_macros = std::move(objc_method_macros);
                 htp.objc_func_method_macros = std::move(objc_func_method_macros);
                 htp.macro_used_idents = std::move(macro_used_idents);
                 htp.emitted_class_aliases = std::move(emitted_class_aliases);
                 htp.emitted_ivar_tags = std::move(emitted_ivar_tags);
                 htp.typedef_names = std::move(typedef_names);
+                htp.block_typedefs = std::move(block_typedefs);
                 htp.class_super = std::move(class_super);
+                htp.class_alias_macros = class_alias_macros;
                 htp.class_protocols = std::move(class_protocols);
                 htp.class_generic_params = std::move(class_generic_params);
                 htp.class_ivars = std::move(class_ivars);
@@ -2278,12 +2359,14 @@ struct Transpiler {
                 nsstring_macros = std::move(htp.nsstring_macros);
                 selector_ret_types = std::move(htp.selector_ret_types);
                 selector_ret_class = std::move(htp.selector_ret_class);
+                selector_param_types = std::move(htp.selector_param_types);
                 class_selector_ret = std::move(htp.class_selector_ret);
                 class_selector_ret_class = std::move(htp.class_selector_ret_class);
                 class_selector_ret_elem = std::move(htp.class_selector_ret_elem);
                 void_ret_funcs = std::move(htp.void_ret_funcs);
                 objc_ret_funcs = std::move(htp.objc_ret_funcs);
                 struct_objc_fields = std::move(htp.struct_objc_fields);
+                struct_type_objc_fields = std::move(htp.struct_type_objc_fields);
                 objc_method_macros = std::move(htp.objc_method_macros);
                 objc_func_method_macros = std::move(htp.objc_func_method_macros);
                 macro_used_idents = std::move(htp.macro_used_idents);
@@ -2291,6 +2374,7 @@ struct Transpiler {
                 emitted_ivar_tags = std::move(htp.emitted_ivar_tags);
                 for (const auto& t : saved_ivar_tags) emitted_ivar_tags.insert(t);
                 typedef_names = std::move(htp.typedef_names);
+                block_typedefs = std::move(htp.block_typedefs);
                 class_super = std::move(htp.class_super);
                 class_protocols = std::move(htp.class_protocols);
                 class_generic_params = std::move(htp.class_generic_params);
@@ -2300,6 +2384,7 @@ struct Transpiler {
                 class_props = std::move(htp.class_props);
                 class_prop_ivars = std::move(htp.class_prop_ivars);
                 class_prop_ivar_objc_class = std::move(htp.class_prop_ivar_objc_class);
+                for (auto& re : htp.file_reg_entries) file_reg_entries.push_back(std::move(re));
                 needs_runtime = needs_runtime || htp.needs_runtime;
                 if (!htp.has_err) {
                     if (is_objc_file) {
@@ -2814,10 +2899,14 @@ struct Transpiler {
                     recv_cls = vit->second;
                 } else if (is_class_receiver(rname)) {
                     is_class_recv = true;
+                    std::string resolved_rname(rname);
+                    if (auto ait = class_alias_macros.find(resolved_rname); ait != class_alias_macros.end()) {
+                        resolved_rname = ait->second;
+                    }
                     recv_str = "FTLC_CLASS(\"";
-                    recv_str += rname;
+                    recv_str += resolved_rname;
                     recv_str += "\")";
-                    recv_cls = std::string(rname);
+                    recv_cls = resolved_rname;
                 } else if (in_method_body && !current_impl_class.empty()) {
                     IvarLookup info = lookup_ivar_info(current_impl_class, std::string(rname));
                     if (info.found) {
@@ -3086,17 +3175,31 @@ struct Transpiler {
                                      selector == "localizedStringWithFormat:" ||
                                      selector == "initWithFormat:" ||
                                      selector == "appendFormat:");
+            const bool is_nil_term = (selector == "arrayWithObjects:" ||
+                                      selector == "initWithObjects:" ||
+                                      selector == "setWithObjects:" ||
+                                      selector == "orderedSetWithObjects:" ||
+                                      selector == "dictionaryWithObjectsAndKeys:" ||
+                                      selector == "initWithObjectsAndKeys:");
             std::string msg_expr;
             if (is_super_call) {
                 msg_expr = " ftlc_objc::msg_send_super<" + ret_ty + ">(self, FTLC_CLASS(\"" +
                            current_impl_class + "\"), FTLC_SEL(\"" + selector + "\")";
             } else {
-                msg_expr = std::string(is_varargs ? " ftlc_objc::msg_send_varargs<" : " ftlc_objc::msg_send<") +
+                const char* fn_name = is_varargs ? " ftlc_objc::msg_send_varargs<"
+                                    : is_nil_term ? " ftlc_objc::msg_send_nil_term<"
+                                    : " ftlc_objc::msg_send<";
+                msg_expr = std::string(fn_name) +
                            ret_ty + ">(" + recv_str + ", FTLC_SEL(\"" + selector + "\")";
             }
-            for (const auto& a : args) {
+            for (std::size_t ai = 0; ai < args.size(); ++ai) {
                 msg_expr += ", ";
-                msg_expr += a;
+                std::string fp = lookup_sel_float_param(selector, ai);
+                if (fp == "double" || fp == "float") {
+                    msg_expr += "::ftlc_objc::fp_arg<" + fp + ">(" + args[ai] + ")";
+                } else {
+                    msg_expr += args[ai];
+                }
             }
             msg_expr += ')';
             return lower_objc_postfix(std::move(msg_expr), std::move(ret_ty), std::move(ret_cls), close_idx + 1, limit, out, std::move(ret_elem));
@@ -3215,9 +3318,9 @@ struct Transpiler {
                 lhs_cls = extract_objc_class_from_type(lhs_type_raw);
             }
             if (!parse_only) {
-                out += "for (::ftlc_objc::id _ftlc_enum = ::ftlc_objc::msg_send<::ftlc_objc::id>(";
+                out += "for (::ftlc_objc::id _ftlc_enum = ::ftlc_objc::fast_enumerator(";
                 out += rhs;
-                out += ", FTLC_SEL(\"objectEnumerator\")), _ftlc_item = nullptr; "
+                out += "), _ftlc_item = nullptr; "
                        "(_ftlc_item = ::ftlc_objc::msg_send<::ftlc_objc::id>(_ftlc_enum, FTLC_SEL(\"nextObject\"))) != nullptr; ) ";
             }
             auto saved_for_vars = objc_var_class;
@@ -3261,9 +3364,9 @@ struct Transpiler {
         } else {
             lhs_var = std::string(text(lp + 1));
             if (!parse_only) {
-                out += "for (::ftlc_objc::id _ftlc_enum = ::ftlc_objc::msg_send<::ftlc_objc::id>(";
+                out += "for (::ftlc_objc::id _ftlc_enum = ::ftlc_objc::fast_enumerator(";
                 out += rhs;
-                out += ", FTLC_SEL(\"objectEnumerator\")), _ftlc_item = nullptr; "
+                out += "), _ftlc_item = nullptr; "
                        "(_ftlc_item = ::ftlc_objc::msg_send<::ftlc_objc::id>(_ftlc_enum, FTLC_SEL(\"nextObject\"))) != nullptr && (";
                 out += lhs_var;
                 out += " = _ftlc_item, true); )";
@@ -3331,6 +3434,9 @@ struct Transpiler {
         std::string super_name = "NSObject";
         if (i < limit && toks[i].kind == TokKind::Ident) {
             cls_name = std::string(text(i));
+            if (auto ait = class_alias_macros.find(cls_name); ait != class_alias_macros.end()) {
+                cls_name = ait->second;
+            }
             if (kind == "@interface" || kind == "@implementation") {
                 declared_classes.insert(cls_name);
             }
@@ -3643,7 +3749,8 @@ struct Transpiler {
                 out += "\nstruct __ftlc_iv_" + tag + " {\n";
                 for (const auto& ivf : iface_block_ivars) {
                     if (ivf.pp_endifs > 0) out += ivf.pp_guard;
-                    out += "    " + ivf.type + " " + ivf.name + ivf.dims + "{};\n";
+                    const std::string fty = (ivf.type == "::ftlc_objc::id" && ivf.dims.empty()) ? "::ftlc_objc::StrongId" : ivf.type;
+                    out += "    " + fty + " " + ivf.name + ivf.dims + "{};\n";
                     for (int ei = 0; ei < ivf.pp_endifs; ++ei) out += "#endif\n";
                 }
                 out += "};\ninline const char __ftlc_ivk_" + tag + " = 0;\n"
@@ -3830,6 +3937,7 @@ struct Transpiler {
                                         record_class_sel(cls_name, bname, norm_pt);
                                         std::string setter = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(bname[0])))) + bname.substr(1) + ":";
                                         record_sel_ret(setter, "void");
+                                    if (norm_pt == "double" || norm_pt == "float") record_sel_float_params(setter, {norm_pt});
                                         record_class_sel(cls_name, setter, "void");
                                         record_prop_info(bname, norm_pt);
                                         if (kind == "@interface" && !p_class) {
@@ -3889,6 +3997,7 @@ struct Transpiler {
                                     if (!ocls.empty()) selector_ret_class[pname] = ocls;
                                     std::string setter = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])))) + pname.substr(1) + ":";
                                     record_sel_ret(setter, "void");
+                                    if (norm_pt == "double" || norm_pt == "float") record_sel_float_params(setter, {norm_pt});
                                     record_class_sel(cls_name, setter, "void");
                                     record_prop_info(pname, norm_pt);
                                     if (kind == "@interface" && !p_class &&
@@ -4085,6 +4194,14 @@ struct Transpiler {
                     record_sel_ret(m_sel_real, ret_type);
                     record_class_sel(cls_name, m_sel_real, ret_type, ret_objc_cls);
                     if (!ret_objc_cls.empty()) selector_ret_class[m_sel_real] = ret_objc_cls;
+                    if (!m_params.empty()) {
+                        std::vector<std::string> pts;
+                        pts.reserve(m_params.size());
+                        for (const auto& mp : m_params) {
+                            pts.push_back((mp.type == "double" || mp.type == "float") ? mp.type : std::string());
+                        }
+                        record_sel_float_params(m_sel_real, pts);
+                    }
                 }
 
                 // Support old-style Obj-C `;` between method signature and `{` (e.g. `+ (id)foo:(id)x; { ... }`)
@@ -4102,6 +4219,7 @@ struct Transpiler {
                     if (is_category && !cat_name.empty()) prefix += "_" + cat_name;
                     std::string fn_name = prefix + (is_class_method ? "_c_" : "_i_") + (m_sel.empty() ? std::string("method") : m_sel);
                     auto saved_id_vars = objc_var_class;
+                    auto saved_var_structs = var_struct_type;
                     auto saved_ret_blks = objc_ret_blocks;
                     auto saved_shadows = local_shadow_vars;
                     auto saved_ptr_ptrs = objc_ptr_ptr_vars;
@@ -4118,10 +4236,12 @@ struct Transpiler {
                             if (toks[g].kind == TokKind::Ident && text(g) == "goto") { in_goto_func = true; break; }
                         }
                     }
+                    const bool is_vp_ret = (ret_type == "::ftlc_objc::AnyVoidPtr");
+                    const bool is_blk_ret = is_block_val_type(ret_type);
                     if (!parse_only) {
                         needs_runtime = true;
                         body_out += "\nstatic __attribute__((noinline)) ";
-                        body_out += ret_type;
+                        body_out += is_vp_ret ? std::string("void*") : (is_blk_ret ? std::string("::ftlc_objc::id") : ret_type);
                         body_out += ' ';
                         body_out += fn_name;
                         body_out += "(::ftlc_objc::id self, ::ftlc_objc::SEL _cmd";
@@ -4143,12 +4263,16 @@ struct Transpiler {
                                     body_out += ' ';
                                     body_out += mpn;
                                 }
+                            } else if (mp.type == "::ftlc_objc::AnyVoidPtr") {
+                                body_out += "void* __ftlc_vp_" + mpn;
+                            } else if (is_block_val_type(mp.type)) {
+                                body_out += "::ftlc_objc::id __ftlc_bp_" + mpn;
                             } else {
                                 body_out += mp.type;
                                 body_out += ' ';
                                 body_out += mpn;
                             }
-                            if (mp.type.starts_with("::ftlc_objc::Block<")) {
+                            if (is_block_val_type(mp.type)) {
                                 if (mp.type.starts_with("::ftlc_objc::Block<::ftlc_objc::id(")) {
                                     objc_ret_blocks[mpn] = mp.objc_cls;
                                 }
@@ -4158,11 +4282,24 @@ struct Transpiler {
                                 objc_var_class.erase(mpn);
                             } else if (mp.type == "::ftlc_objc::id" || !mp.objc_cls.empty()) {
                                 objc_var_class[mpn] = mp.objc_cls;
+                                var_struct_type.erase(mpn);
+                            } else if (struct_type_objc_fields.contains(mp.type)) {
+                                var_struct_type[mpn] = mp.type;
+                                objc_var_class.erase(mpn);
                             }
                         }
                         --brace_depth;
                         if (is_variadic_method) body_out += ", ...";
-                        body_out += ") {";
+                        body_out += ") { try {";
+                        for (const auto& mp : m_params) {
+                            if (mp.type == "::ftlc_objc::AnyVoidPtr") {
+                                std::string mpn = mangle_c_ident(mp.name);
+                                body_out += "\n    ::ftlc_objc::AnyVoidPtr " + mpn + "{__ftlc_vp_" + mpn + "};";
+                            } else if (is_block_val_type(mp.type)) {
+                                std::string mpn = mangle_c_ident(mp.name);
+                                body_out += "\n    " + mp.type + " " + mpn + " = ::ftlc_objc::block_from_abi<" + mp.type + ">(__ftlc_bp_" + mpn + ");";
+                            }
+                        }
                         // Bind any ivar referenced by a local `#define` macro in this file so macro expansion sees it
                         if (!is_class_method && !cls_name.empty() && !macro_used_idents.empty()) {
                             for (const auto& miv : macro_used_idents) {
@@ -4174,6 +4311,8 @@ struct Transpiler {
                                 }
                             }
                         }
+                        if (is_vp_ret) body_out += "\n    return ([&]() -> ::ftlc_objc::AnyVoidPtr {";
+                        else if (is_blk_ret) body_out += "\n    return ::ftlc_objc::block_to_abi(([&]() -> " + ret_type + " {";
                     }
                     ++brace_depth;
                     lower_range(m + 1, body_close, body_out, true);
@@ -4182,13 +4321,22 @@ struct Transpiler {
                     in_instance_method = saved_in_im;
                     in_goto_func = saved_goto;
                     objc_var_class = std::move(saved_id_vars);
+                    var_struct_type = std::move(saved_var_structs);
                     objc_ret_blocks = std::move(saved_ret_blks);
                     local_shadow_vars = std::move(saved_shadows);
                     objc_ptr_ptr_vars = std::move(saved_ptr_ptrs);
                     c_void_ptr_vars = std::move(saved_cvp);
                     if (!parse_only) {
                         body_out += trivia(body_close);
-                        body_out += "}\n";
+                        if (ret_type == "void") {
+                            body_out += "} catch (...) {} }\n";
+                        } else if (is_vp_ret) {
+                            body_out += "    })().ptr; } catch (...) { return nullptr; } }\n";
+                        } else if (is_blk_ret) {
+                            body_out += "    })()); } catch (...) { return nullptr; } }\n";
+                        } else {
+                            body_out += "} catch (...) { return std::type_identity_t<" + ret_type + ">{}; } }\n";
+                        }
                         if (kind == "@implementation" && !cls_name.empty() && !m_sel_real.empty()) {
                             auto is_ptr_abi = [](std::string_view t) {
                                 while (t.ends_with("const") || t.ends_with("volatile") || t.ends_with(" ")) {
@@ -4199,7 +4347,7 @@ struct Transpiler {
                                 return t.ends_with("*");
                             };
                             auto is_scalar_abi = [&](const std::string& t) {
-                                return t == "::ftlc_objc::id" || is_ptr_abi(t) || t == "long" || t == "unsigned long" ||
+                                return t == "::ftlc_objc::id" || t == "::ftlc_objc::AnyVoidPtr" || is_ptr_abi(t) || t == "long" || t == "unsigned long" ||
                                        t == "int" || t == "unsigned int" || t == "short" || t == "unsigned short" ||
                                        t == "char" || t == "signed char" || t == "unsigned char" || t == "bool" ||
                                        t == "double" || t == "float" || t == "long long" || t == "unsigned long long" ||
@@ -4209,7 +4357,7 @@ struct Transpiler {
                             };
                             const std::size_t mi = ++impl_method_idx;
                             const std::string mtag = fn_name + "_" + std::to_string(mi);
-                            const bool use_void_np = (ret_type == "void") || !is_scalar_abi(ret_type);
+                            const bool use_void_np = (ret_type == "void") || (!is_blk_ret && !is_scalar_abi(ret_type));
                             body_out += use_void_np ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_";
                             body_out += mtag;
                             body_out += ", ";
@@ -4219,30 +4367,62 @@ struct Transpiler {
                             for (const auto& mp : m_params) {
                                 if (mp.type.ends_with("]")) {
                                     body_out += ", nullptr";
+                                } else if (mp.type == "::ftlc_objc::AnyVoidPtr") {
+                                    body_out += ", reinterpret_cast<void*>(_v)";
+                                } else if (is_block_val_type(mp.type)) {
+                                    body_out += ", reinterpret_cast<::ftlc_objc::id>(_v)";
                                 } else if (mp.type == "::ftlc_objc::id" || is_ptr_abi(mp.type)) {
                                     body_out += ", reinterpret_cast<" + mp.type + ">(_v)";
                                 } else if (mp.type.ends_with("&")) {
                                     body_out += ", *reinterpret_cast<std::remove_reference_t<" + mp.type + ">*>(_v)";
                                 } else if (is_scalar_abi(mp.type)) {
                                     body_out += ", static_cast<" + mp.type + ">(_v)";
-                                } else if (mp.type.starts_with("struct ") || mp.type.starts_with("union ") || mp.type.starts_with("enum ")) {
-                                    body_out += ", std::type_identity_t<" + mp.type + ">{}";
                                 } else {
-                                    body_out += ", " + mp.type + "{}";
+                                    body_out += ", *reinterpret_cast<std::remove_reference_t<" + mp.type + ">*>(_v)";
                                 }
                             }
                             body_out += "))\n";
+                            bool may_have_struct = (ret_type != "void" && !is_blk_ret && !is_scalar_abi(ret_type));
+                            if (!may_have_struct) {
+                                for (const auto& mp : m_params) {
+                                    if (!is_scalar_abi(mp.type) && mp.type != "::ftlc_objc::AnyVoidPtr" &&
+                                        !mp.type.ends_with("]") &&
+                                        !mp.type.ends_with("&") && !is_block_val_type(mp.type)) {
+                                        may_have_struct = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            std::string reg_imp_fn = "__ftlc_np_" + mtag;
+                            if (may_have_struct && m_params.size() <= 14) {
+                                bool can_wrap = !ret_type.ends_with("]") && !ret_type.ends_with("&");
+                                for (const auto& mp : m_params) {
+                                    if (mp.type.ends_with("]") || mp.type.ends_with("&")) {
+                                        can_wrap = false;
+                                        break;
+                                    }
+                                }
+                                if (can_wrap) {
+                                    reg_imp_fn = "__ftlc_abi_" + mtag;
+                                    body_out += "static void* " + reg_imp_fn + "() { return ::ftlc_objc::wrap_struct_imp<" +
+                                                (is_vp_ret ? std::string("void*") : (is_blk_ret ? std::string("::ftlc_objc::id") : ret_type)) + ", ::ftlc_objc::id, ::ftlc_objc::SEL";
+                                    for (const auto& mp : m_params) {
+                                        body_out += ", " + (mp.type == "::ftlc_objc::AnyVoidPtr" ? std::string("void*") : (is_block_val_type(mp.type) ? std::string("::ftlc_objc::id") : mp.type));
+                                    }
+                                    body_out += ">(__ftlc_np_" + mtag + "()); }\n";
+                                }
+                            }
                             if (!is_class_method && !m_sel_real.empty()) {
                                 impl_defined_instance_sels.insert(m_sel_real);
                             }
                             if (external_direct_methods && impl_direct_pp_depth == 0) {
-                                external_direct_methods->push_back({is_class_method, m_sel_real, "__ftlc_np_" + mtag});
+                                external_direct_methods->push_back({is_class_method, m_sel_real, reg_imp_fn});
                             } else if (external_mlist_name.empty() && impl_direct_pp_depth == 0) {
-                                impl_direct_methods.push_back({is_class_method, m_sel_real, "__ftlc_np_" + mtag});
+                                impl_direct_methods.push_back({is_class_method, m_sel_real, reg_imp_fn});
                             } else {
                                 body_out += "static ::ftlc_objc::MethodRegNode __ftlc_mn_" + mtag + "{" +
                                             (is_class_method ? "true" : "false") + ", \"" + m_sel_real +
-                                            "\", __ftlc_np_" + mtag + "(), nullptr};\n";
+                                            "\", " + reg_imp_fn + "(), nullptr};\n";
                                 const std::string mlist_target = external_mlist_name.empty() ? ("__ftlc_mlist_" + reg_id) : external_mlist_name;
                                 body_out += "static const int __ftlc_mr_" + mtag +
                                             " = ::ftlc_objc::register_method_node(" + mlist_target +
@@ -4432,6 +4612,7 @@ struct Transpiler {
                             mtp.nsstring_macros = nsstring_macros;
                             mtp.selector_ret_types = selector_ret_types;
                             mtp.selector_ret_class = selector_ret_class;
+                            mtp.selector_param_types = selector_param_types;
                             mtp.class_selector_ret = class_selector_ret;
                             mtp.class_selector_ret_class = class_selector_ret_class;
                             mtp.class_selector_ret_elem = class_selector_ret_elem;
@@ -4580,7 +4761,8 @@ struct Transpiler {
                         if (auto dit = impl_ivar_dims.find(ivn); dit != impl_ivar_dims.end()) dims = dit->second;
                         auto git = impl_ivar_guards.find(ivn);
                         if (git != impl_ivar_guards.end() && git->second.second > 0) out += git->second.first;
-                        out += "    " + ivt + " " + ivn + dims + "{};\n";
+                        const std::string fty = (ivt == "::ftlc_objc::id" && dims.empty()) ? "::ftlc_objc::StrongId" : ivt;
+                        out += "    " + fty + " " + ivn + dims + "{};\n";
                         if (git != impl_ivar_guards.end()) {
                             for (int ei = 0; ei < git->second.second; ++ei) out += "#endif\n";
                         }
@@ -4623,24 +4805,33 @@ struct Transpiler {
                         IvarLookup iv = lookup_ivar_info(cls_name, iv_n);
                         if (!iv.found || iv.type.empty() || iv.type == "void" || iv.type.ends_with("]")) continue;
                         const std::string& pty = iv.type;
+                        const bool is_vp_pty = (pty == "::ftlc_objc::AnyVoidPtr");
+                        const bool is_blk_pty = is_block_val_type(pty);
+                        const std::string abi_pty = is_vp_pty ? std::string("void*") : (is_blk_pty ? std::string("::ftlc_objc::id") : pty);
                         if (!impl_defined_instance_sels.contains(pi.getter)) {
                             const std::size_t mi = ++impl_method_idx;
                             const std::string gfn = "__ftlc_syn_get_" + cls_name + "_" + std::to_string(mi);
-                            const bool use_void_np = !is_scalar_abi_p(pty);
-                            out += "\nstatic __attribute__((noinline)) " + pty + " " + gfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL) {\n";
-                            out += "    return " + iv.accessor + "(self)." + iv_n + ";\n}\n";
+                            const bool use_void_np = !is_vp_pty && !is_blk_pty && !is_scalar_abi_p(pty);
+                            out += "\nstatic __attribute__((noinline)) " + abi_pty + " " + gfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL) {\n";
+                            if (is_blk_pty) {
+                                out += "    return ::ftlc_objc::block_to_abi(" + iv.accessor + "(self)." + iv_n + ");\n}\n";
+                            } else {
+                                out += "    return " + iv.accessor + "(self)." + iv_n + (is_vp_pty ? ".ptr;\n}\n" : ";\n}\n");
+                            }
                             out += use_void_np ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_";
                             out += gfn + ", " + std::string(use_void_np ? "(void)" : "") + gfn +
                                    "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
                             impl_direct_methods.push_back({false, pi.getter, "__ftlc_np_" + gfn});
                             impl_defined_instance_sels.insert(pi.getter);
                         }
-                        const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty));
+                        const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty) || is_vp_pty || is_blk_pty);
                         if (!pi.is_readonly && assignable_ty && !impl_defined_instance_sels.contains(pi.setter)) {
                             const std::size_t mi = ++impl_method_idx;
                             const std::string sfn = "__ftlc_syn_set_" + cls_name + "_" + std::to_string(mi);
-                            out += "\nstatic __attribute__((noinline)) void " + sfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL, " + pty + " _val) {\n";
-                            if (pty == "::ftlc_objc::id" && pi.is_copy) {
+                            out += "\nstatic __attribute__((noinline)) void " + sfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL, " + abi_pty + " _val) {\n";
+                            if (is_blk_pty) {
+                                out += "    " + iv.accessor + "(self)." + iv_n + " = ::ftlc_objc::block_from_abi<" + pty + ">(_val);\n}\n";
+                            } else if (pty == "::ftlc_objc::id" && pi.is_copy) {
                                 out += "    ::ftlc_objc::store_copy(&" + iv.accessor + "(self)." + iv_n + ", _val);\n}\n";
                             } else if (pty == "::ftlc_objc::id" && pi.is_strong_obj) {
                                 out += "    ::ftlc_objc::store_strong(&" + iv.accessor + "(self)." + iv_n + ", _val);\n}\n";
@@ -4648,14 +4839,97 @@ struct Transpiler {
                                 out += "    " + iv.accessor + "(self)." + iv_n + " = _val;\n}\n";
                             }
                             std::string dummy_arg;
-                            if (pty == "::ftlc_objc::id" || is_ptr_abi_p(pty)) dummy_arg = "reinterpret_cast<" + pty + ">(_v)";
+                            if (is_vp_pty || is_blk_pty || pty == "::ftlc_objc::id" || is_ptr_abi_p(pty)) dummy_arg = "reinterpret_cast<" + abi_pty + ">(_v)";
                             else if (is_scalar_abi_p(pty)) dummy_arg = "static_cast<" + pty + ">(_v)";
-                            else if (pty.starts_with("struct ") || pty.starts_with("union ") || pty.starts_with("enum ")) dummy_arg = "std::type_identity_t<" + pty + ">{}";
-                            else dummy_arg = pty + "{}";
+                            else dummy_arg = "*reinterpret_cast<std::remove_reference_t<" + pty + ">*>(_v)";
                             out += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + sfn + ", (void)" + sfn +
                                    "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + dummy_arg + "))\n";
                             impl_direct_methods.push_back({false, pi.setter, "__ftlc_np_" + sfn});
                             impl_defined_instance_sels.insert(pi.setter);
+                        }
+                    }
+                }
+                // Synthesize getters/setters for `@synthesize`d properties (including protocol-declared properties)
+                for (const auto& [pname, iv_n] : impl_synth_map) {
+                    if (pname.empty() || iv_n.empty() || impl_dynamic_props.contains(pname)) continue;
+                    if (impl_ivar_guards.contains(iv_n) || impl_ivar_dims.contains(iv_n)) continue;
+                    IvarLookup iv = lookup_ivar_info(cls_name, iv_n);
+                    if (!iv.found || iv.type.empty() || iv.type == "void" || iv.type.ends_with("]")) continue;
+                    const std::string& pty = iv.type;
+                    const bool is_vp_pty = (pty == "::ftlc_objc::AnyVoidPtr");
+                    const bool is_blk_pty = is_block_val_type(pty);
+                    const std::string abi_pty = is_vp_pty ? std::string("void*") : (is_blk_pty ? std::string("::ftlc_objc::id") : pty);
+                    if (!impl_defined_instance_sels.contains(pname)) {
+                        const std::size_t mi = ++impl_method_idx;
+                        const std::string gfn = "__ftlc_syn_get_" + cls_name + "_" + std::to_string(mi);
+                        const bool use_void_np = !is_vp_pty && !is_blk_pty && !is_scalar_abi_p(pty);
+                        out += "\nstatic __attribute__((noinline)) " + abi_pty + " " + gfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL) {\n";
+                        if (is_blk_pty) {
+                            out += "    return ::ftlc_objc::block_to_abi(" + iv.accessor + "(self)." + iv_n + ");\n}\n";
+                        } else {
+                            out += "    return " + iv.accessor + "(self)." + iv_n + (is_vp_pty ? ".ptr;\n}\n" : ";\n}\n");
+                        }
+                        out += use_void_np ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_";
+                        out += gfn + ", " + std::string(use_void_np ? "(void)" : "") + gfn +
+                               "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
+                        impl_direct_methods.push_back({false, pname, "__ftlc_np_" + gfn});
+                        impl_defined_instance_sels.insert(pname);
+                    }
+                    std::string sname = "set";
+                    sname += static_cast<char>(std::toupper(static_cast<unsigned char>(pname[0])));
+                    sname += pname.substr(1);
+                    sname += ':';
+                    const bool assignable_ty = (!pty.starts_with("const ") || is_ptr_abi_p(pty) || is_vp_pty || is_blk_pty);
+                    if (assignable_ty && !impl_defined_instance_sels.contains(sname)) {
+                        const std::size_t mi = ++impl_method_idx;
+                        const std::string sfn = "__ftlc_syn_set_" + cls_name + "_" + std::to_string(mi);
+                        out += "\nstatic __attribute__((noinline)) void " + sfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL, " + abi_pty + " _val) {\n";
+                        if (is_blk_pty) {
+                            out += "    " + iv.accessor + "(self)." + iv_n + " = ::ftlc_objc::block_from_abi<" + pty + ">(_val);\n}\n";
+                        } else if (pty == "::ftlc_objc::id") {
+                            out += "    ::ftlc_objc::store_strong(&" + iv.accessor + "(self)." + iv_n + ", _val);\n}\n";
+                        } else {
+                            out += "    " + iv.accessor + "(self)." + iv_n + " = _val;\n}\n";
+                        }
+                        std::string dummy_arg;
+                        if (is_vp_pty || is_blk_pty || pty == "::ftlc_objc::id" || is_ptr_abi_p(pty)) dummy_arg = "reinterpret_cast<" + abi_pty + ">(_v)";
+                        else if (is_scalar_abi_p(pty)) dummy_arg = "static_cast<" + pty + ">(_v)";
+                        else dummy_arg = "*reinterpret_cast<std::remove_reference_t<" + pty + ">*>(_v)";
+                        out += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + sfn + ", (void)" + sfn +
+                               "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + dummy_arg + "))\n";
+                        impl_direct_methods.push_back({false, sname, "__ftlc_np_" + sfn});
+                        impl_defined_instance_sels.insert(sname);
+                    }
+                }
+                // Synthesize KVC setters for declared object ivars (e.g. IBOutlets) so Nib loading connects outlets cleanly
+                if (auto iit = class_ivars.find(cls_name); iit != class_ivars.end()) {
+                    auto emit_ivar_setter = [&](const std::string& sel_name, const std::string& iv_n, const std::string& acc) {
+                        if (impl_defined_instance_sels.contains(sel_name)) return;
+                        const std::size_t mi = ++impl_method_idx;
+                        const std::string sfn = "__ftlc_syn_ivset_" + cls_name + "_" + std::to_string(mi);
+                        out += "\nstatic __attribute__((noinline)) void " + sfn + "(::ftlc_objc::id self, ::ftlc_objc::SEL, ::ftlc_objc::id _val) {\n";
+                        out += "    ::ftlc_objc::store_strong(&" + acc + "(self)." + iv_n + ", _val);\n}\n";
+                        out += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + sfn + ", (void)" + sfn +
+                               "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), reinterpret_cast<::ftlc_objc::id>(_v)))\n";
+                        impl_direct_methods.push_back({false, sel_name, "__ftlc_np_" + sfn});
+                        impl_defined_instance_sels.insert(sel_name);
+                    };
+                    for (const auto& [iv_n, iv_ty] : iit->second) {
+                        if (iv_ty != "::ftlc_objc::id" || iv_n.empty()) continue;
+                        if (impl_ivar_guards.contains(iv_n) || impl_ivar_dims.contains(iv_n)) continue;
+                        IvarLookup iv = lookup_ivar_info(cls_name, iv_n);
+                        if (!iv.found || iv.type != "::ftlc_objc::id") continue;
+                        std::string s1 = "set";
+                        s1 += static_cast<char>(std::toupper(static_cast<unsigned char>(iv_n[0])));
+                        s1 += iv_n.substr(1);
+                        s1 += ':';
+                        emit_ivar_setter(s1, iv_n, iv.accessor);
+                        if (iv_n[0] == '_' && iv_n.size() > 1) {
+                            std::string s2 = "set";
+                            s2 += static_cast<char>(std::toupper(static_cast<unsigned char>(iv_n[1])));
+                            s2 += iv_n.substr(2);
+                            s2 += ':';
+                            emit_ivar_setter(s2, iv_n, iv.accessor);
                         }
                     }
                 }
@@ -4674,8 +4948,8 @@ struct Transpiler {
                         if (dm.is_class) out += "    ::ftlc_objc::replace_class_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
                         else out += "    ::ftlc_objc::replace_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
                     }
-                    out += "    return 1;\n}\n";
-                    out += "static const int __ftlc_objc_reg_" + reg_id + "_init = __ftlc_objc_reg_" + reg_id + "_fn();\n";
+                    out += "    return 1;\n}\n#define __FTLC_HAS_REG_" + reg_id + " 1\n";
+                    file_reg_entries.push_back(FileRegEntry{reg_id, cls_name, super_name, true});
                 } else {
                     out += "    ::ftlc_objc::Class _c = ::ftlc_objc::allocate_class(\"" + cls_name + "\", \"" + super_name + "\");\n";
                     out += "    for (auto* _n = __ftlc_mlist_" + reg_id + "; _n; _n = _n->next) {\n";
@@ -4686,8 +4960,23 @@ struct Transpiler {
                         if (dm.is_class) out += "    ::ftlc_objc::add_class_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
                         else out += "    ::ftlc_objc::add_method(_c, \"" + dm.sel + "\", " + dm.np_fn + "());\n";
                     }
-                    out += "    ::ftlc_objc::register_class(_c);\n    return 1;\n}\n";
-                    out += "static const int __ftlc_objc_reg_" + reg_id + "_init = __ftlc_objc_reg_" + reg_id + "_fn();\n#ifdef GPBObjCClassDeclaration\n#ifndef __FTLC_GPB_CLS_DEF\n#define __FTLC_GPB_CLS_DEF\nstruct GPBObjcClass_t { void* isa; };\n#endif\nconst GPBObjcClass_t OBJC_CLASS_$_" + cls_name + " = {};\n#endif\n";
+                    {
+                        std::unordered_set<std::string> emitted_protos;
+                        auto emit_plist = [&](const std::vector<std::string>& pl) {
+                            for (const auto& pn : pl) {
+                                if (!pn.empty() && emitted_protos.insert(pn).second) {
+                                    out += "    ::ftlc_objc::add_protocol(_c, \"" + pn + "\");\n";
+                                }
+                            }
+                        };
+                        if (auto pit = class_protocols.find(cls_name); pit != class_protocols.end()) emit_plist(pit->second);
+                        if (project_class_protocols_ptr) {
+                            if (auto pit = project_class_protocols_ptr->find(cls_name); pit != project_class_protocols_ptr->end()) emit_plist(pit->second);
+                        }
+                    }
+                    out += "    ::ftlc_objc::register_class(_c);\n    return 1;\n}\n#define __FTLC_HAS_REG_" + reg_id + " 1\n";
+                    file_reg_entries.push_back(FileRegEntry{reg_id, cls_name, super_name, false});
+                    out += "#ifdef GPBObjCClassDeclaration\n#ifndef __FTLC_GPB_CLS_DEF\n#define __FTLC_GPB_CLS_DEF\nstruct GPBObjcClass_t { void* isa; };\n#endif\nconst GPBObjcClass_t OBJC_CLASS_$_" + cls_name + " = {};\n#endif\n";
                 }
             }
         }
@@ -5216,11 +5505,143 @@ struct Transpiler {
             return lower_at(i, limit, out);
         }
         if (!parse_only && k == TokKind::Caret) {
+            auto is_dispatch_after_blk = [&]() -> bool {
+                int depth = 0;
+                for (std::size_t p = i; p > 0; --p) {
+                    TokKind pk = toks[p - 1].kind;
+                    if (pk == TokKind::RParen || pk == TokKind::RBracket || pk == TokKind::RBrace) {
+                        ++depth;
+                    } else if (pk == TokKind::LParen) {
+                        if (depth == 0) {
+                            return p >= 2 && toks[p - 2].kind == TokKind::Ident &&
+                                   (text(p - 2) == "dispatch_after" || text(p - 2) == "dispatch_async" ||
+                                    text(p - 2) == "dispatch_barrier_async" ||
+                                    text(p - 2) == "dispatch_source_set_event_handler" ||
+                                    text(p - 2) == "dispatch_source_set_cancel_handler");
+                        }
+                        --depth;
+                    } else if (pk == TokKind::LBracket || pk == TokKind::LBrace) {
+                        if (depth == 0) return false;
+                        --depth;
+                    } else if (pk == TokKind::Semi && depth == 0) {
+                        return false;
+                    }
+                }
+                return false;
+            };
+            auto is_escaping_sel_word = [](std::string_view sn) -> bool {
+                return sn.contains("Completion") || sn.contains("completion") ||
+                       sn.contains("Callback") || sn.contains("callback") ||
+                       sn.contains("Handler") || sn.contains("handler") ||
+                       sn.contains("Async") || sn.contains("async") ||
+                       sn.contains("After") || sn.contains("after") ||
+                       sn.contains("Reply") || sn.contains("reply") ||
+                       sn.contains("Observe") || sn.contains("observe") ||
+                       sn.contains("Listen") || sn.contains("listen") ||
+                       sn.contains("Watch") || sn.contains("watch") ||
+                       sn.contains("Subscribe") || sn.contains("subscribe") ||
+                       sn.contains("Notification") || sn.contains("notification") ||
+                       sn.contains("Schedule") || sn.contains("schedule") ||
+                       sn.contains("Enqueue") || sn.contains("enqueue") ||
+                       sn.contains("Factory") || sn.contains("factory") ||
+                       sn.contains("RateLimited") || sn.contains("Delayed") ||
+                       sn.contains("Deferred") || sn.contains("Timer") || sn.contains("timer") ||
+                       sn.starts_with("when") || sn == "ready" || sn.contains("Ready") ||
+                       sn == "then" || sn == "catchError" || sn == "onQueue";
+            };
+            auto is_escaping_completion_blk = [&]() -> bool {
+                if (is_dispatch_after_blk()) return true;
+                if (i >= 2 && toks[i - 1].kind == TokKind::Colon && toks[i - 2].kind == TokKind::Ident) {
+                    if (is_escaping_sel_word(text(i - 2))) return true;
+                    // Also check earlier selector keywords of the enclosing `[recv selPart1:... block:^{...}]`
+                    int bd = 0, pd = 0, cd = 0;
+                    for (std::size_t k = i; k > 1; ) {
+                        --k;
+                        TokKind kk = toks[k].kind;
+                        if (kk == TokKind::RBracket) ++bd;
+                        else if (kk == TokKind::LBracket) {
+                            if (bd == 0) break;
+                            --bd;
+                        } else if (kk == TokKind::RParen) ++pd;
+                        else if (kk == TokKind::LParen) { if (pd > 0) --pd; }
+                        else if (kk == TokKind::RBrace) ++cd;
+                        else if (kk == TokKind::LBrace) {
+                            if (cd == 0) break;
+                            --cd;
+                        } else if (bd == 0 && pd == 0 && cd == 0 &&
+                                   kk == TokKind::Colon && toks[k - 1].kind == TokKind::Ident) {
+                            if (is_escaping_sel_word(text(k - 1))) return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            auto collect_by_val_caps = [&](std::size_t bstart, std::size_t bend,
+                                           const std::unordered_set<std::string>& extra_locals,
+                                           std::vector<std::string>& retain_caps) -> bool {
+                std::unordered_set<std::string> block_locals = extra_locals;
+                for (std::size_t t = bstart; t < bend; ++t) {
+                    if (toks[t].kind == TokKind::Ident) {
+                        TokKind pk = (t > bstart) ? toks[t - 1].kind : TokKind::Eof;
+                        if (pk == TokKind::Star || pk == TokKind::Ident || pk == TokKind::RParen) {
+                            if (t + 1 < bend && (text(t + 1) == "=" || toks[t + 1].kind == TokKind::Semi)) {
+                                block_locals.insert(mangle_c_ident(text(t)));
+                            }
+                        }
+                    }
+                }
+                std::unordered_set<std::string> seen_caps;
+                int pp_depth = 0;
+                for (std::size_t t = bstart; t < bend; ++t) {
+                    if (toks[t].kind == TokKind::Preproc) {
+                        std::string_view pr = text(t);
+                        if (pr.starts_with("#if")) ++pp_depth;
+                        else if (pr.starts_with("#endif") && pp_depth > 0) --pp_depth;
+                        continue;
+                    }
+                    if (pp_depth > 0) continue;
+                    if (toks[t].kind == TokKind::Ident) {
+                        std::string_view idw = text(t);
+                        if (idw == "test_and_set" || idw.starts_with("atomic_")) return false;
+                        TokKind prev_k = (t > bstart) ? toks[t - 1].kind : TokKind::Eof;
+                        TokKind next_k = (t + 1 < bend) ? toks[t + 1].kind : TokKind::Eof;
+                        if (prev_k != TokKind::Dot && prev_k != TokKind::Arrow &&
+                            next_k != TokKind::Colon && next_k != TokKind::LParen) {
+                            std::string m = mangle_c_ident(idw);
+                            if (!block_locals.contains(m)) {
+                                if (((in_method_body && m == "self") || objc_var_class.contains(m)) &&
+                                    seen_caps.insert(m).second) {
+                                    retain_caps.push_back(m);
+                                } else if (auto sit = var_struct_type.find(m); sit != var_struct_type.end()) {
+                                    if (auto fit = struct_type_objc_fields.find(sit->second); fit != struct_type_objc_fields.end()) {
+                                        for (const auto& fld : fit->second) {
+                                            std::string mf = m + "." + fld;
+                                            if (seen_caps.insert(mf).second) retain_caps.push_back(mf);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return true;
+            };
             // `^{ ... }`
             if (i + 1 < limit && toks[i + 1].kind == TokKind::LBrace) {
                 std::size_t close = find_matching(i + 1);
                 if (close < limit) {
-                    out += "[&]() {";
+                    bool by_val = is_escaping_completion_blk();
+                    std::vector<std::string> retain_caps;
+                    if (by_val) by_val = collect_by_val_caps(i + 2, close, {}, retain_caps);
+                    if (by_val) {
+                        out += "[=";
+                        for (std::size_t ci = 0; ci < retain_caps.size(); ++ci) {
+                            out += ", _ftlc_rc" + std::to_string(ci) + " = ::ftlc_objc::retain_capture(" + retain_caps[ci] + ")";
+                        }
+                        out += "]() mutable {";
+                    } else {
+                        out += "[&]() {";
+                    }
                     lower_range(i + 2, close, out, true);
                     out += trivia(close);
                     out += '}';
@@ -5236,11 +5657,19 @@ struct Transpiler {
                         auto saved_blk_vars = objc_var_class;
                         auto saved_blk_sh = local_shadow_vars;
                         bool saved_bp = in_block_params;
-                        // Record block parameter names as shadows so they don't rewrite to ivars
+                        // Record block parameter names as shadows (and Obj-C object vars)
+                        std::unordered_set<std::string> param_names;
                         for (std::size_t p = i + 2; p < pc; ++p) {
                             if (toks[p].kind == TokKind::Ident &&
                                 (p + 1 == pc || toks[p + 1].kind == TokKind::Comma)) {
-                                local_shadow_vars.insert(mangle_c_ident(text(p)));
+                                std::string pm = mangle_c_ident(text(p));
+                                local_shadow_vars.insert(pm);
+                                param_names.insert(pm);
+                                if (p > i + 2 && (toks[p - 1].kind == TokKind::GT ||
+                                                  (toks[p - 1].kind == TokKind::Ident && text(p - 1) == "id") ||
+                                                  (toks[p - 1].kind == TokKind::Star && p >= i + 4 && toks[p - 2].kind == TokKind::Ident && is_known_objc_class(text(p - 2))))) {
+                                    objc_var_class[pm] = "id";
+                                }
                             }
                         }
                         const bool is_nil_colon_ternary =
@@ -5263,11 +5692,22 @@ struct Transpiler {
                             needs_runtime = true;
                             out += "::ftlc_objc::to_id(";
                         }
-                        out += "[&](";
+                        bool by_val_p = is_escaping_completion_blk();
+                        std::vector<std::string> retain_caps_p;
+                        if (by_val_p) by_val_p = collect_by_val_caps(pc + 2, close, param_names, retain_caps_p);
+                        if (by_val_p) {
+                            out += "[=";
+                            for (std::size_t ci = 0; ci < retain_caps_p.size(); ++ci) {
+                                out += ", _ftlc_rc" + std::to_string(ci) + " = ::ftlc_objc::retain_capture(" + retain_caps_p[ci] + ")";
+                            }
+                            out += "](";
+                        } else {
+                            out += "[&](";
+                        }
                         in_block_params = true;
                         lower_range(i + 2, pc, out, false);
                         in_block_params = saved_bp;
-                        out += ") {";
+                        out += by_val_p ? ") mutable {" : ") {";
                         ++brace_depth;
                         lower_range(pc + 2, close, out, true);
                         --brace_depth;
@@ -5535,6 +5975,24 @@ struct Transpiler {
                                 } else {
                                     objc_var_class[vn] = std::string(s);
                                     if (!gen_elem_cls.empty()) objc_elem_class[vn] = gen_elem_cls;
+                                    // Obj-C ARC zero-initializes uninitialized local object pointers (`NSError *error;`) to nil
+                                    const bool decl_pos = (i == 0 ||
+                                                           toks[i - 1].kind == TokKind::Semi ||
+                                                           toks[i - 1].kind == TokKind::LBrace ||
+                                                           toks[i - 1].kind == TokKind::RBrace ||
+                                                           toks[i - 1].kind == TokKind::Colon ||
+                                                           text(i - 1) == "__block" ||
+                                                           text(i - 1) == "static" ||
+                                                           text(i - 1) == "__weak" ||
+                                                           text(i - 1) == "__strong" ||
+                                                           text(i - 1) == "__autoreleasing");
+                                    if (in_method_body && brace_depth > 0 && decl_pos &&
+                                        sc + 1 < limit && toks[sc + 1].kind == TokKind::Semi) {
+                                        needs_runtime = true;
+                                        const bool is_st = (i > 0 && text(i - 1) == "static");
+                                        out += std::string(is_st ? "::ftlc_objc::StrongId " : "::ftlc_objc::id ") + vn + " = nullptr";
+                                        return sc + 1;
+                                    }
                                 }
                             }
                         }
@@ -5546,12 +6004,19 @@ struct Transpiler {
                         objc_var_class[mangle_c_ident(text(rp + 2))] = std::string(text(i + 2));
                     }
                 } else if (i + 1 < limit && toks[i + 1].kind == TokKind::Ident &&
+                           struct_type_objc_fields.contains(std::string(s))) {
+                    std::string vn = mangle_c_ident(text(i + 1));
+                    objc_var_class.erase(vn);
+                    var_struct_type[vn] = std::string(s);
+                } else if (i + 1 < limit && toks[i + 1].kind == TokKind::Ident &&
                            (s == "NSRect" || s == "CGRect" || s == "NSPoint" || s == "CGPoint" ||
                             s == "NSSize" || s == "CGSize" || s == "NSRange" || s == "NSEdgeInsets" ||
                             s == "int" || s == "long" || s == "double" || s == "float" || s == "bool" ||
                             s == "BOOL" || s == "NSInteger" || s == "NSUInteger" || s == "CGFloat" ||
                             s == "size_t" || s == "char" || s == "unichar")) {
-                    objc_var_class.erase(mangle_c_ident(text(i + 1)));
+                    std::string vn = mangle_c_ident(text(i + 1));
+                    objc_var_class.erase(vn);
+                    var_struct_type.erase(vn);
                 }
             }
             // In `.m` files, track `const void *p` and `void *p` variables/params so implicit C `void *` -> `T*` / `const T*` / `Class` works in C++
@@ -5887,6 +6352,7 @@ struct Transpiler {
                             lower_range(rp_caret + 2, args_close, args_s, false);
                             if (args_s == "void" || args_s == " void") args_s.clear();
                             if (!bname.empty()) {
+                                block_typedefs.insert(bname);
                                 out += "using " + bname + " = ::ftlc_objc::Block<" + normalize_objc_type(ret_s) + "(" + args_s + ")>";
                                 return args_close + 1;
                             }
@@ -6274,6 +6740,7 @@ struct Transpiler {
                 return limit;
             }
             auto saved_vars = objc_var_class;
+            auto saved_vstructs = var_struct_type;
             auto saved_cvp = c_void_ptr_vars;
             const bool saved_goto = in_goto_func;
             if (brace_depth == 0) {
@@ -6307,6 +6774,7 @@ struct Transpiler {
             lower_range(i + 1, close, out, true);
             --brace_depth;
             objc_var_class = std::move(saved_vars);
+            var_struct_type = std::move(saved_vstructs);
             c_void_ptr_vars = std::move(saved_cvp);
             in_goto_func = saved_goto;
             if (!parse_only) {
@@ -6532,8 +7000,13 @@ struct Transpiler {
             }
             // Also detect C/C++ struct/union/class Obj-C pointer / `id<Proto>` fields: `class Foo { ... NSString *_haystack; id<Del> delegate; ... };`
             if (k == TokKind::Ident && (text(i) == "struct" || text(i) == "union" || text(i) == "class")) {
+                const bool is_c_struct = (text(i) == "struct");
+                std::string tag_name;
                 std::size_t lb = i + 1;
-                if (lb < n && toks[lb].kind == TokKind::Ident) ++lb;
+                if (lb < n && toks[lb].kind == TokKind::Ident) {
+                    tag_name = std::string(text(lb));
+                    ++lb;
+                }
                 // Skip optional C++ inheritance `: public Base` before `{`
                 if (lb < n && toks[lb].kind == TokKind::Colon) {
                     while (lb < n && toks[lb].kind != TokKind::LBrace && toks[lb].kind != TokKind::Semi) ++lb;
@@ -6541,6 +7014,7 @@ struct Transpiler {
                 if (lb < n && toks[lb].kind == TokKind::LBrace) {
                     std::size_t rb = find_matching(lb);
                     if (rb < n) {
+                        std::vector<std::string> own_objc_fields;
                         std::size_t f = lb + 1;
                         while (f < rb) {
                             std::size_t fs = f;
@@ -6553,21 +7027,37 @@ struct Transpiler {
                             if (f > fs + 1 && toks[f - 1].kind == TokKind::Ident) {
                                 std::string fname(text(f - 1));
                                 std::string fcls;
-                                bool has_star = false;
+                                int star_cnt = 0;
                                 bool has_id = false;
+                                bool unretained = false;
                                 for (std::size_t q = fs; q < f - 1; ++q) {
-                                    if (toks[q].kind == TokKind::Star) has_star = true;
+                                    if (toks[q].kind == TokKind::Star) ++star_cnt;
                                     else if (toks[q].kind == TokKind::Ident) {
                                         std::string_view qt = text(q);
                                         if (qt == "id") has_id = true;
+                                        else if (qt == "__unsafe_unretained" || qt == "__weak") unretained = true;
                                         else if (is_known_objc_class(qt) || (has_id && q > fs && toks[q - 1].kind == TokKind::LT)) {
                                             fcls = std::string(qt);
                                         }
                                     }
                                 }
-                                if ((has_star && !fcls.empty()) || has_id) struct_objc_fields.try_emplace(fname, fcls);
+                                if ((star_cnt > 0 && !fcls.empty()) || has_id) {
+                                    struct_objc_fields.try_emplace(fname, fcls);
+                                    if (is_c_struct && !unretained && ((star_cnt == 1 && !fcls.empty()) || (has_id && star_cnt == 0))) {
+                                        own_objc_fields.push_back(fname);
+                                    }
+                                }
                             }
                             if (f < rb && toks[f].kind == TokKind::Semi) ++f;
+                        }
+                        if (is_c_struct && !own_objc_fields.empty()) {
+                            if (!tag_name.empty()) {
+                                struct_type_objc_fields[tag_name] = own_objc_fields;
+                                struct_type_objc_fields["struct " + tag_name] = own_objc_fields;
+                            }
+                            if (i > 0 && text(i - 1) == "typedef" && rb + 1 < n && toks[rb + 1].kind == TokKind::Ident) {
+                                struct_type_objc_fields[std::string(text(rb + 1))] = std::move(own_objc_fields);
+                            }
                         }
                     }
                 }
@@ -6709,6 +7199,40 @@ struct Transpiler {
                 final_out += "#include \"ftlc_objc.hpp\"\n";
             }
             final_out += body;
+            if (!file_reg_entries.empty()) {
+                std::unordered_map<std::string, std::size_t> cls_def_idx;
+                for (std::size_t idx = 0; idx < file_reg_entries.size(); ++idx) {
+                    if (!file_reg_entries[idx].is_category) {
+                        cls_def_idx.emplace(file_reg_entries[idx].cls_name, idx);
+                    }
+                }
+                std::vector<std::uint8_t> state(file_reg_entries.size(), 0);
+                std::vector<std::size_t> order;
+                order.reserve(file_reg_entries.size());
+                auto visit = [&](auto&& self_v, std::size_t idx) -> void {
+                    if (state[idx] != 0) return;
+                    state[idx] = 1;
+                    const auto& e = file_reg_entries[idx];
+                    if (e.is_category) {
+                        if (auto it = cls_def_idx.find(e.cls_name); it != cls_def_idx.end()) {
+                            self_v(self_v, it->second);
+                        }
+                    } else if (!e.super_name.empty()) {
+                        if (auto it = cls_def_idx.find(e.super_name); it != cls_def_idx.end()) {
+                            self_v(self_v, it->second);
+                        }
+                    }
+                    state[idx] = 2;
+                    order.push_back(idx);
+                };
+                for (std::size_t idx = 0; idx < file_reg_entries.size(); ++idx) visit(visit, idx);
+                final_out += "\nstatic __attribute__((noinline)) int __ftlc_objc_file_reg_fn() {\n";
+                for (std::size_t idx : order) {
+                    const std::string& rid = file_reg_entries[idx].reg_id;
+                    final_out += "#ifdef __FTLC_HAS_REG_" + rid + "\n    __ftlc_objc_reg_" + rid + "_fn();\n#endif\n";
+                }
+                final_out += "    return 1;\n}\nstatic const int __ftlc_objc_file_reg_init = __ftlc_objc_file_reg_fn();\n";
+            }
         }
         return true;
     }

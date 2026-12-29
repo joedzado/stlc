@@ -4,8 +4,11 @@
 #include "swift_rt.hpp"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 
 // Automatic Swift <-> Objective-C value/object marshaling for stlc.
 namespace ftlc_bridge {
@@ -77,6 +80,15 @@ struct ObjCObject {
     template <typename _A0, typename _A1, typename... _As>
     ObjCObject(const _A0&, const _A1&, const _As&...) : raw(nullptr) {}
     operator ::ftlc_objc::id() const { return raw; }
+    void _copy_nsdata_bytes(std::vector<std::uint8_t>& out) const {
+        if (raw) {
+            static ::ftlc_objc::SEL s_len = ::ftlc_objc::sel("length");
+            static ::ftlc_objc::SEL s_bytes = ::ftlc_objc::sel("bytes");
+            const unsigned long n = ::ftlc_objc::msg_send<unsigned long>(raw, s_len);
+            const auto* p = static_cast<const std::uint8_t*>(::ftlc_objc::msg_send<const void*>(raw, s_bytes));
+            if (p && n > 0) out.assign(p, p + n);
+        }
+    }
     explicit operator bool() const { return raw != nullptr; }
     bool operator==(const ObjCObject& o) const { return raw == o.raw; }
     bool operator!=(const ObjCObject& o) const { return raw != o.raw; }
@@ -161,11 +173,18 @@ inline const NSStringName NSStringName::sRGB{"kCGColorSpaceSRGB"};
 inline const NSStringName NSStringName::genericRGB{"NSGenericRGBColorSpace"};
 inline ::ftlc_objc::id to_objc(const ::swiftrt::EmptyInit&) { return nullptr; }
 inline ::ftlc_objc::id to_objc(const NSStringName& n) { return to_objc(n.rawValue); }
+inline ::ftlc_objc::id to_objc(const ::swiftrt::Data& d) {
+    static ::ftlc_objc::Class cls = ::ftlc_objc::get_class("NSData");
+    static ::ftlc_objc::SEL s_dwb = ::ftlc_objc::sel("dataWithBytes:length:");
+    return ::ftlc_objc::msg_send<::ftlc_objc::id>(cls, s_dwb,
+        static_cast<const void*>(d.bytes.data()), static_cast<unsigned long>(d.bytes.size()));
+}
 
 template <typename T>
 requires (!std::is_base_of_v<ObjCObject, std::decay_t<T>> &&
           !std::is_same_v<std::decay_t<T>, std::string> &&
           !std::is_same_v<std::decay_t<T>, ::swiftrt::Array<std::string>> &&
+          !std::is_same_v<std::decay_t<T>, ::swiftrt::Data> &&
           !std::is_same_v<std::decay_t<T>, ::swiftrt::Any> &&
           !std::is_same_v<std::decay_t<T>, std::nullptr_t> &&
           !std::is_same_v<std::decay_t<T>, std::nullopt_t> &&
@@ -173,20 +192,26 @@ requires (!std::is_base_of_v<ObjCObject, std::decay_t<T>> &&
           !std::is_pointer_v<std::decay_t<T>> &&
           !::swiftrt::is_optional_v<std::decay_t<T>>)
 inline auto to_objc(const T& v) {
-    if constexpr (std::is_enum_v<std::decay_t<T>>) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_enum_v<D>) {
         return static_cast<long>(v);
-    } else if constexpr (std::is_trivially_copyable_v<std::decay_t<T>> &&
+    } else if constexpr (requires { &D::operator(); }) {
+        return static_cast<::ftlc_objc::id>(::ftlc_objc::make_apple_noop_block());
+    } else if constexpr (std::is_trivially_copyable_v<D> &&
                          (requires { v.origin; v.size; } || requires { v.width; v.height; } ||
                           requires { v.x; v.y; } || requires { v.location; v.length; } ||
                           requires { v.top; v.left; v.bottom; v.right; } ||
-                          (std::is_standard_layout_v<std::decay_t<T>> && !std::is_empty_v<std::decay_t<T>> &&
+                          (std::is_aggregate_v<D> && std::is_standard_layout_v<D> && !std::is_empty_v<D> &&
                            !requires { v.raw; } && !requires { v.rawValue; } && !requires { v.lowerBound; } &&
-                           !requires { typename std::decay_t<T>::_is_ftlc_dot; }))) {
+                           !requires { typename D::_is_ftlc_dot; }))) {
         return v;
     } else if constexpr (requires { v.raw; }) {
         return static_cast<::ftlc_objc::id>(v.raw);
     } else if constexpr (requires { v.rawValue; }) {
         return to_objc(v.rawValue);
+    } else if constexpr (!std::is_aggregate_v<D> && std::is_class_v<D> && !std::is_default_constructible_v<D> &&
+                         !requires { typename D::_is_ftlc_dot; } && !requires { v.lowerBound; }) {
+        return static_cast<::ftlc_objc::id>(::ftlc_objc::make_apple_noop_block());
     } else {
         return static_cast<::ftlc_objc::id>(nullptr);
     }
@@ -230,8 +255,28 @@ inline T from_objc(::ftlc_objc::id v) {
             out.append(from_objc<std::string>(elem));
         }
         return out;
+    } else if constexpr (!std::is_same_v<T, std::string> &&
+                         requires(T a) { typename T::value_type; a.append(std::declval<typename T::value_type>()); }) {
+        T out;
+        if (!v) return out;
+        static ::ftlc_objc::SEL s_count = ::ftlc_objc::sel("count");
+        static ::ftlc_objc::SEL s_at = ::ftlc_objc::sel("objectAtIndex:");
+        const unsigned long n = ::ftlc_objc::msg_send<unsigned long>(v, s_count);
+        for (unsigned long i = 0; i < n; ++i) {
+            ::ftlc_objc::id elem = ::ftlc_objc::msg_send<::ftlc_objc::id>(v, s_at, i);
+            out.append(from_objc<typename T::value_type>(elem));
+        }
+        return out;
     } else if constexpr (std::is_same_v<T, ::swiftrt::Data>) {
-        return ::swiftrt::Data{};
+        ::swiftrt::Data out;
+        if (v) {
+            static ::ftlc_objc::SEL s_len = ::ftlc_objc::sel("length");
+            static ::ftlc_objc::SEL s_bytes = ::ftlc_objc::sel("bytes");
+            const unsigned long n = ::ftlc_objc::msg_send<unsigned long>(v, s_len);
+            const auto* p = static_cast<const std::uint8_t*>(::ftlc_objc::msg_send<const void*>(v, s_bytes));
+            if (p && n > 0) out.bytes.assign(p, p + n);
+        }
+        return out;
     } else if constexpr (std::is_same_v<T, ::swiftrt::Dict<std::string, std::string>>) {
         return ::swiftrt::Dict<std::string, std::string>{};
     } else if constexpr (requires { typename T::value_type; std::declval<T>().has_value(); }) {
@@ -283,6 +328,89 @@ inline T from_objc(const U& v) {
         return static_cast<T>(v);
     } else {
         return T{};
+    }
+}
+
+inline void*& swift_instance_slot(std::size_t type_hash, void* obj) {
+    struct Key {
+        std::size_t tag;
+        void* obj;
+        bool operator==(const Key&) const = default;
+    };
+    struct Hash {
+        std::size_t operator()(const Key& k) const noexcept {
+            return (k.tag * 0x9e3779b97f4a7c15ULL) ^ reinterpret_cast<std::uintptr_t>(k.obj);
+        }
+    };
+    static std::mutex mu;
+    static std::unordered_map<Key, void*, Hash> map;
+    std::lock_guard<std::mutex> lk(mu);
+    return map[Key{type_hash, obj}];
+}
+
+template <typename T>
+inline T& swift_instance(::ftlc_objc::id obj) {
+    constexpr std::size_t th = []() constexpr {
+        std::size_t h = 14695981039346656037ULL;
+        for (const char* p = __PRETTY_FUNCTION__; *p; ++p) {
+            h ^= static_cast<unsigned char>(*p);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }();
+    void*& ptr = swift_instance_slot(th, obj);
+    if (!ptr) {
+        if constexpr (std::is_constructible_v<T, ::ftlc_objc::id>) {
+            ptr = new T(obj);
+        } else {
+            ptr = new T();
+        }
+    }
+    return *static_cast<T*>(ptr);
+}
+
+template <typename F, typename V>
+inline void set_swift_prop(F& field, V val) {
+    using DF = std::decay_t<F>;
+    using DV = std::decay_t<V>;
+    if constexpr (requires { field.has_value(); field.reset(); }) {
+        using Inner = typename DF::value_type;
+        if constexpr (std::is_pointer_v<DV>) {
+            if (!val) { field.reset(); return; }
+        }
+        constexpr bool inner_ok = std::is_base_of_v<ObjCObject, Inner> ||
+                                  requires { typename Inner::_has_any_ctor; } ||
+                                  std::is_same_v<Inner, ::ftlc_objc::id> ||
+                                  std::is_same_v<Inner, std::string> ||
+                                  std::is_arithmetic_v<Inner> || std::is_enum_v<Inner>;
+        if constexpr (inner_ok) {
+            if constexpr (std::is_constructible_v<Inner, V>) field.emplace(val);
+            else if constexpr (std::is_assignable_v<F&, V>) field = val;
+            else if constexpr (std::is_same_v<DV, ::ftlc_objc::id> || std::is_arithmetic_v<Inner> || std::is_enum_v<Inner>) field.emplace(from_objc<Inner>(val));
+        }
+    } else {
+        constexpr bool df_ok = std::is_base_of_v<ObjCObject, DF> ||
+                               requires { typename DF::_has_any_ctor; } ||
+                               (std::is_same_v<DF, DV> && std::is_class_v<DF>) ||
+                               std::is_same_v<DF, ::ftlc_objc::id> ||
+                               std::is_same_v<DF, std::string> ||
+                               std::is_arithmetic_v<DF> || std::is_enum_v<DF>;
+        if constexpr (df_ok) {
+            if constexpr (std::is_constructible_v<DF, V>) field = DF(val);
+            else if constexpr (std::is_assignable_v<F&, V>) field = val;
+            else if constexpr (std::is_same_v<DV, ::ftlc_objc::id> || std::is_arithmetic_v<DF> || std::is_enum_v<DF>) field = from_objc<DF>(val);
+        }
+    }
+}
+
+template <typename Ret, typename F>
+inline Ret get_swift_prop(const F& field) {
+    if constexpr (std::is_class_v<std::decay_t<Ret>> && std::is_convertible_v<F, Ret>) {
+        return static_cast<Ret>(field);
+    } else {
+        auto v = to_objc(field);
+        if constexpr (std::is_convertible_v<decltype(v), Ret>) return static_cast<Ret>(v);
+        else return Ret{};
     }
 }
 

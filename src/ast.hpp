@@ -44,6 +44,7 @@ struct TypeRef {
     bool is_throws = false;
     bool is_inout = false;
     bool is_variadic = false;
+    bool is_escaping = false;
 };
 
 struct Attribute {

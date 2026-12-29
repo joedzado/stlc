@@ -36,6 +36,8 @@ struct CodegenOptions {
     std::vector<std::string> objc_notification_names;
     std::vector<std::string> objc_nsstring_globals;
     std::vector<std::pair<std::string, std::string>> objc_type_aliases;
+    std::vector<std::string> c_global_int_enums;
+    std::vector<std::string> c_defined_macros;
 };
 
 struct EmittedUnits {

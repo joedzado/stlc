@@ -364,6 +364,8 @@ struct Codegen {
     std::unordered_map<std::string, std::vector<std::string>> c_func_param_types_map;
     std::set<std::pair<std::string, std::string>> type_static_or_case_names;
     std::unordered_set<std::string> objc_nsstring_globals_set;
+    std::unordered_set<std::string> c_global_int_enums_set;
+    std::unordered_set<std::string> c_defined_macros_set;
     std::unordered_map<std::string, const ObjCInterface*> objc_iface_map;
     std::map<std::pair<std::string, std::string>, std::string> objc_c_enum_members;
     std::unordered_set<std::string> shared_ptr_field_names;
@@ -1051,6 +1053,103 @@ struct Codegen {
             return q;
         }
         return lower_expr(e);
+    }
+
+    std::string format_c_int_enum_ref(const std::string& sym) const {
+        if (c_defined_macros_set.contains(sym) && !free_func_names.contains(sym) && !top_var_names.contains(sym)) {
+            return "(" + sym + ")";
+        }
+        return "(::" + sym + ")";
+    }
+
+    std::string infer_c_enum_subject_type(const Expr* ex) const {
+        auto unwrap_opt = [](std::string t) -> std::string {
+            while (t.starts_with("std::optional<") && t.ends_with(">")) {
+                t = t.substr(14, t.size() - 15);
+                while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) t.erase(t.begin());
+                while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
+            }
+            return t;
+        };
+        auto lookup_field_ty = [&](std::string owner, const std::string& fname) -> std::string {
+            owner = unwrap_opt(std::move(owner));
+            for (int hop = 0; hop < 8 && !owner.empty(); ++hop) {
+                if (auto fit = field_types.find({owner, fname}); fit != field_types.end() && !fit->second.empty()) {
+                    return fit->second;
+                }
+                auto sit = class_super.find(owner);
+                if (sit == class_super.end() || sit->second == owner) break;
+                owner = sit->second;
+            }
+            return "";
+        };
+        auto lookup_method_ty = [&](std::string owner, const std::string& mname) -> std::string {
+            owner = unwrap_opt(std::move(owner));
+            for (int hop = 0; hop < 8 && !owner.empty(); ++hop) {
+                if (auto rit = method_ret_types.find({owner, mname}); rit != method_ret_types.end() && !rit->second.empty()) {
+                    return rit->second;
+                }
+                if (auto sit = static_method_ret_types.find({owner, mname}); sit != static_method_ret_types.end() && !sit->second.empty()) {
+                    return sit->second;
+                }
+                auto sup = class_super.find(owner);
+                if (sup == class_super.end() || sup->second == owner) break;
+                owner = sup->second;
+            }
+            return "";
+        };
+        auto infer_ty = [&](const Expr* rx, auto& self) -> std::string {
+            if (!rx) return "";
+            if (rx->kind == Expr::Kind::OptionalChain) return unwrap_opt(self(rx->lhs.get(), self));
+            if (rx->kind == Expr::Kind::Ident) {
+                if (rx->text == "self" && !current_type.empty()) return current_type;
+                if (auto it = local_var_types.find(rx->text); it != local_var_types.end() && !it->second.empty()) return it->second;
+                if (!current_type.empty()) {
+                    std::string fty = lookup_field_ty(current_type, rx->text);
+                    if (!fty.empty()) return fty;
+                }
+                if (is_type_name(rx->text)) return rx->text;
+                return "";
+            }
+            if (rx->kind == Expr::Kind::Member && rx->lhs) {
+                std::string bt = self(rx->lhs.get(), self);
+                if (!bt.empty()) {
+                    std::string fty = lookup_field_ty(bt, rx->text);
+                    if (!fty.empty()) return fty;
+                    std::string mty = lookup_method_ty(bt, rx->text);
+                    if (!mty.empty()) return mty;
+                }
+                return "";
+            }
+            if (rx->kind == Expr::Kind::Call && rx->lhs) {
+                if (rx->lhs->kind == Expr::Kind::Ident && !current_type.empty()) {
+                    std::string mty = lookup_method_ty(current_type, rx->lhs->text);
+                    if (!mty.empty()) return mty;
+                } else if (rx->lhs->kind == Expr::Kind::Member && rx->lhs->lhs) {
+                    std::string bt = self(rx->lhs->lhs.get(), self);
+                    if (!bt.empty()) {
+                        std::string mty = lookup_method_ty(bt, rx->lhs->text);
+                        if (!mty.empty()) return mty;
+                    }
+                }
+            }
+            return "";
+        };
+        std::string ty = unwrap_opt(infer_ty(ex, infer_ty));
+        if (auto ait = objc_alias_to_swift.find(ty); ait != objc_alias_to_swift.end()) ty = ait->second;
+        if (!ty.empty() && objc_enum_names.contains(ty) && !gpb_enum_names.contains(ty) && !defined_types.contains(ty)) {
+            return ty;
+        }
+        return "";
+    }
+
+    std::string try_resolve_c_int_enum_dot(const std::string& et, const Expr* pat) const {
+        if (et.empty() || !pat || pat->kind != Expr::Kind::Member || pat->lhs || pat->text.empty()) return "";
+        auto ceit = objc_c_enum_members.find({et, pat->text});
+        if (ceit != objc_c_enum_members.end() && c_global_int_enums_set.contains(ceit->second)) {
+            return format_c_int_enum_ref(ceit->second);
+        }
+        return "";
     }
 
     std::string lower_expr(const Expr* e, const std::string& expected_type = "", bool is_callee = false) {
@@ -2460,7 +2559,7 @@ struct Codegen {
                                "(_v); }) _r.set_" + sm + "(_v); else if constexpr (requires { _r._fld_" + sm +
                                " = _v; }) _r._fld_" + sm + " = _v; else if constexpr (requires { _r." + sm +
                                " = _v; }) _r." + sm + " = _v; else if constexpr (requires { _r->" + sm +
-                               " = _v; }) _r->" + sm + " = _v; })(" + recv_s + ", " + rhs_s + ")";
+                               " = _v; }) { if (_r) _r->" + sm + " = _v; } })(" + recv_s + ", " + rhs_s + ")";
                     }
                     if (!opts.swift_c_decls_include.empty() && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
                         !current_type.empty() && !local_var_types.contains(e->lhs->text) && !current_param_names.contains(e->lhs->text) &&
@@ -2586,6 +2685,14 @@ struct Codegen {
                             auto ft = field_types.find({current_type, e->lhs->text});
                             if (ft != field_types.end()) rhs_exp = ft->second;
                         }
+                    }
+                    if (rhs_exp.empty() && e->lhs) rhs_exp = infer_c_enum_subject_type(e->lhs.get());
+                    if (lhs_exp.empty() && e->rhs) lhs_exp = infer_c_enum_subject_type(e->rhs.get());
+                    if (std::string rc = try_resolve_c_int_enum_dot(rhs_exp, e->rhs.get()); !rc.empty()) {
+                        return "(" + lower_expr(e->lhs.get(), lhs_exp) + " " + op + " " + rc + ")";
+                    }
+                    if (std::string lc = try_resolve_c_int_enum_dot(lhs_exp, e->lhs.get()); !lc.empty()) {
+                        return "(" + lc + " " + op + " " + lower_expr(e->rhs.get(), rhs_exp) + ")";
                     }
                 }
                 return "(" + lower_expr(e->lhs.get(), lhs_exp) + " " + op + " " +
@@ -2915,6 +3022,7 @@ struct Codegen {
                 const std::string saved_sw_ret = current_ret_type;
                 if (!sw_ret.empty()) current_ret_type = sw_ret;
                 const std::string subj = "_sw_" + std::to_string(++temp_counter);
+                const std::string sw_c_enum = infer_c_enum_subject_type(e->lhs.get());
                 indent();
                 out += "const auto& " + subj + " = " + lower_expr(e->lhs.get()) + ";\n";
                 bool first_c = true;
@@ -2992,7 +3100,8 @@ struct Codegen {
                                 }
                                 out += ")";
                             } else {
-                                out += "(" + subj + " == " + lower_expr(pat) + ")";
+                                const std::string c_ev = try_resolve_c_int_enum_dot(sw_c_enum, pat);
+                                out += "(" + subj + " == " + (!c_ev.empty() ? c_ev : lower_expr(pat)) + ")";
                             }
                         }
                         out += ") {\n";
@@ -7083,6 +7192,7 @@ struct Codegen {
                 indent(); out += "{\n";
                 ++indent_level;
                 const std::string subj = "_sw_" + std::to_string(++temp_counter);
+                const std::string sw_c_enum = infer_c_enum_subject_type(s->expr.get());
                 indent();
                 out += "const auto& " + subj + " = " + lower_expr(s->expr.get()) + ";\n";
                 bool first_c = true;
@@ -7119,6 +7229,42 @@ struct Codegen {
                         }
                         emit_stmt_list(cs.stmts, implicit_return);
                         local_var_types = std::move(saved_clvt);
+                        --indent_level;
+                        indent(); out += "}\n";
+                        first_c = false;
+                        continue;
+                    }
+                    // Handle single-arg enum associated-value pattern `case .foo(let x): return ...;` in scalar-returning switch statements
+                    auto expr_has_member = [](const Expr* ex, auto& self_e) -> bool {
+                        if (!ex) return false;
+                        if (ex->kind == Expr::Kind::Member) return true;
+                        if (self_e(ex->lhs.get(), self_e) || self_e(ex->rhs.get(), self_e)) return true;
+                        for (const auto& a : ex->args) if (self_e(a.value.get(), self_e)) return true;
+                        return false;
+                    };
+                    if ((current_ret_type == "std::int32_t" || current_ret_type == "std::int64_t" || current_ret_type == "bool") &&
+                        cs.patterns.size() == 1 && cs.patterns[0] && !cs.where_expr &&
+                        cs.stmts.size() == 1 && cs.stmts[0] && cs.stmts[0]->kind == Stmt::Kind::Return &&
+                        !expr_has_member(cs.stmts[0]->expr.get(), expr_has_member) &&
+                        cs.patterns[0]->kind == Expr::Kind::Call && cs.patterns[0]->lhs &&
+                        cs.patterns[0]->lhs->kind == Expr::Kind::Member && !cs.patterns[0]->lhs->lhs &&
+                        cs.patterns[0]->args.size() == 1 && cs.patterns[0]->args[0].value &&
+                        cs.patterns[0]->args[0].value->kind == Expr::Kind::Ident) {
+                        const std::string cn = sanitize_ident(cs.patterns[0]->lhs->text);
+                        const std::string& bn = cs.patterns[0]->args[0].value->text;
+                        indent();
+                        out += std::string(first_c ? "if (" : "else if (") + subj + " == _ftlc_dot::_d_" + cn + "{}) {\n";
+                        ++indent_level;
+                        auto saved_elvt = local_var_types;
+                        if (!bn.empty() && bn != "_") {
+                            indent();
+                            out += "const auto " + sanitize_ident(bn) + " = [&]() -> decltype(auto) { if constexpr (requires { " +
+                                   subj + "._val_" + cn + "(); }) return " + subj + "._val_" + cn +
+                                   "(); else return swiftrt::Any{}; }();\n";
+                            local_var_types[bn] = "";
+                        }
+                        emit_stmt_list(cs.stmts, implicit_return);
+                        local_var_types = std::move(saved_elvt);
                         --indent_level;
                         indent(); out += "}\n";
                         first_c = false;
@@ -7192,7 +7338,8 @@ struct Codegen {
                             if (cs.patterns[pi] && cs.patterns[pi]->kind == Expr::Kind::NilLit) {
                                 out += "swiftrt::is_nil(" + subj + ")";
                             } else {
-                                out += "(" + subj + " == " + lower_expr(cs.patterns[pi].get()) + ")";
+                                const std::string c_ev = try_resolve_c_int_enum_dot(sw_c_enum, cs.patterns[pi].get());
+                                out += "(" + subj + " == " + (!c_ev.empty() ? c_ev : lower_expr(cs.patterns[pi].get())) + ")";
                             }
                         }
                         if (cs.where_expr) out += " && (" + lower_expr(cs.where_expr.get()) + ")";
@@ -8212,6 +8359,21 @@ struct Codegen {
                     d->params[0].type->name == "Decoder") {
                     break;
                 }
+                // Skip 1-arg `init(label: Self?)` (collides with C++20 `std::optional<Self>`) and non-copy
+                // unary-op `init(label: Self)` (which would hijack C++'s copy/move constructors).
+                if (d->params.size() == 1 && d->params[0].type && !struct_name.empty()) {
+                    const TypeRef* pt0 = d->params[0].type.get();
+                    if (pt0->kind == TypeRef::Kind::Optional && pt0->inner && pt0->inner->name == struct_name) {
+                        break;
+                    }
+                    if (pt0->kind == TypeRef::Kind::Named && pt0->name == struct_name) {
+                        const std::string& lbl = d->params[0].label;
+                        const std::string& nm = d->params[0].name;
+                        const bool is_copy_lbl = (lbl.empty() || lbl == "_" || lbl == "other" || lbl == "source" || lbl == "original" || lbl == "copy") &&
+                                                 (nm == "other" || nm == "source" || nm == "original" || nm == "copy" || lbl == "_");
+                        if (!is_copy_lbl) break;
+                    }
+                }
                 // C++ only allows default arguments on a trailing suffix of parameters.
                 std::size_t first_default = d->params.size();
                 while (first_default > 0 && d->params[first_default - 1].default_val) {
@@ -8999,6 +9161,9 @@ struct Codegen {
                 if (struct_name.empty()) break;
                 for (const auto& ec : d->enum_cases) {
                     const std::string cname = sanitize_ident(ec.name);
+                    const std::int64_t ctag = static_cast<std::int64_t>(std::hash<std::string>{}(cname) & 0x7FFFFFFF) + 1;
+                    indent();
+                    out += "static constexpr std::int64_t _ftlc_tag_" + cname + " = " + std::to_string(ctag) + ";\n";
                     if (ec.associated.empty()) {
                         indent();
                         out += "static const " + struct_name + " " + cname + ";\n";
@@ -9009,6 +9174,7 @@ struct Codegen {
                     } else {
                         indent();
                         out += "static " + struct_name + " " + cname + "(";
+                        std::string first_pt, first_aname;
                         for (std::size_t i = 0; i < ec.associated.size(); ++i) {
                             if (i) out += ", ";
                             std::string pt = param_type_cpp(ec.associated[i].type.get());
@@ -9023,17 +9189,33 @@ struct Codegen {
                                 }
                                 pos += 2;
                             }
-                            out += pt + " " +
-                                   sanitize_ident(ec.associated[i].name.empty() ? ("a" + std::to_string(i)) : ec.associated[i].name);
+                            std::string aname = sanitize_ident(ec.associated[i].name.empty() ? ("a" + std::to_string(i)) : ec.associated[i].name);
+                            if (i == 0) { first_pt = pt; first_aname = aname; }
+                            out += pt + " " + aname;
                         }
-                        out += ") { return " + struct_name + "{}; }\n";
+                        const bool one_int = (ec.associated.size() == 1) &&
+                            (first_pt == "std::int32_t" || first_pt == "std::int64_t" || first_pt == "std::uint32_t" ||
+                             first_pt == "std::uint64_t" || first_pt == "int" || first_pt == "bool");
+                        const bool one_flt = (ec.associated.size() == 1) &&
+                            (first_pt == "double" || first_pt == "CGFloat" || first_pt == "float");
+                        out += ") { " + struct_name + " _e{}; _e._ftlc_enum_tag = _ftlc_tag_" + cname + ";";
+                        if (one_int) out += " _e._ftlc_enum_i64 = static_cast<std::int64_t>(" + first_aname + ");";
+                        else if (one_flt) out += " _e._ftlc_enum_dbl = static_cast<double>(" + first_aname + ");";
+                        out += " return _e; }\n";
+                        if (one_int) {
+                            indent();
+                            out += first_pt + " _val_" + cname + "() const { return static_cast<" + first_pt + ">(_ftlc_enum_i64); }\n";
+                        } else if (one_flt) {
+                            indent();
+                            out += first_pt + " _val_" + cname + "() const { return static_cast<" + first_pt + ">(_ftlc_enum_dbl); }\n";
+                        }
                         std::size_t req_cnt = 0;
                         for (const auto& ap : ec.associated) if (!ap.default_val) ++req_cnt;
                         if (req_cnt < ec.associated.size()) {
                             indent();
                             out += "template <typename... _EA> requires (sizeof...(_EA) >= " + std::to_string(req_cnt) +
                                    " && sizeof...(_EA) < " + std::to_string(ec.associated.size()) + ") static " +
-                                   struct_name + " " + cname + "(const _EA&...) { return " + struct_name + "{}; }\n";
+                                   struct_name + " " + cname + "(const _EA&...) { " + struct_name + " _e{}; _e._ftlc_enum_tag = _ftlc_tag_" + cname + "; return _e; }\n";
                         }
                     }
                 }
@@ -9093,6 +9275,11 @@ struct Codegen {
             }
             indent();
             out += "using _has_any_ctor = void;\n";
+            const bool proto_has_objc = !opts.swift_c_decls_include.empty();
+            if (proto_has_objc) {
+                indent();
+                out += "::ftlc_objc::id raw = nullptr;\n";
+            }
             indent();
             {
                 static const std::unordered_set<std::string> kSeqProtos = {
@@ -9101,6 +9288,8 @@ struct Codegen {
                 };
                 if (kSeqProtos.contains(mt.name)) {
                     out += "template <typename _Impl> " + mt.name + "(const _Impl&) {}\n";
+                } else if (proto_has_objc) {
+                    out += "template <typename _Impl> requires (!requires(const _Impl& _x) { _x.items; _x.begin(); } && !requires { typename std::decay_t<_Impl>::_is_ftlc_dot; }) " + mt.name + "(const _Impl& _impl) { if constexpr (std::is_same_v<std::decay_t<_Impl>, ::ftlc_objc::id>) raw = _impl; else if constexpr (requires { _impl.raw; }) raw = static_cast<::ftlc_objc::id>(_impl.raw); }\n";
                 } else {
                     out += "template <typename _Impl> requires (!requires(const _Impl& _x) { _x.items; _x.begin(); } && !requires { typename std::decay_t<_Impl>::_is_ftlc_dot; }) " + mt.name + "(const _Impl&) {}\n";
                 }
@@ -9227,8 +9416,36 @@ struct Codegen {
                         }
                         if (!m->is_static) type_emitted_methods[mt.name].insert(cn);
                         indent();
+                        std::string objc_sel;
+                        if (proto_has_objc && !m->is_static && !(is_var_coll && !emit_labeled)) {
+                            for (const auto& at : m->attrs) {
+                                if (at.name == "objc" && !at.raw_args.empty()) {
+                                    objc_sel = at.raw_args;
+                                    if (objc_sel.size() >= 2 && objc_sel.front() == '(' && objc_sel.back() == ')') {
+                                        objc_sel = objc_sel.substr(1, objc_sel.size() - 2);
+                                    }
+                                    break;
+                                }
+                            }
+                            if (objc_sel.empty()) {
+                                objc_sel = m->name;
+                                for (std::size_t pi = 0; pi < m->params.size(); ++pi) {
+                                    const std::string& lbl = m->params[pi].label;
+                                    if (pi == 0) {
+                                        if (lbl.empty() || lbl == "_") objc_sel += ":";
+                                        else {
+                                            std::string cap = lbl;
+                                            cap[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(cap[0])));
+                                            objc_sel += "With" + cap + ":";
+                                        }
+                                    } else {
+                                        objc_sel += ((lbl.empty() || lbl == "_") ? m->params[pi].name : lbl) + ":";
+                                    }
+                                }
+                            }
+                        }
                         const std::string tparams = (is_var_coll && !emit_labeled) ? "typename _P0, typename... _PArgs" : "typename... _PArgs";
-                        const std::string fparams = (is_var_coll && !emit_labeled) ? "_P0&&, _PArgs&&..." : "_PArgs&&...";
+                        const std::string fparams = (is_var_coll && !emit_labeled) ? "_P0&&, _PArgs&&..." : "_PArgs&&... _pargs";
                         if (ret_is_fwd) {
                             out += "template <typename _Ret = " + ret + ", " + tparams + "> ";
                             if (m->is_static) out += "static ";
@@ -9240,7 +9457,13 @@ struct Codegen {
                             if (m->is_static) out += "static ";
                             out += ret + " " + cn + "(" + fparams + ")";
                             if (!m->is_static) out += " const";
-                            out += (ret == "void") ? " {}\n" : (" { return " + ret + "{}; }\n");
+                            if (!objc_sel.empty() && ret == "void") {
+                                out += " { if (raw) ::ftlc_objc::msg_send<void>(raw, FTLC_SEL(\"" + objc_sel + "\"), ::ftlc_bridge::to_objc(_pargs)...); }\n";
+                            } else if (!objc_sel.empty() && ret == "bool") {
+                                out += " { if (raw) return ::ftlc_objc::msg_send<signed char>(raw, FTLC_SEL(\"" + objc_sel + "\"), ::ftlc_bridge::to_objc(_pargs)...) != 0; return false; }\n";
+                            } else {
+                                out += (ret == "void") ? " {}\n" : (" { return " + ret + "{}; }\n");
+                            }
                         }
                     }
                 }
@@ -9668,18 +9891,24 @@ struct Codegen {
                 } else if (mt.name == "NSOpenPanel") {
                     indent(); out += "swiftrt::Array<swiftrt::URL> urls() const { return {}; }\n";
                 } else if (mt.name == "NSData" || mt.name == "NSMutableData") {
-                    indent(); out += "template <typename _F> auto withUnsafeBytes(_F&& f) const { swiftrt::Data _d; return _d.withUnsafeBytes(std::forward<_F>(f)); }\n";
-                    indent(); out += "template <typename _F> auto withUnsafeMutableBytes(_F&& f) const { swiftrt::Data _d; return _d.withUnsafeMutableBytes(std::forward<_F>(f)); }\n";
+                    indent(); out += mt.name + "(const swiftrt::Data& _d) : " + class_base + "(::ftlc_objc::msg_send<::ftlc_objc::id>(::ftlc_objc::msg_send<::ftlc_objc::id>(::ftlc_objc::get_class(\"" + mt.name + "\"), ::ftlc_objc::sel(\"alloc\")), ::ftlc_objc::sel(\"initWithBytes:length:\"), static_cast<const void*>(_d.bytes.data()), static_cast<unsigned long>(_d.bytes.size()))) {}\n";
+                    indent(); out += "template <typename _F> auto withUnsafeBytes(_F&& f) const { swiftrt::Data _d = ::ftlc_bridge::from_objc<swiftrt::Data>(raw); return _d.withUnsafeBytes(std::forward<_F>(f)); }\n";
+                    indent(); out += "template <typename _F> auto withUnsafeMutableBytes(_F&& f) const { swiftrt::Data _d = ::ftlc_bridge::from_objc<swiftrt::Data>(raw); return _d.withUnsafeMutableBytes(std::forward<_F>(f)); }\n";
                 } else if (mt.name == "NSRegularExpression") {
                     indent(); out += "using Options = std::uint64_t;\n";
                     indent(); out += "using MatchingOptions = std::uint64_t;\n";
                     indent(); out += "using MatchingFlags = std::uint64_t;\n";
                 }
+                if (mt.name == "NSImage" || mt.name == "NSBitmapImageRep") {
+                    indent(); out += mt.name + "(const swiftrt::Data& _d) : " + class_base + "(::ftlc_objc::msg_send<::ftlc_objc::id>(::ftlc_objc::msg_send<::ftlc_objc::id>(::ftlc_objc::get_class(\"" + mt.name + "\"), ::ftlc_objc::sel(\"alloc\")), ::ftlc_objc::sel(\"initWithData:\"), ::ftlc_bridge::to_objc(_d))) {}\n";
+                }
                 // Variadic catch-all initializer for Cocoa/Obj-C proxy classes (init(named:), init(labelWithString:), etc.)
                 if (mt.name != "NSCoder") {
+                    const std::string data_excl = (mt.name == "NSData" || mt.name == "NSMutableData" || mt.name == "NSImage" || mt.name == "NSBitmapImageRep")
+                        ? " && !std::is_same_v<std::decay_t<_SwA0>, swiftrt::Data>" : "";
                     indent();
                     out += "template <typename _SwA0, typename... _SwArgs> requires (sizeof...(_SwArgs) > 0 || (!std::is_same_v<std::decay_t<_SwA0>, " +
-                           mt.name + "> && !std::is_same_v<std::decay_t<_SwA0>, ::ftlc_objc::id> && !std::is_same_v<std::decay_t<_SwA0>, std::nullptr_t> && !std::is_same_v<std::decay_t<_SwA0>, swiftrt::Any> && !swiftrt::is_optional_v<std::decay_t<_SwA0>>)) explicit " +
+                           mt.name + "> && !std::is_same_v<std::decay_t<_SwA0>, ::ftlc_objc::id> && !std::is_same_v<std::decay_t<_SwA0>, std::nullptr_t> && !std::is_same_v<std::decay_t<_SwA0>, swiftrt::Any>" + data_excl + " && !swiftrt::is_optional_v<std::decay_t<_SwA0>>)) explicit " +
                            mt.name + "(const _SwA0&, const _SwArgs&...) : " + class_base + "(nullptr) {}\n";
                     indent();
                     out += "template <typename _OptU> requires (std::is_base_of_v<::ftlc_bridge::ObjCObject, _OptU> && !std::is_same_v<_OptU, " + mt.name + "> && !std::is_base_of_v<" + mt.name + ", _OptU> && !std::is_base_of_v<_OptU, " + mt.name + "> && !std::is_convertible_v<_OptU, " + mt.name + ">) explicit " + mt.name + "(const std::optional<_OptU>&) : " + class_base + "(nullptr) {}\n";
@@ -12000,6 +12229,12 @@ struct Codegen {
             }
         }
 
+        if (mt.kind == Decl::Kind::Enum && !mt.is_objc_proxy) {
+            indent(); out += "std::int64_t _ftlc_enum_tag = 0;\n";
+            indent(); out += "std::int64_t _ftlc_enum_i64 = 0;\n";
+            indent(); out += "double _ftlc_enum_dbl = 0.0;\n";
+        }
+
         // Add operator== for Equatable structs, enums, and classes (identity ===/!==)
         for (const auto& p : mt.protocols) {
             if (p == "Generable") {
@@ -12967,6 +13202,8 @@ struct Codegen {
             for (const auto& [fn, rt] : opts.c_func_ret_types) c_func_ret_types_map.try_emplace(fn, rt);
             for (const auto& [fn, pts] : opts.c_func_param_types) c_func_param_types_map.try_emplace(fn, pts);
             objc_nsstring_globals_set.insert(opts.objc_nsstring_globals.begin(), opts.objc_nsstring_globals.end());
+            c_global_int_enums_set.insert(opts.c_global_int_enums.begin(), opts.c_global_int_enums.end());
+            c_defined_macros_set.insert(opts.c_defined_macros.begin(), opts.c_defined_macros.end());
             objc_prop_names.insert("rangeView");
             objc_prop_names.insert("extent");
             objc_prop_names.insert("integral");
@@ -14118,7 +14355,28 @@ struct Codegen {
                            "auto operator||(const _L& l, const _R& r) { return l || static_cast<_L>(r); }\n"
                            "template <typename _L, typename _R> requires (requires { typename std::decay_t<_L>::_is_ftlc_dot; } && !requires { typename std::decay_t<_R>::_is_ftlc_dot; } && requires(const _L& l, const _R& r) { static_cast<_R>(l) || r; })\n"
                            "auto operator||(const _L& l, const _R& r) { return static_cast<_R>(l) || r; }\n";
+                    std::unordered_map<std::string, std::string> dot_c_int_enum;
+                    {
+                        std::unordered_map<std::string, std::string> stripped_c_enum;
+                        for (const auto& ed : opts.objc_enums) {
+                            if (ed.is_gpb_enum) continue;
+                            for (const auto& [sw_c, raw_c] : ed.cases) {
+                                if (!c_global_int_enums_set.contains(raw_c)) continue;
+                                const std::string ref = format_c_int_enum_ref(raw_c);
+                                dot_c_int_enum[sanitize_ident(raw_c)] = ref;
+                                const std::string dsw = sanitize_ident(sw_c);
+                                auto it = stripped_c_enum.find(dsw);
+                                if (it == stripped_c_enum.end()) stripped_c_enum.emplace(dsw, ref);
+                                else if (it->second != ref) it->second.clear();
+                            }
+                        }
+                        for (const auto& [dsw, ref] : stripped_c_enum) {
+                            if (!ref.empty()) dot_c_int_enum.try_emplace(dsw, ref);
+                        }
+                    }
                     for (const auto& dn : dots) {
+                        const auto dc_it = dot_c_int_enum.find(dn);
+                        const std::string dc_expr = (dc_it != dot_c_int_enum.end()) ? dc_it->second : std::string{};
                         const std::string st_ok = "(((requires { _T::" + dn + "; } && !requires { &_T::" + dn + "; }) || (requires { &_T::" + dn + "; } && !std::is_member_object_pointer_v<decltype(&_T::" + dn + ")>)) && !requires { _T::" + dn + "(); } && std::is_convertible_v<decltype(_T::" + dn + "), _T>)";
                         const std::string st_fn = "(requires { _T::" + dn + "(); })";
                         out += "struct _d_" + dn + " {\n"
@@ -14136,14 +14394,26 @@ struct Codegen {
                                       : (dn == "infinity"
                                              ? std::string("  constexpr double operator-() const { return -std::numeric_limits<double>::infinity(); }\n")
                                              : std::string()))
-                               + "  template <typename _I> requires (((std::is_integral_v<_I> && !std::is_same_v<_I, bool>) || std::is_enum_v<_I> || std::is_floating_point_v<_I>) && !requires { _I::" + dn + "; }) operator _I() const { return static_cast<_I>(0); }\n"
+                               + "  template <typename _I> requires (((std::is_integral_v<_I> && !std::is_same_v<_I, bool>) || std::is_enum_v<_I> || std::is_floating_point_v<_I>) && !requires { _I::" + dn + "; }) operator _I() const { "
+                               + (dc_expr.empty()
+                                      ? std::string("return static_cast<_I>(0);")
+                                      : ("if constexpr (std::is_floating_point_v<_I>) return static_cast<_I>(0); else return static_cast<_I>(" + dc_expr + ");"))
+                               + " }\n"
                            "  template <typename _N> requires std::is_arithmetic_v<_N> friend double operator+(_d_" + dn + ", _N _n) { return static_cast<double>(_n); }\n"
                            "  template <typename _N> requires std::is_arithmetic_v<_N> friend double operator-(_d_" + dn + ", _N _n) { return -static_cast<double>(_n); }\n"
-                               "  template <typename _L> friend bool operator==(const _L& l, _d_" + dn + ") { if constexpr (requires { l == _L::" + dn + "; }) return l == _L::" + dn + "; else return false; }\n"
+                               "  template <typename _L> friend bool operator==(const _L& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l._ftlc_enum_tag; }) return l._ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { l == _L::" + dn + "; }) return l == _L::" + dn + ";"
+                               + (dc_expr.empty()
+                                      ? std::string()
+                                      : (" else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l == static_cast<_L>(" + dc_expr + ");"))
+                               + " else return false; }\n"
                                "  template <typename _L> friend bool operator!=(const _L& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n"
                                "  template <typename _R> requires (!requires { typename std::decay_t<_R>::_is_ftlc_dot; }) friend bool operator==(_d_" + dn + ", const _R& r) { return r == _d_" + dn + "{}; }\n"
                                "  template <typename _R> requires (!requires { typename std::decay_t<_R>::_is_ftlc_dot; }) friend bool operator!=(_d_" + dn + ", const _R& r) { return !(r == _d_" + dn + "{}); }\n"
-                               "  template <typename _L> friend bool operator==(const std::optional<_L>& l, _d_" + dn + ") { if constexpr (requires { *l == _L::" + dn + "; }) return l.has_value() && *l == _L::" + dn + "; else return false; }\n"
+                               "  template <typename _L> friend bool operator==(const std::optional<_L>& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l->_ftlc_enum_tag; }) return l.has_value() && l->_ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { *l == _L::" + dn + "; }) return l.has_value() && *l == _L::" + dn + ";"
+                               + (dc_expr.empty()
+                                      ? std::string()
+                                      : (" else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l.has_value() && *l == static_cast<_L>(" + dc_expr + ");"))
+                               + " else return false; }\n"
                                "  template <typename _L> friend bool operator!=(const std::optional<_L>& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n"
                                "  template <typename... _As> struct _C {\n"
                                "    using _is_ftlc_dot = void;\n"
@@ -14349,6 +14619,7 @@ struct Codegen {
                 }
                 out += " }\n";
                 out += "    bool operator==(const " + tname + "&) const = default;\n";
+                out += "    template <typename... _Bs> requires (sizeof...(_Bs) == " + std::to_string(fields.size()) + ") bool operator==(const std::tuple<_Bs...>& _t) const { return (*this) == " + tname + "(_t); }\n";
                 out += "};\n";
                 out += "template <";
                 for (std::size_t i = 0; i < fields.size(); ++i) {

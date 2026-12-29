@@ -7,7 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 // Minimal Objective-C runtime bridge for FTLC on arm64 macOS.
@@ -149,28 +152,49 @@ struct objc_super {
     Class super_class;
 };
 
-template <typename Ret = id, typename... Args>
-inline Ret msg_send_super(id receiver, Class current_cls, SEL selector, Args... args) {
-    if (receiver && current_cls) {
-        auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
-        auto is_meta = reinterpret_cast<bool (*)(Class)>(static_cast<std::uintptr_t>(detail::slot_class_isMetaClass.target));
-        if (is_meta(ogc(receiver))) {
-            current_cls = ogc(reinterpret_cast<id>(current_cls));
-        }
-    }
-    objc_super sup{receiver, current_cls};
-    auto fn = reinterpret_cast<Ret (*)(objc_super*, SEL, Args...)>(
-        static_cast<std::uintptr_t>(detail::slot_objc_msgSendSuper2.target));
-    return fn(&sup, selector, args...);
+template <typename F, typename T>
+inline decltype(auto) fp_arg(T&& x) {
+    if constexpr (std::is_arithmetic_v<std::decay_t<T>>) return static_cast<F>(x);
+    else return std::forward<T>(x);
 }
 
+namespace detail {
+struct AssocKeyHash {
+    std::size_t operator()(const std::pair<void*, const void*>& p) const noexcept {
+        return std::hash<void*>{}(p.first) ^ (std::hash<const void*>{}(p.second) * 0x9e3779b97f4a7c15ULL);
+    }
+};
+struct AssignAssocStore {
+    std::mutex mu;
+    std::unordered_map<std::pair<void*, const void*>, id, AssocKeyHash> map;
+};
+inline AssignAssocStore& assign_assoc_store() {
+    static AssignAssocStore* s = new AssignAssocStore();
+    return *s;
+}
+}  // namespace detail
+
 inline void set_associated_object(id obj, const void* key, id value, std::uintptr_t policy = 0) {
+    if (!obj) return;
+    if (policy == 0) {
+        auto& st = detail::assign_assoc_store();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (value) st.map[{obj, key}] = value;
+        else st.map.erase({obj, key});
+        return;
+    }
     auto fn = reinterpret_cast<void (*)(id, const void*, id, std::uintptr_t)>(
         static_cast<std::uintptr_t>(detail::slot_objc_setAssociatedObject.target));
     fn(obj, key, value, policy);
 }
 
 inline id get_associated_object(id obj, const void* key) {
+    if (!obj) return nullptr;
+    {
+        auto& st = detail::assign_assoc_store();
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (auto it = st.map.find({obj, key}); it != st.map.end()) return it->second;
+    }
     auto fn = reinterpret_cast<id (*)(id, const void*)>(
         static_cast<std::uintptr_t>(detail::slot_objc_getAssociatedObject.target));
     return fn(obj, key);
@@ -222,42 +246,13 @@ FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_apple_blk_noop, __ftlc_apple_blk_noop(reinte
 
 inline void* make_apple_noop_block() {
     static const BlockDescriptor desc{0, sizeof(BlockHeader)};
-    static void* cached = []() -> void* {
-        BlockHeader hdr{block_isa_stack(), 0, 0, __ftlc_np_apple_blk_noop(), &desc};
-        return block_copy(&hdr);
-    }();
-    return cached;
+    static BlockHeader hdr{dlsym_default("_NSConcreteGlobalBlock"), (1 << 28), 0, __ftlc_np_apple_blk_noop(), &desc};
+    return &hdr;
 }
 
-inline bool is_local_imp(void* imp) {
-    if (!imp) return false;
-    struct DlInfoLocal {
-        const char* dli_fname;
-        void* dli_fbase;
-        const char* dli_sname;
-        void* dli_saddr;
-    };
-    static auto dladdr_fn = reinterpret_cast<int (*)(const void*, DlInfoLocal*)>(dlsym_default("dladdr"));
-    if (!dladdr_fn) return false;
-    static void* self_base = []() -> void* {
-        DlInfoLocal info{};
-        if (dladdr_fn(reinterpret_cast<const void*>(&detail::slot_objc_msgSend), &info)) return info.dli_fbase;
-        return nullptr;
-    }();
-    if (!self_base) return false;
-    DlInfoLocal info{};
-    return dladdr_fn(imp, &info) != 0 && info.dli_fbase == self_base;
-}
-
-inline void* lookup_imp(id receiver, SEL selector) {
-    if (!receiver || !selector) return nullptr;
-    static auto get_cls = reinterpret_cast<Class (*)(id)>(
-        static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
-    static auto get_imp = reinterpret_cast<void* (*)(Class, SEL)>(dlsym_default("class_getMethodImplementation"));
-    if (!get_imp) return nullptr;
-    Class cls = get_cls(receiver);
-    return cls ? get_imp(cls, selector) : nullptr;
-}
+inline bool is_local_imp(void* imp);
+inline bool is_ftlc_abi_imp(void* imp);
+inline void* lookup_imp(id receiver, SEL selector);
 
 template <typename Sig>
 struct Block;
@@ -274,10 +269,37 @@ struct lambda_sig<R (C::*)(P...) const> { using type = R(P...); };
 template <typename C, typename R, typename... P>
 struct lambda_sig<R (C::*)(P...)> { using type = R(P...); };
 
+inline id _objc_retain(id obj);
+inline void store_strong(id* loc, id val);
+
+struct StrongId {
+    id p = nullptr;
+    StrongId() = default;
+    StrongId(std::nullptr_t) : p(nullptr) {}
+    explicit StrongId(id v) : p(v) { if (p) _objc_retain(p); }
+    StrongId(const StrongId& o) : p(o.p) { if (p) _objc_retain(p); }
+    StrongId& operator=(id v) { store_strong(&p, v); return *this; }
+    StrongId& operator=(const StrongId& o) { store_strong(&p, o.p); return *this; }
+    operator id() const { return p; }
+    id* operator&() { return &p; }
+    explicit operator bool() const { return p != nullptr; }
+    bool operator!() const { return p == nullptr; }
+    bool operator==(const StrongId& o) const { return p == o.p; }
+    bool operator!=(const StrongId& o) const { return p != o.p; }
+    bool operator==(id o) const { return p == o; }
+    bool operator!=(id o) const { return p != o; }
+};
+
 template <typename T>
 inline auto wrap_msg_arg(T v) {
     using D = std::decay_t<T>;
-    if constexpr (!std::is_pointer_v<D> && !std::is_arithmetic_v<D> && !std::is_enum_v<D> &&
+    if constexpr (std::is_same_v<D, StrongId>) {
+        return v.p;
+    } else if constexpr (std::is_same_v<D, AnyVoidPtr>) {
+        return v.ptr;
+    } else if constexpr (std::is_same_v<D, std::nullptr_t>) {
+        return static_cast<void*>(nullptr);
+    } else if constexpr (!std::is_pointer_v<D> && !std::is_arithmetic_v<D> && !std::is_enum_v<D> &&
                   !std::is_same_v<D, std::nullptr_t> && !std::is_same_v<D, AnyVoidPtr> &&
                   !is_ftlc_block<D>::value &&
                   requires { &D::operator(); }) {
@@ -311,62 +333,873 @@ inline auto hold_msg_arg(T v) {
     return MsgArgHolder<decltype(w)>{std::move(w)};
 }
 
-template <typename Ret = id, typename... Args>
-inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
-    if constexpr (std::is_same_v<Ret, id>) {
-        static SEL s_rop = sel("remoteObjectProxy");
-        static SEL s_rope = sel("remoteObjectProxyWithErrorHandler:");
-        if (receiver && (selector == s_rop || selector == s_rope)) {
-            static Class c_xpc = get_class("NSXPCConnection");
-            static SEL s_kind = sel("isKindOfClass:");
-            static SEL s_iface = sel("remoteObjectInterface");
-            static SEL s_proto = sel("protocol");
-            static auto copy_md = reinterpret_cast<void* (*)(Protocol, signed char, signed char, unsigned int*)>(
-                dlsym_default("protocol_copyMethodDescriptionList"));
-            auto fn_kind = reinterpret_cast<signed char (*)(id, SEL, Class)>(
-                static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
-            auto fn_id = reinterpret_cast<id (*)(id, SEL)>(
-                static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
-            if (c_xpc && copy_md && fn_kind(receiver, s_kind, c_xpc)) {
-                id iface = fn_id(receiver, s_iface);
-                Protocol pr = iface ? fn_id(iface, s_proto) : nullptr;
-                unsigned int cnt = 0;
-                if (pr) {
-                    if (void* lst = copy_md(pr, 1, 1, &cnt)) std::free(lst);
+namespace ffi_detail {
+struct FfiType {
+    std::size_t size;
+    unsigned short alignment;
+    unsigned short type;
+    FfiType** elements;
+};
+struct FfiCif {
+    unsigned abi;
+    unsigned nargs;
+    void** arg_types;
+    void* rtype;
+    unsigned bytes;
+    unsigned flags;
+    std::uint64_t pad[8];
+};
+struct FfiApi {
+    int (*prep_cif)(FfiCif*, unsigned, unsigned, void*, void**);
+    void (*call)(FfiCif*, void*, void*, void**);
+    void* (*closure_alloc)(std::size_t, void**);
+    int (*prep_closure_loc)(void*, FfiCif*, void (*)(void*, void*, void**, void*), void*, void*);
+    void* t_void;
+    void* t_ptr;
+    void* t_s8;
+    void* t_u8;
+    void* t_s16;
+    void* t_u16;
+    void* t_s32;
+    void* t_u32;
+    void* t_s64;
+    void* t_u64;
+    void* t_f32;
+    void* t_f64;
+};
+inline const FfiApi& api() {
+    static const FfiApi a = []() {
+        FfiApi r{};
+        void* h = dlopen("/usr/lib/libffi.dylib", 1);
+        if (!h) return r;
+        r.prep_cif = reinterpret_cast<int (*)(FfiCif*, unsigned, unsigned, void*, void**)>(dlsym(h, "ffi_prep_cif"));
+        r.call = reinterpret_cast<void (*)(FfiCif*, void*, void*, void**)>(dlsym(h, "ffi_call"));
+        r.closure_alloc = reinterpret_cast<void* (*)(std::size_t, void**)>(dlsym(h, "ffi_closure_alloc"));
+        r.prep_closure_loc = reinterpret_cast<int (*)(void*, FfiCif*, void (*)(void*, void*, void**, void*), void*, void*)>(dlsym(h, "ffi_prep_closure_loc"));
+        r.t_void = dlsym(h, "ffi_type_void");
+        r.t_ptr = dlsym(h, "ffi_type_pointer");
+        r.t_s8 = dlsym(h, "ffi_type_sint8");
+        r.t_u8 = dlsym(h, "ffi_type_uint8");
+        r.t_s16 = dlsym(h, "ffi_type_sint16");
+        r.t_u16 = dlsym(h, "ffi_type_uint16");
+        r.t_s32 = dlsym(h, "ffi_type_sint32");
+        r.t_u32 = dlsym(h, "ffi_type_uint32");
+        r.t_s64 = dlsym(h, "ffi_type_sint64");
+        r.t_u64 = dlsym(h, "ffi_type_uint64");
+        r.t_f32 = dlsym(h, "ffi_type_float");
+        r.t_f64 = dlsym(h, "ffi_type_double");
+        return r;
+    }();
+    return a;
+}
+template <typename T>
+inline void* scalar_type(const FfiApi& a) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_void_v<D>) return a.t_void;
+    else if constexpr (std::is_pointer_v<D> || std::is_same_v<D, std::nullptr_t> || std::is_same_v<D, AnyVoidPtr> || is_ftlc_block<D>::value) return a.t_ptr;
+    else if constexpr (std::is_same_v<D, float>) return a.t_f32;
+    else if constexpr (std::is_same_v<D, double>) return a.t_f64;
+    else if constexpr (std::is_same_v<D, bool> || std::is_same_v<D, unsigned char>) return a.t_u8;
+    else if constexpr (std::is_same_v<D, signed char> || std::is_same_v<D, char>) return a.t_s8;
+    else if constexpr (sizeof(D) == 2) return std::is_signed_v<D> ? a.t_s16 : a.t_u16;
+    else if constexpr (sizeof(D) == 4) return std::is_signed_v<D> ? a.t_s32 : a.t_u32;
+    else return std::is_signed_v<D> ? a.t_s64 : a.t_u64;
+}
+template <std::size_t N>
+inline void* double_struct_type(const FfiApi& a) {
+    static FfiType* elems[N + 1] = {};
+    static FfiType st = [&]() {
+        for (std::size_t i = 0; i < N; ++i) elems[i] = static_cast<FfiType*>(a.t_f64);
+        elems[N] = nullptr;
+        return FfiType{0, 0, 13, elems};
+    }();
+    return &st;
+}
+template <std::size_t N>
+inline void* uint64_struct_type(const FfiApi& a) {
+    static FfiType* elems[N + 1] = {};
+    static FfiType st = [&]() {
+        for (std::size_t i = 0; i < N; ++i) elems[i] = static_cast<FfiType*>(a.t_u64);
+        elems[N] = nullptr;
+        return FfiType{0, 0, 13, elems};
+    }();
+    return &st;
+}
+template <std::size_t N>
+inline void* uint32_struct_type(const FfiApi& a) {
+    static FfiType* elems[N + 1] = {};
+    static FfiType st = [&]() {
+        for (std::size_t i = 0; i < N; ++i) elems[i] = static_cast<FfiType*>(a.t_u32);
+        elems[N] = nullptr;
+        return FfiType{0, 0, 13, elems};
+    }();
+    return &st;
+}
+template <typename T>
+inline constexpr bool is_abi_struct_v =
+    std::is_class_v<std::decay_t<T>> &&
+    !std::is_same_v<std::decay_t<T>, AnyVoidPtr> &&
+    !std::is_same_v<std::decay_t<T>, StrongId> &&
+    !is_ftlc_block<std::decay_t<T>>::value;
+template <typename D>
+inline void* struct_ffi_type(const FfiApi& a) {
+    if constexpr (is_ftlc_block<std::decay_t<D>>::value) {
+        return a.t_ptr;
+    } else if constexpr (sizeof(D) == 8 && alignof(D) == 4) {
+        return uint32_struct_type<2>(a);
+    } else if constexpr (sizeof(D) == 16 && alignof(D) == 8) {
+        if constexpr (requires(D d) { d.location; d.length; }) return uint64_struct_type<2>(a);
+        else return double_struct_type<2>(a);
+    } else if constexpr (sizeof(D) == 24 && alignof(D) == 8) {
+        return uint64_struct_type<3>(a);
+    } else if constexpr (sizeof(D) == 32 && alignof(D) == 8) {
+        if constexpr (requires(D d) { d.x; d.y; d.width; d.height; }) return uint64_struct_type<4>(a);
+        else return double_struct_type<4>(a);
+    } else if constexpr (sizeof(D) == 48 && alignof(D) == 8) {
+        return double_struct_type<6>(a);
+    } else if constexpr (sizeof(D) == 128 && alignof(D) == 8) {
+        return double_struct_type<16>(a);
+    } else {
+        return a.t_ptr;
+    }
+}
+template <typename T>
+inline void bind_arg(const FfiApi& a, bool local, T& arg, void*& out_type, void*& out_val, void*& ptr_slot) {
+    using D = std::decay_t<T>;
+    if constexpr (std::is_same_v<D, std::nullptr_t>) {
+        ptr_slot = nullptr;
+        out_type = a.t_ptr;
+        out_val = &ptr_slot;
+    } else if constexpr (std::is_same_v<D, AnyVoidPtr>) {
+        ptr_slot = arg.ptr;
+        out_type = a.t_ptr;
+        out_val = &ptr_slot;
+    } else if constexpr (std::is_same_v<D, StrongId>) {
+        ptr_slot = arg.p;
+        out_type = a.t_ptr;
+        out_val = &ptr_slot;
+    } else if constexpr (is_ftlc_block<D>::value) {
+        ptr_slot = arg ? (local ? static_cast<void*>(&arg) : make_apple_noop_block()) : nullptr;
+        out_type = a.t_ptr;
+        out_val = &ptr_slot;
+    } else if constexpr (std::is_class_v<D>) {
+        if (local) {
+            ptr_slot = &arg;
+            out_type = a.t_ptr;
+            out_val = &ptr_slot;
+        } else if constexpr (requires(const D& d) { static_cast<id>(d); }) {
+            ptr_slot = static_cast<id>(arg);
+            out_type = a.t_ptr;
+            out_val = &ptr_slot;
+        } else {
+            void* st = struct_ffi_type<D>(a);
+            if (st == a.t_ptr) {
+                ptr_slot = &arg;
+                out_type = a.t_ptr;
+                out_val = &ptr_slot;
+            } else {
+                out_type = st;
+                out_val = &arg;
+            }
+        }
+    } else {
+        out_type = scalar_type<D>(a);
+        out_val = &arg;
+    }
+}
+struct ArgTypeMasks {
+    std::uint32_t d_mask = 0;
+    std::uint32_t f_mask = 0;
+    std::uint32_t obj_mask = 0;
+};
+inline ArgTypeMasks get_fp_arg_masks(const FfiApi& a, Class cls, SEL selector, unsigned nargs) {
+    if (!cls || !selector || nargs <= 2 || nargs > 32) return {};
+    const std::uint64_t key = reinterpret_cast<std::uintptr_t>(cls) ^
+                              (reinterpret_cast<std::uintptr_t>(selector) * 0x9e3779b97f4a7c15ULL);
+    static std::unordered_map<std::uint64_t, ArgTypeMasks> cache;
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+    static void* fn_get_m = dlsym_default("class_getInstanceMethod");
+    static void* fn_get_at = dlsym_default("method_getArgumentType");
+    if (!fn_get_m || !fn_get_at) return {};
+    FfiCif c1{};
+    void* t1[2] = { a.t_ptr, a.t_ptr };
+    if (a.prep_cif(&c1, 1, 2, a.t_ptr, t1) != 0) return {};
+    void* v1[2] = { &cls, &selector };
+    void* meth = nullptr;
+    a.call(&c1, fn_get_m, &meth, v1);
+    ArgTypeMasks masks{};
+    if (meth) {
+        FfiCif c2{};
+        void* t2[4] = { a.t_ptr, a.t_u32, a.t_ptr, a.t_u64 };
+        if (a.prep_cif(&c2, 1, 4, a.t_void, t2) == 0) {
+            char buf[32] = {};
+            char* bp = buf;
+            std::uint64_t blen = sizeof(buf);
+            for (unsigned i = 2; i < nargs; ++i) {
+                buf[0] = 0;
+                std::uint32_t ii = i;
+                void* v2[4] = { &meth, &ii, &bp, &blen };
+                a.call(&c2, fn_get_at, nullptr, v2);
+                const char* p = buf;
+                while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V') ++p;
+                if (*p == 'd') masks.d_mask |= (1u << i);
+                else if (*p == 'f') masks.f_mask |= (1u << i);
+                else if (*p == '@' && p[1] != '?') masks.obj_mask |= (1u << i);
+            }
+        }
+    }
+    if (cache.size() < 65536) cache.emplace(key, masks);
+    return masks;
+}
+
+}  // namespace ffi_detail
+
+struct __ftlc_ObjcClosureCtx {
+    void* ftlc_imp;
+    ffi_detail::FfiCif ftlc_cif;
+    ffi_detail::FfiCif objc_cif;
+    void* ftlc_types[18];
+    void* objc_types[18];
+    unsigned nargs;
+    bool sret;
+    bool arg_is_struct[16];
+};
+
+extern "C" __attribute__((noinline)) inline void __ftlc_objc_closure_cb(void*, void* ret, void** args, void* user_data) {
+    auto* ctx = static_cast<__ftlc_ObjcClosureCtx*>(user_data);
+    const auto& a = ffi_detail::api();
+    void* fvals[18];
+    void* ptr_slots[18];
+    unsigned out_i = 0;
+    if (ctx->sret) {
+        ptr_slots[0] = ret;
+        fvals[out_i++] = &ptr_slots[0];
+    }
+    for (unsigned i = 0; i < ctx->nargs; ++i) {
+        if (ctx->arg_is_struct[i]) {
+            ptr_slots[out_i] = args[i];
+            fvals[out_i] = &ptr_slots[out_i];
+        } else {
+            fvals[out_i] = args[i];
+        }
+        ++out_i;
+    }
+    a.call(&ctx->ftlc_cif, ctx->ftlc_imp, ctx->sret ? nullptr : ret, fvals);
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_objc_closure_cb, __ftlc_objc_closure_cb(reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v), reinterpret_cast<void**>(_v), reinterpret_cast<void*>(_v)))
+
+template <typename Ret, typename... Args>
+inline void* wrap_struct_imp(void* ftlc_imp) {
+    constexpr bool ret_st = !std::is_void_v<Ret> && ffi_detail::is_abi_struct_v<Ret>;
+    constexpr bool any_st = ret_st || (ffi_detail::is_abi_struct_v<Args> || ...);
+    if constexpr (!any_st || sizeof...(Args) > 16) {
+        return ftlc_imp;
+    } else {
+        if (!ftlc_imp) return nullptr;
+        const auto& a = ffi_detail::api();
+        if (!a.prep_cif || !a.call || !a.closure_alloc || !a.prep_closure_loc) return ftlc_imp;
+        // Only wrap if at least one struct has a standard Apple HFA/pair ABI (16/32/48B)
+        bool has_apple_struct = false;
+        if constexpr (ret_st) {
+            if (ffi_detail::struct_ffi_type<std::decay_t<Ret>>(a) != a.t_ptr) has_apple_struct = true;
+        }
+        auto check_arg = [&]<typename T>() {
+            using D = std::decay_t<T>;
+            if constexpr (ffi_detail::is_abi_struct_v<D>) {
+                if (ffi_detail::struct_ffi_type<D>(a) != a.t_ptr) has_apple_struct = true;
+            }
+        };
+        (check_arg.template operator()<Args>(), ...);
+        if (!has_apple_struct) return ftlc_imp;
+
+        auto* ctx = new __ftlc_ObjcClosureCtx{};
+        ctx->ftlc_imp = ftlc_imp;
+        ctx->nargs = static_cast<unsigned>(sizeof...(Args));
+        ctx->sret = ret_st;
+        unsigned oi = 0;
+        unsigned fi = 0;
+        if (ret_st) ctx->ftlc_types[fi++] = a.t_ptr;
+        auto fill_arg = [&]<typename T>() {
+            using D = std::decay_t<T>;
+            if constexpr (ffi_detail::is_abi_struct_v<D>) {
+                void* st = ffi_detail::struct_ffi_type<D>(a);
+                if (st != a.t_ptr) {
+                    ctx->objc_types[oi] = st;
+                    ctx->ftlc_types[fi++] = a.t_ptr;
+                    ctx->arg_is_struct[oi] = true;
+                } else {
+                    ctx->objc_types[oi] = a.t_ptr;
+                    ctx->ftlc_types[fi++] = a.t_ptr;
+                    ctx->arg_is_struct[oi] = false;
                 }
-                if (cnt == 0) return nullptr;
+            } else {
+                void* st = ffi_detail::scalar_type<D>(a);
+                ctx->objc_types[oi] = st;
+                ctx->ftlc_types[fi++] = st;
+                ctx->arg_is_struct[oi] = false;
             }
+            ++oi;
+        };
+        (fill_arg.template operator()<Args>(), ...);
+        void* objc_rtype = a.t_void;
+        if constexpr (!std::is_void_v<Ret>) {
+            if constexpr (ret_st) objc_rtype = ffi_detail::struct_ffi_type<std::decay_t<Ret>>(a);
+            else objc_rtype = ffi_detail::scalar_type<Ret>(a);
         }
+        void* ftlc_rtype = ret_st ? a.t_void : objc_rtype;
+        if (a.prep_cif(&ctx->ftlc_cif, 1, fi, ftlc_rtype, ctx->ftlc_types) != 0) return ftlc_imp;
+        if (a.prep_cif(&ctx->objc_cif, 1, oi, objc_rtype, ctx->objc_types) != 0) return ftlc_imp;
+        void* code_ptr = nullptr;
+        void* clos = a.closure_alloc(128, &code_ptr);
+        if (!clos || !code_ptr) return ftlc_imp;
+        auto cb = reinterpret_cast<void (*)(void*, void*, void**, void*)>(__ftlc_np_objc_closure_cb());
+        if (a.prep_closure_loc(clos, &ctx->objc_cif, cb, ctx, code_ptr) != 0) return ftlc_imp;
+        return code_ptr;
     }
-    if constexpr (std::is_void_v<Ret> && sizeof...(Args) == 1) {
-        static SEL s_add = sel("addObject:");
-        if (selector == s_add) {
-            auto a0 = std::get<0>(std::tuple<Args...>(args...));
-            if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
-                if (!a0) return;
-            }
-        }
+}
+
+inline bool c_call_ffi_raw(void* fn, unsigned nargs, void* rtype, void** types, void** vals, void* rbuf) {
+    if (!fn) return false;
+    const auto& a = ffi_detail::api();
+    if (!a.prep_cif || !a.call) return false;
+    ffi_detail::FfiCif cif{};
+    if (a.prep_cif(&cif, 1 /* FFI_SYSV */, nargs, rtype, types) != 0) return false;
+    a.call(&cif, fn, rbuf, vals);
+    return true;
+}
+
+template <typename Ret, typename... Args>
+inline Ret c_call_ffi(void* fn, Args... args) {
+    if (!fn) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
     }
+    const auto& a = ffi_detail::api();
+    constexpr unsigned N = static_cast<unsigned>(sizeof...(Args));
+    void* types[N ? N : 1];
+    void* vals[N ? N : 1];
+    void* ptr_slots[N ? N : 1] = {};
+    unsigned idx = 0;
+    (void)std::initializer_list<int>{(ffi_detail::bind_arg(a, false, args, types[idx], vals[idx], ptr_slots[idx]), ++idx, 0)...};
+    void* rtype = a.t_void;
     if constexpr (!std::is_void_v<Ret>) {
-        if constexpr (sizeof(Ret) > 16) {
-            if (!receiver) return Ret{};
-            if (void* imp = lookup_imp(receiver, selector); is_local_imp(imp)) {
+        if constexpr (ffi_detail::is_abi_struct_v<Ret>) {
+            rtype = ffi_detail::struct_ffi_type<std::decay_t<Ret>>(a);
+        } else {
+            rtype = ffi_detail::scalar_type<Ret>(a);
+        }
+    }
+    if constexpr (std::is_void_v<Ret>) {
+        c_call_ffi_raw(fn, N, rtype, types, vals, nullptr);
+    } else {
+        alignas(16) unsigned char rbuf[128] = {};
+        if (!c_call_ffi_raw(fn, N, rtype, types, vals, rbuf)) return Ret{};
+        if constexpr (std::is_integral_v<Ret> || std::is_enum_v<Ret>) {
+            std::uint64_t rv = 0;
+            __builtin_memcpy(&rv, rbuf, sizeof(rv));
+            return static_cast<Ret>(rv);
+        } else {
+            Ret out{};
+            __builtin_memcpy(&out, rbuf, sizeof(Ret));
+            return out;
+        }
+    }
+}
+
+inline bool& in_varargs_flag() {
+    static thread_local bool f = false;
+    return f;
+}
+
+inline id ns_number(bool v);
+inline id ns_number(long long v);
+inline id ns_number(double v);
+
+inline int prepare_ffi_dispatch_args(const ffi_detail::FfiApi& a, unsigned N, SEL selector, bool local, id local_self,
+                                     void** types, void** vals, void** ptr_slots, double* dbl_slots, float* flt_slots,
+                                     id& early_id) {
+    if (N >= 3 && !local && local_self) {
+        bool need_fp_check = false;
+        for (unsigned i = 2; i < N; ++i) {
+            void* ti = types[i];
+            if (ti == a.t_s32 || ti == a.t_u32 || ti == a.t_s64 || ti == a.t_u64 ||
+                ti == a.t_s16 || ti == a.t_u16 || ti == a.t_s8 || ti == a.t_u8 ||
+                ti == a.t_f64 || ti == a.t_f32 ||
+                (ti == a.t_ptr && vals[i] && *static_cast<void**>(vals[i]) == make_apple_noop_block())) {
+                need_fp_check = true;
+                break;
+            }
+        }
+        if (need_fp_check) {
+            auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+            Class cls = ogc(local_self);
+            auto masks = ffi_detail::get_fp_arg_masks(a, cls, selector, N);
+            if (masks.d_mask || masks.f_mask || masks.obj_mask) {
+                auto read_num = [&](unsigned i) -> double {
+                    void* ti = types[i];
+                    if (ti == a.t_s32) return static_cast<double>(*static_cast<std::int32_t*>(vals[i]));
+                    if (ti == a.t_u32) return static_cast<double>(*static_cast<std::uint32_t*>(vals[i]));
+                    if (ti == a.t_s64) return static_cast<double>(*static_cast<std::int64_t*>(vals[i]));
+                    if (ti == a.t_u64) return static_cast<double>(*static_cast<std::uint64_t*>(vals[i]));
+                    if (ti == a.t_s16) return static_cast<double>(*static_cast<std::int16_t*>(vals[i]));
+                    if (ti == a.t_u16) return static_cast<double>(*static_cast<std::uint16_t*>(vals[i]));
+                    if (ti == a.t_s8) return static_cast<double>(*static_cast<std::int8_t*>(vals[i]));
+                    if (ti == a.t_u8) return static_cast<double>(*static_cast<std::uint8_t*>(vals[i]));
+                    if (ti == a.t_f64) return *static_cast<double*>(vals[i]);
+                    if (ti == a.t_f32) return static_cast<double>(*static_cast<float*>(vals[i]));
+                    return 0.0;
+                };
+                for (unsigned i = 2; i < N; ++i) {
+                    if ((masks.d_mask & (1u << i)) && types[i] != a.t_f64) {
+                        dbl_slots[i] = read_num(i);
+                        types[i] = a.t_f64;
+                        vals[i] = &dbl_slots[i];
+                    } else if ((masks.f_mask & (1u << i)) && types[i] != a.t_f32) {
+                        flt_slots[i] = static_cast<float>(read_num(i));
+                        types[i] = a.t_f32;
+                        vals[i] = &flt_slots[i];
+                    } else if ((masks.obj_mask & (1u << i)) && types[i] == a.t_ptr &&
+                               vals[i] && *static_cast<void**>(vals[i]) == make_apple_noop_block()) {
+                        ptr_slots[i] = nullptr;
+                        vals[i] = &ptr_slots[i];
+                    } else if ((masks.obj_mask & (1u << i)) && types[i] != a.t_ptr) {
+                        void* ti = types[i];
+                        id boxed = nullptr;
+                        if (ti == a.t_s8) boxed = ns_number(*static_cast<std::int8_t*>(vals[i]) != 0);
+                        else if (ti == a.t_u8) boxed = ns_number(*static_cast<std::uint8_t*>(vals[i]) != 0);
+                        else if (ti == a.t_f64) boxed = ns_number(*static_cast<double*>(vals[i]));
+                        else if (ti == a.t_f32) boxed = ns_number(static_cast<double>(*static_cast<float*>(vals[i])));
+                        else boxed = ns_number(static_cast<long long>(read_num(i)));
+                        ptr_slots[i] = boxed;
+                        types[i] = a.t_ptr;
+                        vals[i] = &ptr_slots[i];
+                    }
+                }
+            }
+        }
+    }
+    if (N >= 3) {
+        static SEL s_ins = sel("insertObject:atIndex:");
+        static SEL s_add = sel("addObject:");
+        static SEL s_sub = sel("setObject:atIndexedSubscript:");
+        static SEL s_vfk = sel("valueForKey:");
+        static SEL s_vfkp = sel("valueForKeyPath:");
+        if ((selector == s_ins || selector == s_add || selector == s_sub ||
+             selector == s_vfk || selector == s_vfkp) &&
+            (types[2] == a.t_ptr || types[2] == a.t_s64 || types[2] == a.t_u64) &&
+            *static_cast<std::uintptr_t*>(vals[2]) == 0) {
+            return 1;
+        }
+    }
+    if (N == 4) {
+        static SEL s_rep = sel("replaceObjectAtIndex:withObject:");
+        if (selector == s_rep && types[3] == a.t_ptr && *static_cast<void**>(vals[3]) == nullptr) {
+            return 1;
+        }
+        static SEL s_iwfa = sel("initWithFormat:arguments:");
+        if (selector == s_iwfa && !in_varargs_flag()) {
+            early_id = (types[2] == a.t_ptr) ? *static_cast<id*>(vals[2]) : nullptr;
+            return 2;
+        }
+    }
+    if (N == 6) {
+        static SEL s_obs = sel("addObserver:selector:name:object:");
+        if (selector == s_obs &&
+            types[4] == a.t_ptr && *static_cast<void**>(vals[4]) == nullptr &&
+            types[5] == a.t_ptr && *static_cast<void**>(vals[5]) == nullptr) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+template <typename Ret = id, typename... Args>
+inline Ret msg_send_ffi_dispatch(void* target, void* first_arg, SEL selector, bool local, void* local_imp, id local_self, Args... args) {
+    const auto& a = ffi_detail::api();
+    if (!a.prep_cif || !a.call) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    constexpr unsigned N = static_cast<unsigned>(2 + sizeof...(Args));
+    void* types[N];
+    void* vals[N];
+    void* ptr_slots[N] = {};
+    double dbl_slots[N] = {};
+    float flt_slots[N] = {};
+    types[0] = a.t_ptr;
+    vals[0] = &first_arg;
+    types[1] = a.t_ptr;
+    vals[1] = &selector;
+    unsigned idx = 2;
+    (void)std::initializer_list<int>{(ffi_detail::bind_arg(a, local, args, types[idx], vals[idx], ptr_slots[idx]), ++idx, 0)...};
+
+    if constexpr (sizeof...(Args) >= 1) {
+        id early_id = nullptr;
+        int prep = prepare_ffi_dispatch_args(a, N, selector, local, local_self, types, vals, ptr_slots, dbl_slots, flt_slots, early_id);
+        if (prep == 2 && std::is_same_v<Ret, id>) {
+            if constexpr (std::is_same_v<Ret, id>) return early_id;
+        }
+        if (prep == 1) {
+            if constexpr (!std::is_void_v<Ret>) return Ret{};
+            else return;
+        }
+    }
+
+    if constexpr (!std::is_void_v<Ret>) {
+        if constexpr (ffi_detail::is_abi_struct_v<Ret>) {
+            if (local && local_imp) {
                 Ret ret{};
-                auto fn = reinterpret_cast<void (*)(Ret*, id, SEL, Args...)>(imp);
-                fn(&ret, receiver, selector, args...);
+                void* sret_p = &ret;
+                void* s_types[N + 1];
+                void* s_vals[N + 1];
+                s_types[0] = a.t_ptr;
+                s_vals[0] = &sret_p;
+                s_types[1] = a.t_ptr;
+                s_vals[1] = &local_self;
+                s_types[2] = a.t_ptr;
+                s_vals[2] = &selector;
+                for (unsigned k = 2; k < N; ++k) {
+                    s_types[k + 1] = types[k];
+                    s_vals[k + 1] = vals[k];
+                }
+                ffi_detail::FfiCif scif{};
+                if (a.prep_cif(&scif, 1 /* FFI_SYSV */, N + 1, a.t_void, s_types) == 0) {
+                    a.call(&scif, local_imp, nullptr, s_vals);
+                }
                 return ret;
             }
         }
     }
-    auto fn = reinterpret_cast<Ret (*)(id, SEL, Args...)>(static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
-    return fn(receiver, selector, args...);
+
+    void* rtype = a.t_void;
+    if constexpr (!std::is_void_v<Ret>) {
+        if constexpr (ffi_detail::is_abi_struct_v<Ret>) {
+            if (local && sizeof(Ret) == 16 && alignof(Ret) == 8) {
+                rtype = ffi_detail::uint64_struct_type<2>(a);
+            } else {
+                rtype = ffi_detail::struct_ffi_type<std::decay_t<Ret>>(a);
+            }
+        } else {
+            rtype = ffi_detail::scalar_type<Ret>(a);
+        }
+    }
+    ffi_detail::FfiCif cif{};
+    if (a.prep_cif(&cif, 1 /* FFI_SYSV */, N, rtype, types) != 0) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    alignas(16) unsigned char rbuf[128] = {};
+    a.call(&cif, target, std::is_void_v<Ret> ? nullptr : static_cast<void*>(rbuf), vals);
+    if constexpr (!std::is_void_v<Ret>) {
+        if constexpr (std::is_integral_v<Ret> || std::is_enum_v<Ret>) {
+            std::uint64_t rv = 0;
+            __builtin_memcpy(&rv, rbuf, sizeof(rv));
+            return static_cast<Ret>(rv);
+        } else if constexpr (is_ftlc_block<std::decay_t<Ret>>::value) {
+            id raw_blk = nullptr;
+            __builtin_memcpy(&raw_blk, rbuf, sizeof(raw_blk));
+            return std::decay_t<Ret>::from_abi(raw_blk);
+        } else if constexpr (std::is_same_v<std::decay_t<Ret>, StrongId>) {
+            id raw_obj = nullptr;
+            __builtin_memcpy(&raw_obj, rbuf, sizeof(raw_obj));
+            return StrongId(raw_obj);
+        } else {
+            Ret r{};
+            __builtin_memcpy(&r, rbuf, sizeof(Ret));
+            return r;
+        }
+    }
 }
+
+inline int imp_locality(void* imp) {
+    // Returns: 2 = direct FTLC IMP (in main binary), 1 = local libffi closure (anonymous mmap), 0 = external framework IMP
+    if (!imp) return 0;
+    struct DlInfoLocal {
+        const char* dli_fname;
+        void* dli_fbase;
+        const char* dli_sname;
+        void* dli_saddr;
+    };
+    const auto& a = ffi_detail::api();
+    static void* fn_dladdr = dlsym_default("dladdr");
+    if (!fn_dladdr || !a.prep_cif || !a.call) return 0;
+    auto call_dladdr = [&](const void* addr, DlInfoLocal* out) -> int {
+        ffi_detail::FfiCif cif{};
+        void* types[2] = { a.t_ptr, a.t_ptr };
+        if (a.prep_cif(&cif, 1, 2, a.t_s32, types) != 0) return 0;
+        void* p_addr = const_cast<void*>(addr);
+        void* p_out = out;
+        void* vals[2] = { &p_addr, &p_out };
+        std::int32_t res = 0;
+        a.call(&cif, fn_dladdr, &res, vals);
+        return res;
+    };
+    static void* self_base = [&]() -> void* {
+        DlInfoLocal info{};
+        if (call_dladdr(reinterpret_cast<const void*>(&detail::slot_objc_msgSend), &info)) return info.dli_fbase;
+        return nullptr;
+    }();
+    if (!self_base) return 0;
+    DlInfoLocal info{};
+    int ok = call_dladdr(imp, &info);
+    if (ok == 0) return 1;
+    return (info.dli_fbase == self_base) ? 2 : 0;
+}
+
+inline bool is_local_imp(void* imp) {
+    return imp_locality(imp) != 0;
+}
+
+inline bool is_ftlc_abi_imp(void* imp) {
+    return imp_locality(imp) == 2;
+}
+
+inline void* lookup_imp(id receiver, SEL selector) {
+    if (!receiver || !selector) return nullptr;
+    static auto get_cls = reinterpret_cast<Class (*)(id)>(
+        static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+    Class cls = get_cls(receiver);
+    if (!cls) return nullptr;
+    const auto& a = ffi_detail::api();
+    static void* fn_get_imp = dlsym_default("class_getMethodImplementation");
+    if (!fn_get_imp || !a.prep_cif || !a.call) return nullptr;
+    ffi_detail::FfiCif cif{};
+    void* types[2] = { a.t_ptr, a.t_ptr };
+    if (a.prep_cif(&cif, 1, 2, a.t_ptr, types) != 0) return nullptr;
+    void* vals[2] = { &cls, &selector };
+    void* imp = nullptr;
+    a.call(&cif, fn_get_imp, &imp, vals);
+    return imp;
+}
+
+inline bool resolve_msg_forward(id receiver, SEL& selector, void*& imp, bool try_is_getter) {
+    static void* fwd_imp = dlsym_default("_objc_msgForward");
+    if (!fwd_imp || imp != fwd_imp) return true;
+    static id ns_null_inst = []() -> id {
+        Class c = get_class("NSNull");
+        return c ? msg_send_ffi_dispatch<id>(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target)),
+            c, sel("null"), false, nullptr, c) : nullptr;
+    }();
+    if (ns_null_inst && receiver == ns_null_inst) return false;
+    if (try_is_getter) {
+        const char* sn = sel_name(selector);
+        if (sn && sn[0] >= 'a' && sn[0] <= 'z') {
+            char buf[128];
+            buf[0] = 'i';
+            buf[1] = 's';
+            buf[2] = static_cast<char>(sn[0] - 'a' + 'A');
+            std::size_t k = 1;
+            while (sn[k] && k + 2 < sizeof(buf) - 1) {
+                buf[k + 2] = sn[k];
+                ++k;
+            }
+            buf[k + 2] = '\0';
+            SEL alt = sel(buf);
+            void* alt_imp = lookup_imp(receiver, alt);
+            if (alt_imp && alt_imp != fwd_imp) {
+                selector = alt;
+                imp = alt_imp;
+            }
+        }
+    }
+    return true;
+}
+
+template <typename Ret = id, typename... Args>
+inline Ret msg_send_ffi(id receiver, SEL selector, Args... args) {
+    if (!receiver) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    void* imp = lookup_imp(receiver, selector);
+    if (!imp || !resolve_msg_forward(receiver, selector, imp,
+                                     sizeof...(Args) == 0 && !std::is_void_v<Ret> && (std::is_integral_v<Ret> || std::is_same_v<Ret, bool>))) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    bool local = is_ftlc_abi_imp(imp);
+    void* target = reinterpret_cast<void*>(static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
+    return msg_send_ffi_dispatch<Ret>(target, receiver, selector, local, imp, receiver, args...);
+}
+
+inline void* lookup_super_imp(id receiver, Class& current_cls, SEL selector) {
+    if (current_cls) {
+        auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+        auto is_meta = reinterpret_cast<bool (*)(Class)>(static_cast<std::uintptr_t>(detail::slot_class_isMetaClass.target));
+        if (is_meta(ogc(receiver))) {
+            current_cls = ogc(reinterpret_cast<id>(current_cls));
+        }
+    }
+    const auto& a = ffi_detail::api();
+    static void* fn_get_super = dlsym_default("class_getSuperclass");
+    static void* fn_get_imp = dlsym_default("class_getMethodImplementation");
+    Class sup_cls = nullptr;
+    if (fn_get_super && current_cls && a.prep_cif && a.call) {
+        ffi_detail::FfiCif c1{};
+        void* t1[1] = { a.t_ptr };
+        if (a.prep_cif(&c1, 1, 1, a.t_ptr, t1) == 0) {
+            void* v1[1] = { &current_cls };
+            a.call(&c1, fn_get_super, &sup_cls, v1);
+        }
+    }
+    void* imp = nullptr;
+    if (fn_get_imp && sup_cls && a.prep_cif && a.call) {
+        ffi_detail::FfiCif c2{};
+        void* t2[2] = { a.t_ptr, a.t_ptr };
+        if (a.prep_cif(&c2, 1, 2, a.t_ptr, t2) == 0) {
+            void* v2[2] = { &sup_cls, &selector };
+            a.call(&c2, fn_get_imp, &imp, v2);
+        }
+    }
+    return imp;
+}
+
+template <typename Ret = id, typename... Args>
+inline Ret msg_send_super(id receiver, Class current_cls, SEL selector, Args... args) {
+    if (!receiver) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    void* imp = lookup_super_imp(receiver, current_cls, selector);
+    objc_super sup{receiver, current_cls};
+    bool local = is_ftlc_abi_imp(imp);
+    if constexpr (sizeof...(Args) == 0 && std::is_same_v<Ret, id>) {
+        static SEL s_init = sel("init");
+        if (!local && selector == s_init) {
+            static Class c_view = get_class("NSView");
+            static SEL s_kind = sel("isKindOfClass:");
+            static SEL s_iwf = sel("initWithFrame:");
+            if (c_view && msg_send_ffi<signed char>(receiver, s_kind, c_view) &&
+                is_local_imp(lookup_imp(receiver, s_iwf))) {
+                struct _FtlcZeroRect { double x, y, w, h; };
+                return msg_send_ffi<id>(receiver, s_iwf, _FtlcZeroRect{0, 0, 0, 0});
+            }
+        }
+    }
+    void* target = reinterpret_cast<void*>(static_cast<std::uintptr_t>(detail::slot_objc_msgSendSuper2.target));
+    return msg_send_ffi_dispatch<Ret>(target, &sup, selector, local, imp, receiver, args...);
+}
+
+inline bool should_skip_empty_xpc_proxy(id receiver, SEL selector) {
+    static SEL s_rop = sel("remoteObjectProxy");
+    static SEL s_rope = sel("remoteObjectProxyWithErrorHandler:");
+    if (!receiver || (selector != s_rop && selector != s_rope)) return false;
+    static Class c_xpc = get_class("NSXPCConnection");
+    static SEL s_kind = sel("isKindOfClass:");
+    static SEL s_iface = sel("remoteObjectInterface");
+    static SEL s_proto = sel("protocol");
+    static auto copy_md = reinterpret_cast<void* (*)(Protocol, signed char, signed char, unsigned int*)>(
+        dlsym_default("protocol_copyMethodDescriptionList"));
+    if (c_xpc && copy_md && msg_send_ffi<signed char>(receiver, s_kind, c_xpc)) {
+        id iface = msg_send_ffi<id>(receiver, s_iface);
+        Protocol pr = iface ? msg_send_ffi<id>(iface, s_proto) : nullptr;
+        unsigned int cnt = 0;
+        if (pr) {
+            static auto sys_free = reinterpret_cast<void (*)(void*)>(dlsym_default("free"));
+            if (void* lst = copy_md(pr, 1, 1, &cnt)) { if (sys_free) sys_free(lst); }
+        }
+        return cnt == 0;
+    }
+    return false;
+}
+
+inline bool should_skip_empty_xpc_iface(id receiver, SEL selector) {
+    static SEL s_sc = sel("setClasses:forSelector:argumentIndex:ofReply:");
+    static SEL s_si = sel("setInterface:forSelector:argumentIndex:ofReply:");
+    if (selector != s_sc && selector != s_si) return false;
+    static Class c_xpci = get_class("NSXPCInterface");
+    static SEL s_kind = sel("isKindOfClass:");
+    static SEL s_proto = sel("protocol");
+    static auto copy_md = reinterpret_cast<void* (*)(Protocol, signed char, signed char, unsigned int*)>(
+        dlsym_default("protocol_copyMethodDescriptionList"));
+    if (c_xpci && copy_md && msg_send_ffi<signed char>(receiver, s_kind, c_xpci)) {
+        Protocol pr = msg_send_ffi<id>(receiver, s_proto);
+        unsigned int cnt = 0;
+        if (pr) {
+            static auto sys_free = reinterpret_cast<void (*)(void*)>(dlsym_default("free"));
+            if (void* lst = copy_md(pr, 1, 1, &cnt)) { if (sys_free) sys_free(lst); }
+        }
+        return cnt == 0;
+    }
+    return false;
+}
+
+template <typename Ret = id, typename... Args>
+inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
+    if (!receiver) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    if constexpr (std::is_same_v<Ret, id>) {
+        if (should_skip_empty_xpc_proxy(receiver, selector)) return nullptr;
+    }
+    if constexpr (std::is_void_v<Ret> && sizeof...(Args) == 4) {
+        if (should_skip_empty_xpc_iface(receiver, selector)) return;
+    }
+    if constexpr (sizeof...(Args) == 2) {
+        static SEL s_ins = sel("insertObject:atIndex:");
+        static SEL s_sok = sel("setObject:forKey:");
+        if (selector == s_ins || selector == s_sok) {
+            auto tup = std::tuple<Args...>(args...);
+            auto a0 = std::get<0>(tup);
+            if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
+                if (!a0) { if constexpr (!std::is_void_v<Ret>) return Ret{}; else return; }
+            }
+            if (selector == s_sok) {
+                auto a1 = std::get<1>(tup);
+                if constexpr (std::is_pointer_v<std::decay_t<decltype(a1)>> || std::is_same_v<std::decay_t<decltype(a1)>, std::nullptr_t>) {
+                    if (!a1) { if constexpr (!std::is_void_v<Ret>) return Ret{}; else return; }
+                }
+            }
+        }
+    }
+    if constexpr (sizeof...(Args) == 1) {
+        static SEL s_add = sel("addObject:");
+        static SEL s_st = sel("setTitle:");
+        if (selector == s_add || selector == s_st) {
+            auto a0 = std::get<0>(std::tuple<Args...>(args...));
+            if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
+                if (!a0) { if constexpr (!std::is_void_v<Ret>) return Ret{}; else return; }
+            }
+        }
+    }
+    if constexpr (std::is_same_v<Ret, id> && sizeof...(Args) == 0) {
+        static SEL s_oe = sel("objectEnumerator");
+        if (selector == s_oe) {
+            static SEL s_resp = sel("respondsToSelector:");
+            static SEL s_next = sel("nextObject");
+            if (!msg_send_ffi<signed char>(receiver, s_resp, s_oe) &&
+                msg_send_ffi<signed char>(receiver, s_resp, s_next)) {
+                return receiver;
+            }
+        }
+    }
+    if constexpr (std::is_same_v<Ret, id> && sizeof...(Args) == 1) {
+        static SEL s_aba = sel("arrayByAddingObject:");
+        if (selector == s_aba) {
+            auto a0 = std::get<0>(std::tuple<Args...>(args...));
+            if constexpr (std::is_pointer_v<std::decay_t<decltype(a0)>> || std::is_same_v<std::decay_t<decltype(a0)>, std::nullptr_t>) {
+                if (!a0) return receiver;
+            }
+        }
+    }
+    return msg_send_ffi<Ret>(receiver, selector, args...);
+}
+
+template <typename H>
+inline bool try_apple_block_collection_op(id receiver, SEL selector, const H& h);
 
 template <typename Ret = id, typename... Holders>
 inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
     bool local = true;
     if constexpr ((Holders::is_blk || ...)) {
         local = is_local_imp(lookup_imp(receiver, selector));
+        if constexpr (std::is_void_v<Ret> && sizeof...(Holders) == 1) {
+            if (!local && try_apple_block_collection_op(receiver, selector, holders...)) {
+                return;
+            }
+        }
     }
     return msg_send_raw<Ret>(receiver, selector, holders.abi_arg(local)...);
 }
@@ -379,6 +1212,11 @@ inline Ret msg_send(id receiver, SEL selector, Args... args) {
 template <typename Ret = id, typename... Args>
 inline Ret msg_send(const void* receiver, SEL selector, Args... args) {
     return msg_send<Ret>(const_cast<id>(receiver), selector, args...);
+}
+
+template <typename Ret = id, typename... Args>
+inline Ret msg_send(const StrongId& receiver, SEL selector, Args... args) {
+    return msg_send<Ret>(receiver.p, selector, args...);
 }
 
 inline id ns_value_ptr(const void* p) {
@@ -403,9 +1241,71 @@ inline void* unwrap_ns_value_ptr(id obj) {
 template <typename Sig>
 struct Block;
 
+template <typename T>
+inline std::uint64_t va_slot(T v);
+
+inline std::uint64_t invoke_apple_block_u64(void* blk, unsigned nargs, std::uint64_t a0 = 0, std::uint64_t a1 = 0) {
+    if (!blk) return 0;
+    auto* hdr = static_cast<BlockHeader*>(blk);
+    const auto& a = ffi_detail::api();
+    if (!hdr->invoke || !a.prep_cif || !a.call) return 0;
+    void* types[3] = { a.t_ptr, a.t_u64, a.t_u64 };
+    void* vals[3] = { &blk, &a0, &a1 };
+    ffi_detail::FfiCif cif{};
+    if (a.prep_cif(&cif, 1, 1 + (nargs <= 2 ? nargs : 2), a.t_u64, types) != 0) return 0;
+    std::uint64_t rv = 0;
+    a.call(&cif, hdr->invoke, &rv, vals);
+    return rv;
+}
+
 template <typename R, typename... Args>
 struct Block<R(Args...)> {
+    using sig_type = R(Args...);
+    static constexpr std::uint64_t kMagic = 0x46544c43424c4b31ULL;
+    std::uint64_t magic_ = kMagic;
     std::function<R(Args...)> fn;
+
+    void init_from_abi(const void* raw) {
+        if (!raw || raw == make_apple_noop_block()) {
+            fn = nullptr;
+            return;
+        }
+        const auto addr = reinterpret_cast<std::uintptr_t>(raw);
+        if ((addr & 7ULL) == 0 && (addr & (1ULL << 63)) == 0 &&
+            *static_cast<const std::uint64_t*>(raw) == kMagic) {
+            fn = static_cast<const Block*>(raw)->fn;
+            return;
+        }
+        if (void* p = unwrap_ns_value_ptr(const_cast<id>(raw))) {
+            fn = *reinterpret_cast<std::function<R(Args...)>*>(p);
+            return;
+        }
+        if constexpr ((std::is_void_v<R> || std::is_pointer_v<R> || std::is_integral_v<R> || std::is_enum_v<R>) &&
+                      sizeof...(Args) <= 2 &&
+                      ((std::is_pointer_v<Args> || std::is_integral_v<Args> || std::is_enum_v<Args>) && ...)) {
+            static Class c_nsblock = get_class("NSBlock");
+            static SEL s_kind = sel("isKindOfClass:");
+            if (c_nsblock && msg_send_ffi<signed char>(const_cast<id>(raw), s_kind, c_nsblock)) {
+                void* copied = block_copy(const_cast<void*>(raw));
+                fn = [copied](Args... a) -> R {
+                    std::uint64_t u[4] = { va_slot(a)..., 0, 0 };
+                    std::uint64_t r = invoke_apple_block_u64(copied, static_cast<unsigned>(sizeof...(Args)), u[0], u[1]);
+                    if constexpr (!std::is_void_v<R>) {
+                        if constexpr (std::is_pointer_v<R>) return reinterpret_cast<R>(static_cast<std::uintptr_t>(r));
+                        else return static_cast<R>(r);
+                    }
+                };
+                return;
+            }
+        }
+        fn = nullptr;
+    }
+
+    static Block from_abi(const void* raw) {
+        Block b;
+        b.init_from_abi(raw);
+        return b;
+    }
 
     Block() = default;
     Block(std::nullptr_t) : fn(nullptr) {}
@@ -430,16 +1330,10 @@ struct Block<R(Args...)> {
     Block& operator=(std::nullptr_t) { fn = nullptr; return *this; }
 
     Block(id raw) {
-        if (void* p = unwrap_ns_value_ptr(raw)) {
-            fn = *reinterpret_cast<std::function<R(Args...)>*>(p);
-        }
+        init_from_abi(raw);
     }
     Block& operator=(id raw) {
-        if (void* p = unwrap_ns_value_ptr(raw)) {
-            fn = *reinterpret_cast<std::function<R(Args...)>*>(p);
-        } else {
-            fn = nullptr;
-        }
+        init_from_abi(raw);
         return *this;
     }
 
@@ -513,6 +1407,24 @@ struct Block<R(Args...)> {
     }
 };
 
+template <typename B>
+inline B block_from_abi(id raw) {
+    if constexpr (is_ftlc_block<std::decay_t<B>>::value) {
+        return std::decay_t<B>::from_abi(raw);
+    } else {
+        return static_cast<B>(raw);
+    }
+}
+
+template <typename B>
+inline id block_to_abi(const B& b) {
+    if constexpr (is_ftlc_block<std::decay_t<B>>::value) {
+        return static_cast<id>(b);
+    } else {
+        return reinterpret_cast<id>(b);
+    }
+}
+
 template <typename... Args>
 inline id invoke_id_block(id raw, Args... args) {
     if (!raw) return nullptr;
@@ -520,12 +1432,97 @@ inline id invoke_id_block(id raw, Args... args) {
     return fn ? fn(args...) : nullptr;
 }
 
+inline id fast_enumerator(id col);
+
+template <typename Sig>
+struct EnumBlkRunner {
+    static void run_objs(id, const Block<Sig>&) {}
+    static void run_dict(id, const Block<Sig>&) {}
+};
+template <typename R, typename P0, typename P1, typename P2>
+struct EnumBlkRunner<R(P0, P1, P2)> {
+    static void run_objs(id col, const Block<R(P0, P1, P2)>& blk) {
+        if constexpr (std::is_integral_v<std::decay_t<P1>> && std::is_pointer_v<std::decay_t<P2>> &&
+                      std::is_constructible_v<P0, id>) {
+            if (!col || !blk) return;
+            static SEL s_next = sel("nextObject");
+            std::size_t idx = 0;
+            signed char stop = 0;
+            for (id en = fast_enumerator(col), item = nullptr;
+                 (item = msg_send_ffi<id>(en, s_next)) != nullptr; ++idx) {
+                blk.fn(static_cast<P0>(item), static_cast<P1>(idx), reinterpret_cast<P2>(&stop));
+                if (stop) break;
+            }
+        }
+    }
+    static void run_dict(id col, const Block<R(P0, P1, P2)>& blk) {
+        if constexpr (!std::is_integral_v<std::decay_t<P1>> && std::is_pointer_v<std::decay_t<P2>> &&
+                      std::is_constructible_v<P0, id> && std::is_constructible_v<P1, id>) {
+            if (!col || !blk) return;
+            static SEL s_next = sel("nextObject");
+            static SEL s_ofk = sel("objectForKey:");
+            signed char stop = 0;
+            for (id en = fast_enumerator(col), key = nullptr;
+                 (key = msg_send_ffi<id>(en, s_next)) != nullptr; ) {
+                id val = msg_send_ffi<id>(col, s_ofk, key);
+                blk.fn(static_cast<P0>(key), static_cast<P1>(val), reinterpret_cast<P2>(&stop));
+                if (stop) break;
+            }
+        }
+    }
+};
+template <typename R, typename P0, typename P1>
+struct EnumBlkRunner<R(P0, P1)> {
+    static void run_objs(id col, const Block<R(P0, P1)>& blk) {
+        if constexpr (std::is_pointer_v<std::decay_t<P1>> && std::is_constructible_v<P0, id>) {
+            if (!col || !blk) return;
+            static SEL s_next = sel("nextObject");
+            signed char stop = 0;
+            for (id en = fast_enumerator(col), item = nullptr;
+                 (item = msg_send_ffi<id>(en, s_next)) != nullptr; ) {
+                blk.fn(static_cast<P0>(item), reinterpret_cast<P1>(&stop));
+                if (stop) break;
+            }
+        }
+    }
+    static void run_dict(id, const Block<R(P0, P1)>&) {}
+};
+
+template <typename H>
+inline bool try_apple_block_collection_op(id receiver, SEL selector, const H& h) {
+    if constexpr (H::is_blk) {
+        if (!receiver) return true;
+        static SEL s_eo = sel("enumerateObjectsUsingBlock:");
+        static SEL s_eko = sel("enumerateKeysAndObjectsUsingBlock:");
+        if (selector == s_eo) {
+            using BlkT = std::decay_t<decltype(h.val)>;
+            EnumBlkRunner<typename BlkT::sig_type>::run_objs(receiver, h.val);
+            return true;
+        }
+        if (selector == s_eko) {
+            using BlkT = std::decay_t<decltype(h.val)>;
+            EnumBlkRunner<typename BlkT::sig_type>::run_dict(receiver, h.val);
+            return true;
+        }
+    }
+    return false;
+}
+
 // Objective-C block message sends (e.g. [block copy], [block autorelease], [block release])
 template <typename Ret = id, typename Sig>
-inline auto msg_send(const Block<Sig>& block, SEL) {
+inline auto msg_send(const Block<Sig>& block, SEL s) {
     if constexpr (std::is_same_v<Ret, void>) {
+        (void)s;
         return;
+    } else if constexpr (std::is_same_v<Ret, id>) {
+        id v = static_cast<id>(block);
+        static SEL s_copy = sel("copy");
+        static SEL s_mcopy = sel("mutableCopy");
+        static SEL s_ret = sel("retain");
+        if (v && (s == s_copy || s == s_mcopy || s == s_ret)) _objc_retain(v);
+        return v;
     } else {
+        (void)s;
         return block;
     }
 }
@@ -546,6 +1543,8 @@ inline auto msg_send(const std::function<Sig>& block, SEL) {
 // Raw C++ lambda block message sends (e.g. [^{ ... } copy])
 template <typename Ret = id, typename F>
     requires (!std::is_pointer_v<std::decay_t<F>> && !std::is_same_v<std::decay_t<F>, AnyVoidPtr> &&
+              !std::is_same_v<std::decay_t<F>, StrongId> &&
+              !is_ftlc_block<std::decay_t<F>>::value &&
               !std::is_integral_v<std::decay_t<F>> && !std::is_same_v<std::decay_t<F>, std::nullptr_t>)
 inline auto msg_send(F&& block, SEL) {
     if constexpr (std::is_same_v<Ret, void>) {
@@ -638,31 +1637,60 @@ inline id ns_string_concat(id a, id b, Rest... rest) {
     return ns_string_concat(ns_string_concat(a, b), rest...);
 }
 
+inline id fast_enumerator(id c) {
+    if (!c) return nullptr;
+    static SEL s_ke = sel("keyEnumerator");
+    static SEL s_oe = sel("objectEnumerator");
+    static SEL s_resp = sel("respondsToSelector:");
+    static SEL s_next = sel("nextObject");
+    if (msg_send_ffi<signed char>(c, s_resp, s_ke)) return msg_send_ffi<id>(c, s_ke);
+    if (msg_send_ffi<signed char>(c, s_resp, s_oe)) return msg_send_ffi<id>(c, s_oe);
+    if (msg_send_ffi<signed char>(c, s_resp, s_next)) return c;
+    return nullptr;
+}
+
+inline id retain_autorelease(id obj) {
+    if (!obj) return nullptr;
+    _objc_retain(obj);
+    static SEL s_ar = sel("autorelease");
+    return msg_send<id>(obj, s_ar);
+}
+
 inline id subscript_get(id receiver, id key) {
-    return msg_send<id>(receiver, sel("objectForKeyedSubscript:"), key);
+    if (!receiver) return nullptr;
+    static SEL s_sub = sel("objectForKeyedSubscript:");
+    static SEL s_resp = sel("respondsToSelector:");
+    if (!msg_send<signed char>(receiver, s_resp, s_sub)) return nullptr;
+    return retain_autorelease(msg_send<id>(receiver, s_sub, key));
 }
 inline id subscript_get(id receiver, unsigned long idx) {
-    return msg_send<id>(receiver, sel("objectAtIndexedSubscript:"), idx);
+    if (!receiver) return nullptr;
+    static SEL s_sub = sel("objectAtIndexedSubscript:");
+    static SEL s_resp = sel("respondsToSelector:");
+    if (!msg_send<signed char>(receiver, s_resp, s_sub)) return nullptr;
+    return retain_autorelease(msg_send<id>(receiver, s_sub, idx));
 }
 inline id subscript_get(id receiver, long idx) {
-    return msg_send<id>(receiver, sel("objectAtIndexedSubscript:"), static_cast<unsigned long>(idx));
+    return subscript_get(receiver, static_cast<unsigned long>(idx));
 }
 inline id subscript_get(id receiver, int idx) {
-    return msg_send<id>(receiver, sel("objectAtIndexedSubscript:"), static_cast<unsigned long>(idx));
+    return subscript_get(receiver, static_cast<unsigned long>(idx));
 }
 inline id subscript_get(id receiver, unsigned int idx) {
-    return msg_send<id>(receiver, sel("objectAtIndexedSubscript:"), static_cast<unsigned long>(idx));
+    return subscript_get(receiver, static_cast<unsigned long>(idx));
 }
 inline id subscript_get(id receiver, long long idx) {
-    return msg_send<id>(receiver, sel("objectAtIndexedSubscript:"), static_cast<unsigned long>(idx));
+    return subscript_get(receiver, static_cast<unsigned long>(idx));
 }
 inline id subscript_get(id receiver, unsigned long long idx) {
-    return msg_send<id>(receiver, sel("objectAtIndexedSubscript:"), static_cast<unsigned long>(idx));
+    return subscript_get(receiver, static_cast<unsigned long>(idx));
 }
 
 template <typename T>
 inline std::uint64_t va_slot(T v) {
-    if constexpr (std::is_same_v<std::decay_t<T>, AnyVoidPtr>) {
+    if constexpr (std::is_same_v<std::decay_t<T>, StrongId>) {
+        return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(v.p));
+    } else if constexpr (std::is_same_v<std::decay_t<T>, AnyVoidPtr>) {
         return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(v.ptr));
     } else if constexpr (std::is_pointer_v<T>) {
         return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(v));
@@ -683,12 +1711,70 @@ struct FmtPrefix {
 };
 inline FmtPrefix fmt_prefix(const char* s) { return FmtPrefix{s}; }
 
+inline id format_varargs_nsstring(id receiver, SEL selector, id fixed, std::uint64_t* slots, const bool* is_int, std::size_t nargs, bool is_void_ret) {
+    if (fixed && nargs > 0) {
+        const char* fstr = msg_send<const char*>(fixed, sel("UTF8String"));
+        if (fstr) {
+            std::size_t idx = 0;
+            for (const char* p = fstr; *p && idx < nargs; ++p) {
+                if (*p != '%') continue;
+                ++p;
+                if (*p == '%') continue;
+                while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' ||
+                              (*p >= '0' && *p <= '9') || *p == '.' || *p == '*' ||
+                              *p == 'h' || *p == 'l' || *p == 'q' || *p == 'z' || *p == 't' || *p == 'j')) {
+                    if (*p == '*') ++idx;
+                    ++p;
+                }
+                if (!*p) break;
+                if (*p == '@' && idx < nargs) {
+                    if (is_int[idx] || (slots[idx] != 0 && slots[idx] < 0x100000000ULL)) {
+                        slots[idx] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+                            msg_send<id>(get_class("NSNumber"), sel("numberWithLong:"), static_cast<long>(slots[idx]))));
+                    } else if (slots[idx] >= 0xFFFF000000000000ULL) {
+                        slots[idx] = 0;
+                    }
+                }
+                ++idx;
+            }
+        }
+    }
+    if (is_void_ret) {
+        id alloced = msg_send<id>(get_class("NSString"), sel("alloc"));
+        in_varargs_flag() = true;
+        id formatted = msg_send<id>(alloced, sel("initWithFormat:arguments:"), fixed, reinterpret_cast<char*>(slots));
+        in_varargs_flag() = false;
+        if (receiver && formatted) msg_send<void>(receiver, sel("appendString:"), formatted);
+        return nullptr;
+    }
+    static SEL s_iwf = sel("initWithFormat:");
+    if (selector == s_iwf) {
+        in_varargs_flag() = true;
+        id r = msg_send<id>(receiver, sel("initWithFormat:arguments:"), fixed, reinterpret_cast<char*>(slots));
+        in_varargs_flag() = false;
+        return r;
+    }
+    id alloced = msg_send<id>(receiver, sel("alloc"));
+    in_varargs_flag() = true;
+    id r = msg_send<id>(alloced, sel("initWithFormat:arguments:"), fixed, reinterpret_cast<char*>(slots));
+    in_varargs_flag() = false;
+    return r;
+}
+
 template <typename Ret = id, typename Fixed, typename... Args>
 inline Ret msg_send_varargs(id receiver, SEL selector, Fixed fixed, Args... args) {
-    (void)selector;
-    std::uint64_t slots[sizeof...(Args) > 0 ? sizeof...(Args) : 1] = { va_slot(args)... };
-    id alloced = msg_send<id>(receiver, sel("alloc"));
-    return msg_send<Ret>(alloced, sel("initWithFormat:arguments:"), fixed, reinterpret_cast<char*>(slots));
+    std::uint64_t slots[(sizeof...(Args) > 0 ? sizeof...(Args) : 1) + 8] = { va_slot(args)... };
+    const bool is_int[(sizeof...(Args) > 0 ? sizeof...(Args) : 1)] = {
+        (std::is_integral_v<std::decay_t<Args>> || std::is_enum_v<std::decay_t<Args>>)...
+    };
+    id fix_id = nullptr;
+    if constexpr (std::is_same_v<std::decay_t<Fixed>, id> || std::is_same_v<std::decay_t<Fixed>, StrongId> || std::is_pointer_v<std::decay_t<Fixed>>) {
+        fix_id = reinterpret_cast<id>(static_cast<id>(fixed));
+    }
+    id res = format_varargs_nsstring(receiver, selector, fix_id, slots, is_int, sizeof...(Args), std::is_void_v<Ret>);
+    if constexpr (!std::is_void_v<Ret>) {
+        return reinterpret_cast<Ret>(res);
+    }
 }
 
 template <typename Ret = id, typename... Args>
@@ -701,14 +1787,59 @@ inline Ret msg_send_varargs(id receiver, SEL selector, FmtPrefix prefix, id fmt,
     return msg_send_varargs<Ret>(receiver, selector, full_fmt, args...);
 }
 
+template <typename Ret = id, typename... Args>
+inline Ret msg_send_nil_term(id receiver, SEL selector, Args... args) {
+    id raw[sizeof...(Args) > 0 ? sizeof...(Args) : 1] = { to_id(args)... };
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < sizeof...(Args); ++i) {
+        if (!raw[i]) break;
+        ++n;
+    }
+    const char* sname = sel_name(selector);
+    if (sname && (std::strcmp(sname, "dictionaryWithObjectsAndKeys:") == 0 ||
+                  std::strcmp(sname, "initWithObjectsAndKeys:") == 0)) {
+        const std::size_t pairs = n / 2;
+        id vals[sizeof...(Args) > 1 ? sizeof...(Args) / 2 : 1] = {};
+        id keys[sizeof...(Args) > 1 ? sizeof...(Args) / 2 : 1] = {};
+        for (std::size_t i = 0; i < pairs; ++i) {
+            vals[i] = raw[2 * i];
+            keys[i] = raw[2 * i + 1];
+        }
+        SEL target = (sname[0] == 'i') ? sel("initWithObjects:forKeys:count:")
+                                       : sel("dictionaryWithObjects:forKeys:count:");
+        return msg_send<Ret>(receiver, target, vals, keys, static_cast<unsigned long>(pairs));
+    }
+    SEL target = (sname && sname[0] == 'i') ? sel("initWithObjects:count:")
+                 : (sname && sname[0] == 's') ? sel("setWithObjects:count:")
+                 : (sname && sname[0] == 'o') ? sel("orderedSetWithObjects:count:")
+                 : sel("arrayWithObjects:count:");
+    return msg_send<Ret>(receiver, target, raw, static_cast<unsigned long>(n));
+}
+
 inline id _objc_retain(id obj) {
+    if (!obj) return nullptr;
+    auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+    if (!ogc(obj)) return obj;
     auto fn = reinterpret_cast<id (*)(id)>(static_cast<std::uintptr_t>(detail::slot_objc_retain.target));
     return fn(obj);
 }
 
 inline void _objc_release(id obj) {
+    if (!obj) return;
+    auto ogc = reinterpret_cast<Class (*)(id)>(static_cast<std::uintptr_t>(detail::slot_object_getClass.target));
+    if (!ogc(obj)) return;
     auto fn = reinterpret_cast<void (*)(id)>(static_cast<std::uintptr_t>(detail::slot_objc_release.target));
     fn(obj);
+}
+
+template <typename T>
+inline int retain_capture(const T& v) {
+    if constexpr (std::is_same_v<std::decay_t<T>, StrongId>) {
+        if (v.p) _objc_retain(v.p);
+    } else if constexpr (std::is_pointer_v<std::decay_t<T>>) {
+        if (v) _objc_retain(const_cast<void*>(static_cast<const void*>(v)));
+    }
+    return 0;
 }
 
 inline void store_strong(id* loc, id val) {
@@ -749,6 +1880,13 @@ inline void register_class(Class cls) {
     auto fn = reinterpret_cast<void (*)(Class)>(
         static_cast<std::uintptr_t>(detail::slot_objc_registerClassPair.target));
     fn(cls);
+}
+
+inline void add_protocol(Class cls, const char* proto_name) {
+    if (!cls || !proto_name) return;
+    static auto fn = reinterpret_cast<signed char (*)(Class, Protocol)>(dlsym_default("class_addProtocol"));
+    if (!fn) return;
+    if (Protocol p = get_protocol(proto_name)) fn(cls, p);
 }
 
 inline Class object_get_class(id obj) {
@@ -829,9 +1967,11 @@ struct AutoreleasePool {
 };
 
 inline id ns_string(const char* s) {
+    if (!s) s = "";
     static Class cls = get_class("NSString");
-    static SEL s_utf8 = sel("stringWithUTF8String:");
-    return msg_send<id>(cls, s_utf8, s);
+    static SEL s_alloc = sel("alloc");
+    static SEL s_init = sel("initWithUTF8String:");
+    return msg_send<id>(msg_send<id>(cls, s_alloc), s_init, s);
 }
 
 inline id ns_number(bool v) {
@@ -939,6 +2079,7 @@ inline id ns_array(Args&&... args) {
 
 template <typename V>
 inline void subscript_set(id receiver, id key, V&& val) {
+    if (!receiver || !key) return;
     msg_send<void>(receiver, sel("setObject:forKeyedSubscript:"), to_id(std::forward<V>(val)), key);
 }
 template <typename V>

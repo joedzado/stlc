@@ -182,7 +182,11 @@ struct Parser {
 
     TypeRefPtr parse_type() {
         // Attributes on type: @Sendable, @escaping, @autoclosure, @MainActor
-        parse_attributes();
+        auto type_attrs = parse_attributes();
+        bool is_escaping = false;
+        for (const auto& a : type_attrs) {
+            if (a.name == "escaping") is_escaping = true;
+        }
 
         bool is_inout = false;
         if (match_kw("inout")) is_inout = true;
@@ -215,6 +219,7 @@ struct Parser {
             fn->kind = TypeRef::Kind::Function;
             fn->is_async = fn_async;
             fn->is_throws = fn_throws;
+            fn->is_escaping = is_escaping;
             if (t->kind == TypeRef::Kind::Tuple) {
                 fn->args = std::move(t->args);
             } else {
@@ -224,6 +229,7 @@ struct Parser {
             return fn;
         }
         pos = save;
+        if (is_escaping) t->is_escaping = true;
         return t;
     }
 

@@ -2453,7 +2453,14 @@ template <typename... A> inline void CFRunLoopWakeUp(A&&...) {}
 extern "C" {
 int backtrace(void**, int);
 char** backtrace_symbols(void* const*, int);
-int timingsafe_bcmp(const void*, const void*, std::size_t);
+}
+inline int timingsafe_bcmp(const void* a, const void* b, std::size_t n) {
+    if (!a || !b) return (a == b) ? 0 : 1;
+    const auto* pa = static_cast<const unsigned char*>(a);
+    const auto* pb = static_cast<const unsigned char*>(b);
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < n; ++i) diff |= static_cast<unsigned char>(pa[i] ^ pb[i]);
+    return diff != 0;
 }
 inline int fputs(const std::string& s, FILE* f) { return ::fputs(s.c_str(), f); }
 struct SystemRandomNumberGenerator {

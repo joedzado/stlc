@@ -1577,6 +1577,210 @@ int main(int argc, char** argv) {
             }
             std::sort(opts.objc_enums.begin(), opts.objc_enums.end(),
                       [](const auto& a, const auto& b) { return a.name < b.name; });
+
+            // Collect global C++ integer enum constants and active object-like macros actually declared in
+            // Cocoa.hpp + AppleSDK_c_types.hpp + bridging_c_decls.hpp so Swift leading-dot `.ENUM_CASE`
+            // comparisons and conversions resolve to declared C++ global enumerators with zero false symbols.
+            std::unordered_set<std::string> c_int_syms;
+            std::unordered_set<std::string> c_macros;
+            auto harvest_c_int_enums = [&](const std::string& htxt) {
+                if (htxt.empty()) return;
+                std::string clean;
+                clean.reserve(htxt.size());
+                int dead_pp = 0;
+                bool in_block_comment = false;
+                std::size_t pos = 0;
+                while (pos < htxt.size()) {
+                    std::size_t nl = htxt.find('\n', pos);
+                    std::string line = (nl == std::string::npos) ? htxt.substr(pos) : htxt.substr(pos, nl - pos);
+                    pos = (nl == std::string::npos) ? htxt.size() : (nl + 1);
+                    while (!line.empty() && line.back() == '\r') line.pop_back();
+                    while (!line.empty() && line.back() == '\\' && pos < htxt.size()) {
+                        line.pop_back();
+                        std::size_t nl2 = htxt.find('\n', pos);
+                        std::string cont = (nl2 == std::string::npos) ? htxt.substr(pos) : htxt.substr(pos, nl2 - pos);
+                        pos = (nl2 == std::string::npos) ? htxt.size() : (nl2 + 1);
+                        while (!cont.empty() && cont.back() == '\r') cont.pop_back();
+                        line += ' ';
+                        line += cont;
+                    }
+                    // Strip comments & string/char literals from this logical line
+                    std::string sline;
+                    sline.reserve(line.size());
+                    for (std::size_t i = 0; i < line.size(); ++i) {
+                        if (in_block_comment) {
+                            if (i + 1 < line.size() && line[i] == '*' && line[i + 1] == '/') {
+                                in_block_comment = false;
+                                ++i;
+                            }
+                            sline.push_back(' ');
+                            continue;
+                        }
+                        if (i + 1 < line.size() && line[i] == '/' && line[i + 1] == '/') break;
+                        if (i + 1 < line.size() && line[i] == '/' && line[i + 1] == '*') {
+                            in_block_comment = true;
+                            ++i;
+                            sline.push_back(' ');
+                            continue;
+                        }
+                        if (line[i] == '"' || line[i] == '\'') {
+                            const char q = line[i];
+                            sline.push_back(' ');
+                            ++i;
+                            while (i < line.size() && line[i] != q) {
+                                if (line[i] == '\\' && i + 1 < line.size()) ++i;
+                                ++i;
+                            }
+                            continue;
+                        }
+                        sline.push_back(line[i]);
+                    }
+                    std::size_t ls = 0;
+                    while (ls < sline.size() && std::isspace(static_cast<unsigned char>(sline[ls]))) ++ls;
+                    std::string_view tv(sline.data() + ls, sline.size() - ls);
+                    if (!tv.empty() && tv[0] == '#') {
+                        std::size_t ks = 1;
+                        while (ks < tv.size() && std::isspace(static_cast<unsigned char>(tv[ks]))) ++ks;
+                        std::string_view directive = tv.substr(ks);
+                        if (dead_pp > 0) {
+                            if (directive.starts_with("if")) ++dead_pp;
+                            else if (directive.starts_with("else") && dead_pp == 1) dead_pp = 0;
+                            else if (directive.starts_with("endif")) --dead_pp;
+                            continue;
+                        }
+                        if (directive.starts_with("if 0") || directive.starts_with("if !1") ||
+                            directive.starts_with("if ! 1") || directive.starts_with("if __BIG_ENDIAN__")) {
+                            dead_pp = 1;
+                            continue;
+                        }
+                        if (directive.starts_with("define ")) {
+                            std::size_t ms = 7;
+                            while (ms < directive.size() && std::isspace(static_cast<unsigned char>(directive[ms]))) ++ms;
+                            std::size_t me = ms;
+                            while (me < directive.size() && is_idc(static_cast<unsigned char>(directive[me]))) ++me;
+                            if (me > ms && (me >= directive.size() || directive[me] != '(')) {
+                                c_macros.emplace(directive.substr(ms, me - ms));
+                            }
+                        } else if (directive.starts_with("undef ")) {
+                            std::size_t ms = 6;
+                            while (ms < directive.size() && std::isspace(static_cast<unsigned char>(directive[ms]))) ++ms;
+                            std::size_t me = ms;
+                            while (me < directive.size() && is_idc(static_cast<unsigned char>(directive[me]))) ++me;
+                            if (me > ms) c_macros.erase(std::string(directive.substr(ms, me - ms)));
+                        }
+                        continue;
+                    }
+                    if (dead_pp > 0) continue;
+                    // Check top-level `constexpr` integer constant lines (e.g. AppleSDK_c_types.hpp)
+                    if ((tv.starts_with("inline constexpr ") || tv.starts_with("static constexpr ") || tv.starts_with("constexpr ")) &&
+                        tv.contains('=') && tv.contains(';') && !tv.contains('*') && !tv.contains("NSString") &&
+                        !tv.contains("::ftlc_objc::id") && !tv.contains("double") && !tv.contains("float") &&
+                        !tv.contains("CGFloat") && !tv.contains("CGRect") && !tv.contains("CGSize") &&
+                        !tv.contains("CGPoint") && !tv.contains("CGAffineTransform") && !tv.contains("CATransform3D") &&
+                        !tv.contains("char")) {
+                        auto eq = tv.find('=');
+                        std::size_t ne = eq;
+                        while (ne > 0 && std::isspace(static_cast<unsigned char>(tv[ne - 1]))) --ne;
+                        std::size_t ns = ne;
+                        while (ns > 0 && is_idc(static_cast<unsigned char>(tv[ns - 1]))) --ns;
+                        if (ne > ns && std::isalpha(static_cast<unsigned char>(tv[ns]))) {
+                            c_int_syms.emplace(tv.substr(ns, ne - ns));
+                        }
+                    }
+                    clean += sline;
+                    clean.push_back('\n');
+                }
+                // Scan top-level (brace_depth == 0) non-scoped enum / NS_ENUM / NS_OPTIONS / CF_ENUM / CF_OPTIONS blocks
+                int bdepth = 0;
+                std::size_t i = 0;
+                while (i < clean.size()) {
+                    const char ch = clean[i];
+                    if (ch == '{') { ++bdepth; ++i; continue; }
+                    if (ch == '}') { if (bdepth > 0) --bdepth; ++i; continue; }
+                    if (bdepth == 0 && (std::isalpha(static_cast<unsigned char>(ch)) || ch == '_')) {
+                        std::size_t ts = i;
+                        while (i < clean.size() && is_idc(static_cast<unsigned char>(clean[i]))) ++i;
+                        std::string_view tok(clean.data() + ts, i - ts);
+                        const bool is_macro_enum = (tok == "NS_ENUM" || tok == "NS_OPTIONS" || tok == "NS_CLOSED_ENUM" ||
+                                                    tok == "CF_ENUM" || tok == "CF_OPTIONS");
+                        if (tok == "enum" || is_macro_enum) {
+                            std::size_t k = i;
+                            while (k < clean.size() && std::isspace(static_cast<unsigned char>(clean[k]))) ++k;
+                            if (is_macro_enum) {
+                                if (k >= clean.size() || clean[k] != '(') continue;
+                                int pd = 1;
+                                ++k;
+                                while (k < clean.size() && pd > 0) {
+                                    if (clean[k] == '(') ++pd;
+                                    else if (clean[k] == ')') --pd;
+                                    ++k;
+                                }
+                            } else if (k < clean.size() && (std::isalpha(static_cast<unsigned char>(clean[k])) || clean[k] == '_')) {
+                                std::size_t w0 = k;
+                                while (k < clean.size() && is_idc(static_cast<unsigned char>(clean[k]))) ++k;
+                                std::string_view nxt(clean.data() + w0, k - w0);
+                                if (nxt == "class" || nxt == "struct") continue;
+                            }
+                            while (k < clean.size() && clean[k] != '{' && clean[k] != ';') ++k;
+                            if (k < clean.size() && clean[k] == '{') {
+                                int edepth = 1;
+                                std::size_t eb = k + 1;
+                                std::size_t p = eb;
+                                while (p < clean.size() && edepth > 0) {
+                                    if (clean[p] == '{') ++edepth;
+                                    else if (clean[p] == '}') --edepth;
+                                    ++p;
+                                }
+                                if (edepth == 0) {
+                                    std::string_view body(clean.data() + eb, (p - 1) - eb);
+                                    std::size_t cur = 0;
+                                    while (cur < body.size()) {
+                                        while (cur < body.size() && (std::isspace(static_cast<unsigned char>(body[cur])) || body[cur] == ',')) ++cur;
+                                        if (cur >= body.size()) break;
+                                        std::size_t comma = cur;
+                                        int pd = 0;
+                                        while (comma < body.size() && !(body[comma] == ',' && pd == 0)) {
+                                            if (body[comma] == '(') ++pd;
+                                            else if (body[comma] == ')') --pd;
+                                            ++comma;
+                                        }
+                                        std::string_view item = body.substr(cur, comma - cur);
+                                        cur = (comma < body.size()) ? (comma + 1) : body.size();
+                                        std::size_t ie = 0;
+                                        while (ie < item.size() && is_idc(static_cast<unsigned char>(item[ie]))) ++ie;
+                                        if (ie > 0 && (std::isalpha(static_cast<unsigned char>(item[0])) || item[0] == '_')) {
+                                            c_int_syms.emplace(item.substr(0, ie));
+                                        }
+                                    }
+                                    i = p;
+                                    continue;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    ++i;
+                }
+            };
+            {
+                std::string cocoa_txt;
+                std::filesystem::path exe_root = std::filesystem::path(argv[0]).parent_path().parent_path();
+                std::filesystem::path cocoa_p = exe_root / "include" / "fw" / "Cocoa.hpp";
+                if (!std::filesystem::exists(cocoa_p)) cocoa_p = std::filesystem::path("include/fw/Cocoa.hpp");
+                if (std::filesystem::exists(cocoa_p)) read_file(cocoa_p.string().c_str(), cocoa_txt);
+                harvest_c_int_enums(cocoa_txt);
+                if (sdk_dir && sdk_dir[0]) {
+                    std::string sdk_ct_txt;
+                    if (read_file((std::string(sdk_dir) + "/AppleSDK_c_types.hpp").c_str(), sdk_ct_txt)) {
+                        harvest_c_int_enums(sdk_ct_txt);
+                    }
+                }
+                harvest_c_int_enums(bridging_txt);
+                opts.c_global_int_enums.assign(c_int_syms.begin(), c_int_syms.end());
+                std::sort(opts.c_global_int_enums.begin(), opts.c_global_int_enums.end());
+                opts.c_defined_macros.assign(c_macros.begin(), c_macros.end());
+                std::sort(opts.c_defined_macros.begin(), opts.c_defined_macros.end());
+            }
         }
 
         std::filesystem::create_directories(emit_units_dir);

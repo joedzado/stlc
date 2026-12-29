@@ -182,8 +182,23 @@ struct CGRect {
     bool contains(CGPoint p) const { return p.x >= minX() && p.x <= maxX() && p.y >= minY() && p.y <= maxY(); }
     bool contains(CGRect r) const { return r.minX() >= minX() && r.maxX() <= maxX() && r.minY() >= minY() && r.maxY() <= maxY(); }
     bool intersects(CGRect r) const { return !(r.maxX() <= minX() || r.minX() >= maxX() || r.maxY() <= minY() || r.minY() >= maxY()); }
-    CGRect intersection(CGRect r) const { return r; }
-    CGRect union_(CGRect r) const { return r; }
+    CGRect intersection(CGRect r) const {
+        if (isEmpty() || r.isEmpty() || !intersects(r)) return CGRect{CGPoint{0, 0}, CGSize{0, 0}};
+        CGFloat x0 = origin.x > r.origin.x ? origin.x : r.origin.x;
+        CGFloat y0 = origin.y > r.origin.y ? origin.y : r.origin.y;
+        CGFloat x1 = maxX() < r.maxX() ? maxX() : r.maxX();
+        CGFloat y1 = maxY() < r.maxY() ? maxY() : r.maxY();
+        return CGRect{CGPoint{x0, y0}, CGSize{x1 - x0, y1 - y0}};
+    }
+    CGRect union_(CGRect r) const {
+        if (isEmpty()) return r;
+        if (r.isEmpty()) return *this;
+        CGFloat x0 = origin.x < r.origin.x ? origin.x : r.origin.x;
+        CGFloat y0 = origin.y < r.origin.y ? origin.y : r.origin.y;
+        CGFloat x1 = maxX() > r.maxX() ? maxX() : r.maxX();
+        CGFloat y1 = maxY() > r.maxY() ? maxY() : r.maxY();
+        return CGRect{CGPoint{x0, y0}, CGSize{x1 - x0, y1 - y0}};
+    }
     std::pair<CGRect, CGRect> divided(CGFloat amount, std::uint32_t edge) const {
         (void)edge;
         return {CGRect{origin, CGSize{amount, size.height}}, CGRect{CGPoint{origin.x + amount, origin.y}, CGSize{size.width - amount, size.height}}};
@@ -427,17 +442,17 @@ inline dispatch_group_t dispatch_group_create() {
 }
 inline void dispatch_group_enter(dispatch_group_t g) {
     static auto fn = reinterpret_cast<void (*)(dispatch_group_t)>(::ftlc_objc::dlsym_default("dispatch_group_enter"));
-    if (fn) fn(g);
+    if (fn && g) fn(g);
 }
 inline void dispatch_group_leave(dispatch_group_t g) {
     static auto fn = reinterpret_cast<void (*)(dispatch_group_t)>(::ftlc_objc::dlsym_default("dispatch_group_leave"));
-    if (fn) fn(g);
+    if (fn && g) fn(g);
 }
 inline long dispatch_group_wait(dispatch_group_t g, dispatch_time_t t) {
     static auto fn = reinterpret_cast<long (*)(dispatch_group_t, dispatch_time_t)>(::ftlc_objc::dlsym_default("dispatch_group_wait"));
     static auto dt = reinterpret_cast<dispatch_time_t (*)(dispatch_time_t, int64_t)>(::ftlc_objc::dlsym_default("dispatch_time"));
     if (t == ~0ULL && dt) t = dt(0, 100000000LL);
-    return fn ? fn(g, t) : 0;
+    return (fn && g) ? fn(g, t) : 0;
 }
 inline dispatch_semaphore_t dispatch_semaphore_create(long value) {
     static auto fn = reinterpret_cast<dispatch_semaphore_t (*)(long)>(::ftlc_objc::dlsym_default("dispatch_semaphore_create"));
@@ -445,24 +460,77 @@ inline dispatch_semaphore_t dispatch_semaphore_create(long value) {
 }
 inline long dispatch_semaphore_signal(dispatch_semaphore_t s) {
     static auto fn = reinterpret_cast<long (*)(dispatch_semaphore_t)>(::ftlc_objc::dlsym_default("dispatch_semaphore_signal"));
-    return fn ? fn(s) : 0;
+    return (fn && s) ? fn(s) : 0;
 }
 inline long dispatch_semaphore_wait(dispatch_semaphore_t s, dispatch_time_t t) {
     static auto fn = reinterpret_cast<long (*)(dispatch_semaphore_t, dispatch_time_t)>(::ftlc_objc::dlsym_default("dispatch_semaphore_wait"));
     static auto dt = reinterpret_cast<dispatch_time_t (*)(dispatch_time_t, int64_t)>(::ftlc_objc::dlsym_default("dispatch_time"));
     if (t == ~0ULL && dt) t = dt(0, 100000000LL);
-    return fn ? fn(s, t) : 0;
+    return (fn && s) ? fn(s, t) : 0;
+}
+extern "C" __attribute__((noinline)) inline void __ftlc_gcd_trampoline(void* ctx) {
+    if (!ctx) return;
+    auto* fn = static_cast<std::function<void()>*>(ctx);
+    try { (*fn)(); } catch (...) {}
+    delete fn;
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_gcd_trampoline, __ftlc_gcd_trampoline(reinterpret_cast<void*>(_v)))
+
+template <typename F>
+inline void dispatch_async(dispatch_queue_t, F&& block) {
+    static auto fn = reinterpret_cast<void (*)(dispatch_queue_t, void*, void (*)(void*))>(
+        ::ftlc_objc::dlsym_default("dispatch_async_f"));
+    dispatch_queue_t mq = dispatch_get_main_queue();
+    if (fn && mq) {
+        auto* heap_fn = new std::function<void()>(std::forward<F>(block));
+        fn(mq, heap_fn, reinterpret_cast<void (*)(void*)>(__ftlc_np_gcd_trampoline()));
+    } else {
+        block();
+    }
+}
+extern "C" __attribute__((noinline)) inline void __ftlc_gcd_sync_trampoline(void* ctx) {
+    if (!ctx) return;
+    auto* fn = static_cast<std::function<void()>*>(ctx);
+    try { (*fn)(); } catch (...) {}
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_gcd_sync_trampoline, __ftlc_gcd_sync_trampoline(reinterpret_cast<void*>(_v)))
+
+template <typename F>
+inline void dispatch_sync(dispatch_queue_t q, F&& block) {
+    static auto fn = reinterpret_cast<void (*)(dispatch_queue_t, void*, void (*)(void*))>(
+        ::ftlc_objc::dlsym_default("dispatch_sync_f"));
+    if (fn && q && q != dispatch_get_main_queue()) {
+        const char* cur = dispatch_queue_get_label(nullptr);
+        const char* tgt = dispatch_queue_get_label(q);
+        if (!cur || !tgt || std::strcmp(cur, tgt) != 0) {
+            std::function<void()> f(std::forward<F>(block));
+            fn(q, &f, reinterpret_cast<void (*)(void*)>(__ftlc_np_gcd_sync_trampoline()));
+            return;
+        }
+    }
+    block();
 }
 template <typename F>
-inline void dispatch_async(dispatch_queue_t, F&& block) { block(); }
+inline void dispatch_barrier_async(dispatch_queue_t q, F&& block) {
+    dispatch_async(q, std::forward<F>(block));
+}
 template <typename F>
-inline void dispatch_sync(dispatch_queue_t, F&& block) { block(); }
+inline void dispatch_barrier_sync(dispatch_queue_t q, F&& block) {
+    dispatch_sync(q, std::forward<F>(block));
+}
+
 template <typename F>
-inline void dispatch_barrier_async(dispatch_queue_t, F&& block) { block(); }
-template <typename F>
-inline void dispatch_barrier_sync(dispatch_queue_t, F&& block) { block(); }
-template <typename F>
-inline void dispatch_after(dispatch_time_t, dispatch_queue_t, F&& block) { block(); }
+inline void dispatch_after(dispatch_time_t when, dispatch_queue_t, F&& block) {
+    static auto fn = reinterpret_cast<void (*)(dispatch_time_t, dispatch_queue_t, void*, void (*)(void*))>(
+        ::ftlc_objc::dlsym_default("dispatch_after_f"));
+    dispatch_queue_t mq = dispatch_get_main_queue();
+    if (fn && mq) {
+        auto* heap_fn = new std::function<void()>(std::forward<F>(block));
+        fn(when, mq, heap_fn, reinterpret_cast<void (*)(void*)>(__ftlc_np_gcd_trampoline()));
+    } else {
+        block();
+    }
+}
 template <typename F>
 inline void dispatch_group_notify(dispatch_group_t, dispatch_queue_t, F&& block) { block(); }
 template <typename F>
@@ -491,37 +559,98 @@ using dispatch_source_type_t = const void*;
 #define DISPATCH_VNODE_RENAME 0x20
 #define DISPATCH_VNODE_REVOKE 0x40
 #define DISPATCH_PROC_EXIT 0x80000000U
-inline dispatch_source_t dispatch_source_create(dispatch_source_type_t type, std::uintptr_t handle, unsigned long mask, dispatch_queue_t queue) {
-    static auto fn = reinterpret_cast<dispatch_source_t (*)(dispatch_source_type_t, std::uintptr_t, unsigned long, dispatch_queue_t)>(::ftlc_objc::dlsym_default("dispatch_source_create"));
-    return fn ? fn(type, handle, mask, queue) : nullptr;
+template <typename Ret, typename... Args>
+inline Ret __ftlc_gcd_ffi(const char* sym, Args... args) {
+    const auto& a = ::ftlc_objc::ffi_detail::api();
+    void* fn = ::ftlc_objc::dlsym_default(sym);
+    if (!fn || !a.prep_cif || !a.call) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    constexpr unsigned N = static_cast<unsigned>(sizeof...(Args));
+    void* types[N ? N : 1];
+    void* vals[N ? N : 1];
+    void* ptr_slots[N ? N : 1] = {};
+    unsigned idx = 0;
+    (void)std::initializer_list<int>{(::ftlc_objc::ffi_detail::bind_arg(a, false, args, types[idx], vals[idx], ptr_slots[idx]), ++idx, 0)...};
+    ::ftlc_objc::ffi_detail::FfiCif cif{};
+    void* rtype = std::is_void_v<Ret> ? a.t_void : ::ftlc_objc::ffi_detail::scalar_type<Ret>(a);
+    if (a.prep_cif(&cif, 1, N, rtype, types) != 0) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    if constexpr (std::is_void_v<Ret>) {
+        a.call(&cif, fn, nullptr, vals);
+    } else {
+        alignas(16) std::uint64_t rbuf[2] = {};
+        a.call(&cif, fn, rbuf, vals);
+        Ret out{};
+        std::memcpy(&out, rbuf, sizeof(Ret));
+        return out;
+    }
+}
+
+struct __ftlc_DispatchSourceCtx {
+    std::function<void()> event_fn;
+    std::function<void()> cancel_fn;
+};
+inline __ftlc_DispatchSourceCtx* __ftlc_ds_ctx(dispatch_source_t s) {
+    static std::unordered_map<void*, __ftlc_DispatchSourceCtx*> map;
+    auto it = map.find(s);
+    if (it != map.end()) return it->second;
+    auto* ctx = new __ftlc_DispatchSourceCtx{};
+    map.emplace(s, ctx);
+    __ftlc_gcd_ffi<void>("dispatch_set_context", static_cast<void*>(s), static_cast<void*>(ctx));
+    return ctx;
+}
+extern "C" __attribute__((noinline)) inline void __ftlc_ds_event_trampoline(void* p) {
+    if (!p) return;
+    auto* ctx = static_cast<__ftlc_DispatchSourceCtx*>(p);
+    try { if (ctx->event_fn) ctx->event_fn(); } catch (...) {}
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_ds_event_trampoline, __ftlc_ds_event_trampoline(reinterpret_cast<void*>(_v)))
+extern "C" __attribute__((noinline)) inline void __ftlc_ds_cancel_trampoline(void* p) {
+    if (!p) return;
+    auto* ctx = static_cast<__ftlc_DispatchSourceCtx*>(p);
+    try { if (ctx->cancel_fn) ctx->cancel_fn(); } catch (...) {}
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_ds_cancel_trampoline, __ftlc_ds_cancel_trampoline(reinterpret_cast<void*>(_v)))
+
+inline dispatch_source_t dispatch_source_create(dispatch_source_type_t type, std::uintptr_t handle, unsigned long mask, dispatch_queue_t) {
+    dispatch_queue_t mq = dispatch_get_main_queue();
+    return __ftlc_gcd_ffi<dispatch_source_t>("dispatch_source_create", const_cast<void*>(type), handle, mask, mq);
 }
 inline void dispatch_source_set_timer(dispatch_source_t s, dispatch_time_t start, std::uint64_t interval, std::uint64_t leeway) {
-    static auto fn = reinterpret_cast<void (*)(dispatch_source_t, dispatch_time_t, std::uint64_t, std::uint64_t)>(::ftlc_objc::dlsym_default("dispatch_source_set_timer"));
-    if (fn && s) fn(s, start, interval, leeway);
+    if (s) __ftlc_gcd_ffi<void>("dispatch_source_set_timer", s, start, interval, leeway);
 }
 template <typename F>
-inline void dispatch_source_set_event_handler(dispatch_source_t, F&&) {}
+inline void dispatch_source_set_event_handler(dispatch_source_t s, F&& block) {
+    if (!s) return;
+    auto* ctx = __ftlc_ds_ctx(s);
+    ctx->event_fn = std::forward<F>(block);
+    __ftlc_gcd_ffi<void>("dispatch_source_set_event_handler_f", s, __ftlc_np_ds_event_trampoline());
+}
 template <typename F>
-inline void dispatch_source_set_cancel_handler(dispatch_source_t, F&&) {}
+inline void dispatch_source_set_cancel_handler(dispatch_source_t s, F&& block) {
+    if (!s) return;
+    auto* ctx = __ftlc_ds_ctx(s);
+    ctx->cancel_fn = std::forward<F>(block);
+    __ftlc_gcd_ffi<void>("dispatch_source_set_cancel_handler_f", s, __ftlc_np_ds_cancel_trampoline());
+}
 inline void dispatch_source_cancel(dispatch_source_t s) {
-    static auto fn = reinterpret_cast<void (*)(dispatch_source_t)>(::ftlc_objc::dlsym_default("dispatch_source_cancel"));
-    if (fn && s) fn(s);
+    if (s) __ftlc_gcd_ffi<void>("dispatch_source_cancel", s);
 }
 inline void dispatch_resume(void* o) {
-    static auto fn = reinterpret_cast<void (*)(void*)>(::ftlc_objc::dlsym_default("dispatch_resume"));
-    if (fn && o) fn(o);
+    if (o) __ftlc_gcd_ffi<void>("dispatch_resume", o);
 }
 inline void dispatch_suspend(void* o) {
-    static auto fn = reinterpret_cast<void (*)(void*)>(::ftlc_objc::dlsym_default("dispatch_suspend"));
-    if (fn && o) fn(o);
+    if (o) __ftlc_gcd_ffi<void>("dispatch_suspend", o);
 }
 inline void dispatch_source_merge_data(dispatch_source_t s, unsigned long v) {
-    static auto fn = reinterpret_cast<void (*)(dispatch_source_t, unsigned long)>(::ftlc_objc::dlsym_default("dispatch_source_merge_data"));
-    if (fn && s) fn(s, v);
+    if (s) __ftlc_gcd_ffi<void>("dispatch_source_merge_data", s, v);
 }
 inline unsigned long dispatch_source_get_data(dispatch_source_t s) {
-    static auto fn = reinterpret_cast<unsigned long (*)(dispatch_source_t)>(::ftlc_objc::dlsym_default("dispatch_source_get_data"));
-    return (fn && s) ? fn(s) : 0;
+    return s ? __ftlc_gcd_ffi<unsigned long>("dispatch_source_get_data", s) : 0;
 }
 inline void dispatch_queue_set_specific(dispatch_queue_t q, const void* key, void* ctx, void (*destructor)(void*)) {
     static auto fn = reinterpret_cast<void (*)(dispatch_queue_t, const void*, void*, void (*)(void*))>(::ftlc_objc::dlsym_default("dispatch_queue_set_specific"));
@@ -734,8 +863,8 @@ inline void CGImageRelease(CGImageRef img) {
     if (fn && img) fn(img);
 }
 inline void CGContextDrawImage(CGContextRef ctx, CGRect rect, CGImageRef img) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect, CGImageRef)>(::ftlc_objc::dlsym_default("CGContextDrawImage"));
-    if (fn) fn(ctx, rect, img);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextDrawImage");
+    if (fn && ctx && img) ::ftlc_objc::c_call_ffi<void>(fn, ctx, rect, img);
 }
 inline void CGContextSaveGState(CGContextRef ctx) {
     static auto fn = reinterpret_cast<void (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextSaveGState"));
@@ -746,12 +875,12 @@ inline void CGContextRestoreGState(CGContextRef ctx) {
     if (fn) fn(ctx);
 }
 inline void CGContextClearRect(CGContextRef ctx, CGRect rect) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect)>(::ftlc_objc::dlsym_default("CGContextClearRect"));
-    if (fn) fn(ctx, rect);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextClearRect");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, rect);
 }
 inline void CGContextFillRect(CGContextRef ctx, CGRect rect) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect)>(::ftlc_objc::dlsym_default("CGContextFillRect"));
-    if (fn) fn(ctx, rect);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextFillRect");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, rect);
 }
 inline void CGContextSetRGBFillColor(CGContextRef ctx, CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     static auto fn = reinterpret_cast<void (*)(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat)>(::ftlc_objc::dlsym_default("CGContextSetRGBFillColor"));
@@ -822,12 +951,12 @@ inline std::size_t CGImageGetHeight(CGImageRef img) {
     return fn ? fn(img) : 0;
 }
 inline CGPoint CGEventGetLocation(CGEventRef ev) {
-    static auto fn = reinterpret_cast<CGPoint (*)(CGEventRef)>(::ftlc_objc::dlsym_default("CGEventGetLocation"));
-    return fn ? fn(ev) : CGPoint{0.0, 0.0};
+    static void* fn = ::ftlc_objc::dlsym_default("CGEventGetLocation");
+    return (fn && ev) ? ::ftlc_objc::c_call_ffi<CGPoint>(fn, ev) : CGPoint{0.0, 0.0};
 }
 inline CGEventRef CGEventCreateMouseEvent(CGEventSourceRef src, std::uint32_t type, CGPoint pos, std::uint32_t btn) {
-    static auto fn = reinterpret_cast<CGEventRef (*)(CGEventSourceRef, std::uint32_t, CGPoint, std::uint32_t)>(::ftlc_objc::dlsym_default("CGEventCreateMouseEvent"));
-    return fn ? fn(src, type, pos, btn) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("CGEventCreateMouseEvent");
+    return fn ? ::ftlc_objc::c_call_ffi<CGEventRef>(fn, src, type, pos, btn) : nullptr;
 }
 inline CGMutablePathRef CGPathCreateMutable() {
     static auto fn = reinterpret_cast<CGMutablePathRef (*)()>(::ftlc_objc::dlsym_default("CGPathCreateMutable"));
@@ -858,8 +987,8 @@ inline void CGPathAddQuadCurveToPoint(CGMutablePathRef p, const CGAffineTransfor
     if (fn && p) fn(p, m, cpx, cpy, x, y);
 }
 inline void CGPathAddRect(CGMutablePathRef p, const CGAffineTransform* m, CGRect r) {
-    static auto fn = reinterpret_cast<void (*)(CGMutablePathRef, const CGAffineTransform*, CGRect)>(::ftlc_objc::dlsym_default("CGPathAddRect"));
-    if (fn && p) fn(p, m, r);
+    static void* fn = ::ftlc_objc::dlsym_default("CGPathAddRect");
+    if (fn && p) ::ftlc_objc::c_call_ffi<void>(fn, p, m, r);
 }
 inline void CGPathAddArc(CGMutablePathRef p, const CGAffineTransform* m, CGFloat x, CGFloat y, CGFloat r, CGFloat sa, CGFloat ea, bool cw) {
     static auto fn = reinterpret_cast<void (*)(CGMutablePathRef, const CGAffineTransform*, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, bool)>(::ftlc_objc::dlsym_default("CGPathAddArc"));
@@ -870,12 +999,12 @@ inline void CGPathCloseSubpath(CGMutablePathRef p) {
     if (fn && p) fn(p);
 }
 inline void NSDivideRect(NSRect inRect, NSRect* slice, NSRect* rem, CGFloat amount, NSUInteger edge) {
-    static auto fn = reinterpret_cast<void (*)(NSRect, NSRect*, NSRect*, CGFloat, NSUInteger)>(::ftlc_objc::dlsym_default("NSDivideRect"));
-    if (fn) fn(inRect, slice, rem, amount, edge);
+    static void* fn = ::ftlc_objc::dlsym_default("NSDivideRect");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, inRect, slice, rem, amount, edge);
 }
 inline void NSRectFillUsingOperation(NSRect r, NSUInteger op) {
-    static auto fn = reinterpret_cast<void (*)(NSRect, NSUInteger)>(::ftlc_objc::dlsym_default("NSRectFillUsingOperation"));
-    if (fn) fn(r, op);
+    static void* fn = ::ftlc_objc::dlsym_default("NSRectFillUsingOperation");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, r, op);
 }
 
 inline constexpr CGPoint CGPointZero{0.0, 0.0};
@@ -1024,45 +1153,45 @@ inline ::ftlc_objc::SEL NSSelectorFromString(const std::string& name) {
     return NSSelectorFromString(::ftlc_objc::ns_string(name.c_str()));
 }
 inline ::ftlc_objc::id NSStringFromRect(NSRect r) {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSRect)>(::ftlc_objc::dlsym_default("NSStringFromRect"));
-    return fn ? fn(r) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("NSStringFromRect");
+    return fn ? ::ftlc_objc::c_call_ffi<::ftlc_objc::id>(fn, r) : nullptr;
 }
 inline ::ftlc_objc::id NSStringFromPoint(NSPoint p) {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSPoint)>(::ftlc_objc::dlsym_default("NSStringFromPoint"));
-    return fn ? fn(p) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("NSStringFromPoint");
+    return fn ? ::ftlc_objc::c_call_ffi<::ftlc_objc::id>(fn, p) : nullptr;
 }
 inline ::ftlc_objc::id NSStringFromSize(NSSize s) {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSSize)>(::ftlc_objc::dlsym_default("NSStringFromSize"));
-    return fn ? fn(s) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("NSStringFromSize");
+    return fn ? ::ftlc_objc::c_call_ffi<::ftlc_objc::id>(fn, s) : nullptr;
 }
 inline ::ftlc_objc::id NSStringFromRange(NSRange r) {
-    static auto fn = reinterpret_cast<::ftlc_objc::id (*)(NSRange)>(::ftlc_objc::dlsym_default("NSStringFromRange"));
-    return fn ? fn(r) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("NSStringFromRange");
+    return fn ? ::ftlc_objc::c_call_ffi<::ftlc_objc::id>(fn, r) : nullptr;
 }
 inline NSRect NSRectFromString(::ftlc_objc::id s) {
-    static auto fn = reinterpret_cast<NSRect (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSRectFromString"));
-    return fn ? fn(s) : NSZeroRect;
+    static void* fn = ::ftlc_objc::dlsym_default("NSRectFromString");
+    return (fn && s) ? ::ftlc_objc::c_call_ffi<NSRect>(fn, s) : NSZeroRect;
 }
 #ifdef FTLC_SWIFT_OBJC_CLASSES
 inline NSRect NSRectFromString(const std::string& s) { return NSRectFromString(::ftlc_bridge::to_objc(s)); }
 #endif
 inline NSPoint NSPointFromString(::ftlc_objc::id s) {
-    static auto fn = reinterpret_cast<NSPoint (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSPointFromString"));
-    return fn ? fn(s) : NSZeroPoint;
+    static void* fn = ::ftlc_objc::dlsym_default("NSPointFromString");
+    return (fn && s) ? ::ftlc_objc::c_call_ffi<NSPoint>(fn, s) : NSZeroPoint;
 }
 #ifdef FTLC_SWIFT_OBJC_CLASSES
 inline NSPoint NSPointFromString(const std::string& s) { return NSPointFromString(::ftlc_bridge::to_objc(s)); }
 #endif
 inline NSSize NSSizeFromString(::ftlc_objc::id s) {
-    static auto fn = reinterpret_cast<NSSize (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSSizeFromString"));
-    return fn ? fn(s) : NSZeroSize;
+    static void* fn = ::ftlc_objc::dlsym_default("NSSizeFromString");
+    return (fn && s) ? ::ftlc_objc::c_call_ffi<NSSize>(fn, s) : NSZeroSize;
 }
 #ifdef FTLC_SWIFT_OBJC_CLASSES
 inline NSSize NSSizeFromString(const std::string& s) { return NSSizeFromString(::ftlc_bridge::to_objc(s)); }
 #endif
 inline NSRange NSRangeFromString(::ftlc_objc::id s) {
-    static auto fn = reinterpret_cast<NSRange (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSRangeFromString"));
-    return fn ? fn(s) : NSZeroRange;
+    static void* fn = ::ftlc_objc::dlsym_default("NSRangeFromString");
+    return (fn && s) ? ::ftlc_objc::c_call_ffi<NSRange>(fn, s) : NSZeroRange;
 }
 #ifdef FTLC_SWIFT_OBJC_CLASSES
 inline NSRange NSRangeFromString(const std::string& s) { return NSRangeFromString(::ftlc_bridge::to_objc(s)); }
@@ -1089,20 +1218,20 @@ inline void NSBeep() {
     if (fn) fn();
 }
 inline void NSRectFill(NSRect r) {
-    static auto fn = reinterpret_cast<void (*)(NSRect)>(::ftlc_objc::dlsym_default("NSRectFill"));
-    if (fn) fn(r);
+    static void* fn = ::ftlc_objc::dlsym_default("NSRectFill");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, r);
 }
 inline void NSFrameRect(NSRect r) {
-    static auto fn = reinterpret_cast<void (*)(NSRect)>(::ftlc_objc::dlsym_default("NSFrameRect"));
-    if (fn) fn(r);
+    static void* fn = ::ftlc_objc::dlsym_default("NSFrameRect");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, r);
 }
 inline void NSFrameRectWithWidth(NSRect r, CGFloat w) {
-    static auto fn = reinterpret_cast<void (*)(NSRect, CGFloat)>(::ftlc_objc::dlsym_default("NSFrameRectWithWidth"));
-    if (fn) fn(r, w);
+    static void* fn = ::ftlc_objc::dlsym_default("NSFrameRectWithWidth");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, r, w);
 }
 inline void NSFrameRectWithWidthUsingOperation(NSRect r, CGFloat w, NSUInteger op) {
-    static auto fn = reinterpret_cast<void (*)(NSRect, CGFloat, NSUInteger)>(::ftlc_objc::dlsym_default("NSFrameRectWithWidthUsingOperation"));
-    if (fn) fn(r, w, op);
+    static void* fn = ::ftlc_objc::dlsym_default("NSFrameRectWithWidthUsingOperation");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, r, w, op);
 }
 template <typename... Args>
 inline void NSLog(::ftlc_objc::id fmt, Args... args) {
@@ -1184,8 +1313,8 @@ inline bool NSMouseInRect(NSPoint p, NSRect r, bool flipped) {
     return NSPointInRect(p, r);
 }
 inline void NSRectClip(NSRect r) {
-    static auto fn = reinterpret_cast<void (*)(NSRect)>(::ftlc_objc::dlsym_default("NSRectClip"));
-    if (fn) fn(r);
+    static void* fn = ::ftlc_objc::dlsym_default("NSRectClip");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, r);
 }
 inline NSRange NSUnionRange(NSRange a, NSRange b) {
     NSUInteger start = a.location < b.location ? a.location : b.location;
@@ -1210,8 +1339,8 @@ inline void NSSetUncaughtExceptionHandler(void (*handler)(::ftlc_objc::id)) {
     if (fn) fn(handler);
 }
 inline void NSShowAnimationEffect(NSUInteger effect, NSPoint center, NSSize size, ::ftlc_objc::id delegate, ::ftlc_objc::SEL sel, void* ctx) {
-    static auto fn = reinterpret_cast<void (*)(NSUInteger, NSPoint, NSSize, ::ftlc_objc::id, ::ftlc_objc::SEL, void*)>(::ftlc_objc::dlsym_default("NSShowAnimationEffect"));
-    if (fn) fn(effect, center, size, delegate, sel, ctx);
+    static void* fn = ::ftlc_objc::dlsym_default("NSShowAnimationEffect");
+    if (fn) ::ftlc_objc::c_call_ffi<void>(fn, effect, center, size, delegate, sel, ctx);
 }
 inline void NSAccessibilityPostNotification(::ftlc_objc::id elem, ::ftlc_objc::id notif) {
     static auto fn = reinterpret_cast<void (*)(::ftlc_objc::id, ::ftlc_objc::id)>(::ftlc_objc::dlsym_default("NSAccessibilityPostNotification"));
@@ -1350,16 +1479,16 @@ inline std::uint32_t CGBitmapInfoMake(std::uint32_t alpha, std::uint32_t comp, s
     return alpha | comp | byteOrder | pixelFormat;
 }
 inline void CGContextClipToRect(CGContextRef ctx, CGRect r) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect)>(::ftlc_objc::dlsym_default("CGContextClipToRect"));
-    if (fn) fn(ctx, r);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextClipToRect");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, r);
 }
 inline void CGContextStrokeRect(CGContextRef ctx, CGRect r) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect)>(::ftlc_objc::dlsym_default("CGContextStrokeRect"));
-    if (fn) fn(ctx, r);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextStrokeRect");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, r);
 }
 inline CGAffineTransform CGContextGetCTM(CGContextRef ctx) {
-    static auto fn = reinterpret_cast<CGAffineTransform (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextGetCTM"));
-    return fn ? fn(ctx) : CGAffineTransformIdentity;
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextGetCTM");
+    return (fn && ctx) ? ::ftlc_objc::c_call_ffi<CGAffineTransform>(fn, ctx) : CGAffineTransformIdentity;
 }
 inline void CGContextFillPath(CGContextRef ctx) {
     static auto fn = reinterpret_cast<void (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextFillPath"));
@@ -1403,12 +1532,12 @@ inline CGColorSpaceRef CGImageGetColorSpace(CGImageRef img) {
     return (fn && img) ? fn(img) : nullptr;
 }
 inline void CGPathAddRoundedRect(CGMutablePathRef p, const CGAffineTransform* m, CGRect r, CGFloat cw, CGFloat ch) {
-    static auto fn = reinterpret_cast<void (*)(CGMutablePathRef, const CGAffineTransform*, CGRect, CGFloat, CGFloat)>(::ftlc_objc::dlsym_default("CGPathAddRoundedRect"));
-    if (fn && p) fn(p, m, r, cw, ch);
+    static void* fn = ::ftlc_objc::dlsym_default("CGPathAddRoundedRect");
+    if (fn && p) ::ftlc_objc::c_call_ffi<void>(fn, p, m, r, cw, ch);
 }
 inline CGPathRef CGPathCreateWithEllipseInRect(CGRect r, const CGAffineTransform* m) {
-    static auto fn = reinterpret_cast<CGPathRef (*)(CGRect, const CGAffineTransform*)>(::ftlc_objc::dlsym_default("CGPathCreateWithEllipseInRect"));
-    return fn ? fn(r, m) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("CGPathCreateWithEllipseInRect");
+    return fn ? ::ftlc_objc::c_call_ffi<CGPathRef>(fn, r, m) : nullptr;
 }
 #define kCTLigatureAttributeName (__ftlc_cf_sym("kCTLigatureAttributeName"))
 #define kCTFontFeatureTypeIdentifierKey (__ftlc_cf_sym("kCTFontFeatureTypeIdentifierKey"))
@@ -1417,8 +1546,8 @@ inline Boolean CTFontGetGlyphsForCharacters(CTFontRef f, const UniChar* chars, C
     return (fn && f) ? fn(f, chars, glyphs, count) : 0;
 }
 inline CGAffineTransform CTFontGetMatrix(CTFontRef f) {
-    static auto fn = reinterpret_cast<CGAffineTransform (*)(CTFontRef)>(::ftlc_objc::dlsym_default("CTFontGetMatrix"));
-    return (fn && f) ? fn(f) : CGAffineTransformIdentity;
+    static void* fn = ::ftlc_objc::dlsym_default("CTFontGetMatrix");
+    return (fn && f) ? ::ftlc_objc::c_call_ffi<CGAffineTransform>(fn, f) : CGAffineTransformIdentity;
 }
 inline CGFontRef CTFontCopyGraphicsFont(CTFontRef f, CTFontDescriptorRef* attrs) {
     static auto fn = reinterpret_cast<CGFontRef (*)(CTFontRef, CTFontDescriptorRef*)>(::ftlc_objc::dlsym_default("CTFontCopyGraphicsFont"));
@@ -1433,8 +1562,8 @@ inline CFArrayRef CTFontCopyFeatures(CTFontRef f) {
     return (fn && f) ? fn(f) : nullptr;
 }
 inline CGRect CTLineGetImageBounds(CTLineRef line, CGContextRef ctx) {
-    static auto fn = reinterpret_cast<CGRect (*)(CTLineRef, CGContextRef)>(::ftlc_objc::dlsym_default("CTLineGetImageBounds"));
-    return (fn && line) ? fn(line, ctx) : CGRectZero;
+    static void* fn = ::ftlc_objc::dlsym_default("CTLineGetImageBounds");
+    return (fn && line) ? ::ftlc_objc::c_call_ffi<CGRect>(fn, line, ctx) : CGRectZero;
 }
 inline CFArrayRef CTLineGetGlyphRuns(CTLineRef line) {
     static auto fn = reinterpret_cast<CFArrayRef (*)(CTLineRef)>(::ftlc_objc::dlsym_default("CTLineGetGlyphRuns"));
@@ -1449,16 +1578,16 @@ inline CFDictionaryRef CTRunGetAttributes(CTRunRef run) {
     return (fn && run) ? fn(run) : nullptr;
 }
 inline CATransform3D CATransform3DMakeRotation(CGFloat a, CGFloat x, CGFloat y, CGFloat z) {
-    static auto fn = reinterpret_cast<CATransform3D (*)(CGFloat, CGFloat, CGFloat, CGFloat)>(::ftlc_objc::dlsym_default("CATransform3DMakeRotation"));
-    return fn ? fn(a, x, y, z) : CATransform3D{};
+    static void* fn = ::ftlc_objc::dlsym_default("CATransform3DMakeRotation");
+    return fn ? ::ftlc_objc::c_call_ffi<CATransform3D>(fn, a, x, y, z) : CATransform3D{};
 }
 inline CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz) {
-    static auto fn = reinterpret_cast<CATransform3D (*)(CGFloat, CGFloat, CGFloat)>(::ftlc_objc::dlsym_default("CATransform3DMakeTranslation"));
-    return fn ? fn(tx, ty, tz) : CATransform3D{};
+    static void* fn = ::ftlc_objc::dlsym_default("CATransform3DMakeTranslation");
+    return fn ? ::ftlc_objc::c_call_ffi<CATransform3D>(fn, tx, ty, tz) : CATransform3D{};
 }
 inline CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz) {
-    static auto fn = reinterpret_cast<CATransform3D (*)(CGFloat, CGFloat, CGFloat)>(::ftlc_objc::dlsym_default("CATransform3DMakeScale"));
-    return fn ? fn(sx, sy, sz) : CATransform3D{};
+    static void* fn = ::ftlc_objc::dlsym_default("CATransform3DMakeScale");
+    return fn ? ::ftlc_objc::c_call_ffi<CATransform3D>(fn, sx, sy, sz) : CATransform3D{};
 }
 struct CAFrameRateRange { float minimum, maximum, preferred; };
 inline CAFrameRateRange CAFrameRateRangeMake(float mn, float mx, float pref) { return CAFrameRateRange{mn, mx, pref}; }
@@ -1615,16 +1744,16 @@ inline TISInputSourceRef TISCopyCurrentKeyboardInputSource() {
 #define kTISPropertyLocalizedName (__ftlc_cf_sym("kTISPropertyLocalizedName"))
 #define kTISPropertyInputSourceCategory (__ftlc_cf_sym("kTISPropertyInputSourceCategory"))
 inline void CFStringGetCharacters(CFStringRef s, CFRange range, UniChar* buf) {
-    static auto fn = reinterpret_cast<void (*)(CFStringRef, CFRange, UniChar*)>(::ftlc_objc::dlsym_default("CFStringGetCharacters"));
-    if (fn && s) fn(s, range, buf);
+    static void* fn = ::ftlc_objc::dlsym_default("CFStringGetCharacters");
+    if (fn && s) ::ftlc_objc::c_call_ffi<void>(fn, s, range, buf);
 }
 inline Boolean CFStringHasPrefix(CFStringRef s, CFStringRef prefix) {
     static auto fn = reinterpret_cast<Boolean (*)(CFStringRef, CFStringRef)>(::ftlc_objc::dlsym_default("CFStringHasPrefix"));
     return (fn && s && prefix) ? fn(s, prefix) : 0;
 }
 inline CFRange CFStringGetRangeOfComposedCharactersAtIndex(CFStringRef s, CFIndex idx) {
-    static auto fn = reinterpret_cast<CFRange (*)(CFStringRef, CFIndex)>(::ftlc_objc::dlsym_default("CFStringGetRangeOfComposedCharactersAtIndex"));
-    return (fn && s) ? fn(s, idx) : CFRange{idx, 1};
+    static void* fn = ::ftlc_objc::dlsym_default("CFStringGetRangeOfComposedCharactersAtIndex");
+    return (fn && s) ? ::ftlc_objc::c_call_ffi<CFRange>(fn, s, idx) : CFRange{idx, 1};
 }
 inline const char* CFStringGetCStringPtr(CFStringRef s, std::uint32_t enc) {
     static auto fn = reinterpret_cast<const char* (*)(CFStringRef, std::uint32_t)>(::ftlc_objc::dlsym_default("CFStringGetCStringPtr"));
@@ -1665,8 +1794,8 @@ inline constexpr std::uint32_t kCCPRFHmacAlgSHA256 = 3;
 inline constexpr std::size_t kCCBlockSizeAES128 = 16;
 inline constexpr CATransform3D CATransform3DIdentity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
 inline CATransform3D CATransform3DConcat(CATransform3D a, CATransform3D b) {
-    static auto fn = reinterpret_cast<CATransform3D (*)(CATransform3D, CATransform3D)>(::ftlc_objc::dlsym_default("CATransform3DConcat"));
-    return fn ? fn(a, b) : a;
+    static void* fn = ::ftlc_objc::dlsym_default("CATransform3DConcat");
+    return fn ? ::ftlc_objc::c_call_ffi<CATransform3D>(fn, a, b) : a;
 }
 #define kCAGravityResizeAspect (::ftlc_objc::ns_string("resizeAspect"))
 #define kCAFillRuleEvenOdd (::ftlc_objc::ns_string("even-odd"))
@@ -1746,12 +1875,12 @@ inline CGContextRef CGContextRetain(CGContextRef ctx) {
     return (fn && ctx) ? fn(ctx) : ctx;
 }
 inline CGAffineTransform CGContextGetTextMatrix(CGContextRef ctx) {
-    static auto fn = reinterpret_cast<CGAffineTransform (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextGetTextMatrix"));
-    return (fn && ctx) ? fn(ctx) : CGAffineTransformIdentity;
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextGetTextMatrix");
+    return (fn && ctx) ? ::ftlc_objc::c_call_ffi<CGAffineTransform>(fn, ctx) : CGAffineTransformIdentity;
 }
 inline CGAffineTransform CGAffineTransformInvert(CGAffineTransform t) {
-    static auto fn = reinterpret_cast<CGAffineTransform (*)(CGAffineTransform)>(::ftlc_objc::dlsym_default("CGAffineTransformInvert"));
-    return fn ? fn(t) : t;
+    static void* fn = ::ftlc_objc::dlsym_default("CGAffineTransformInvert");
+    return fn ? ::ftlc_objc::c_call_ffi<CGAffineTransform>(fn, t) : t;
 }
 inline constexpr std::uint64_t kCGEventFlagMaskSecondaryFn = 0x00800000ULL;
 #define kCGColorBlack (__ftlc_cf_sym("kCGColorBlack"))
@@ -1988,8 +2117,8 @@ inline std::uint32_t CFStringConvertNSStringEncodingToEncoding(unsigned long enc
     return fn ? fn(enc) : 0;
 }
 inline void* CGWindowListCreateImage(CGRect bounds, std::uint32_t listOpt, std::uint32_t winID, std::uint32_t imgOpt) {
-    static auto fn = reinterpret_cast<void* (*)(CGRect, std::uint32_t, std::uint32_t, std::uint32_t)>(::ftlc_objc::dlsym_default("CGWindowListCreateImage"));
-    return fn ? fn(bounds, listOpt, winID, imgOpt) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("CGWindowListCreateImage");
+    return fn ? ::ftlc_objc::c_call_ffi<void*>(fn, bounds, listOpt, winID, imgOpt) : nullptr;
 }
 inline CFDataRef SecCertificateCopySerialNumberData(SecCertificateRef cert, CFErrorRef* err) {
     static auto fn = reinterpret_cast<CFDataRef (*)(SecCertificateRef, CFErrorRef*)>(::ftlc_objc::dlsym_default("SecCertificateCopySerialNumberData"));
@@ -2012,20 +2141,20 @@ inline void CTFontDrawGlyphs(CTFontRef f, const CGGlyph* glyphs, const CGPoint* 
     if (fn && f) fn(f, glyphs, pos, count, ctx);
 }
 inline void CTRunGetPositions(CTRunRef run, CFRange r, CGPoint* buf) {
-    static auto fn = reinterpret_cast<void (*)(CTRunRef, CFRange, CGPoint*)>(::ftlc_objc::dlsym_default("CTRunGetPositions"));
-    if (fn && run) fn(run, r, buf);
+    static void* fn = ::ftlc_objc::dlsym_default("CTRunGetPositions");
+    if (fn && run) ::ftlc_objc::c_call_ffi<void>(fn, run, r, buf);
 }
 inline void CTRunGetGlyphs(CTRunRef run, CFRange r, CGGlyph* buf) {
-    static auto fn = reinterpret_cast<void (*)(CTRunRef, CFRange, CGGlyph*)>(::ftlc_objc::dlsym_default("CTRunGetGlyphs"));
-    if (fn && run) fn(run, r, buf);
+    static void* fn = ::ftlc_objc::dlsym_default("CTRunGetGlyphs");
+    if (fn && run) ::ftlc_objc::c_call_ffi<void>(fn, run, r, buf);
 }
 inline void CTRunGetAdvances(CTRunRef run, CFRange r, CGSize* buf) {
-    static auto fn = reinterpret_cast<void (*)(CTRunRef, CFRange, CGSize*)>(::ftlc_objc::dlsym_default("CTRunGetAdvances"));
-    if (fn && run) fn(run, r, buf);
+    static void* fn = ::ftlc_objc::dlsym_default("CTRunGetAdvances");
+    if (fn && run) ::ftlc_objc::c_call_ffi<void>(fn, run, r, buf);
 }
 inline CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, std::uint32_t orient, const CGGlyph* glyphs, CGRect* rects, CFIndex cnt) {
-    static auto fn = reinterpret_cast<CGRect (*)(CTFontRef, std::uint32_t, const CGGlyph*, CGRect*, CFIndex)>(::ftlc_objc::dlsym_default("CTFontGetBoundingRectsForGlyphs"));
-    return (fn && f) ? fn(f, orient, glyphs, rects, cnt) : CGRectZero;
+    static void* fn = ::ftlc_objc::dlsym_default("CTFontGetBoundingRectsForGlyphs");
+    return (fn && f) ? ::ftlc_objc::c_call_ffi<CGRect>(fn, f, orient, glyphs, rects, cnt) : CGRectZero;
 }
 inline bool CGRectContainsRect(CGRect a, CGRect b) { return NSContainsRect(a, b); }
 inline CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStringRef type, std::size_t count, CFDictionaryRef opts) {
@@ -2065,16 +2194,16 @@ inline void CGContextSetTextDrawingMode(CGContextRef ctx, int mode) {
     if (fn && ctx) fn(ctx, mode);
 }
 inline CGRect CGContextGetClipBoundingBox(CGContextRef ctx) {
-    static auto fn = reinterpret_cast<CGRect (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextGetClipBoundingBox"));
-    return (fn && ctx) ? fn(ctx) : CGRectZero;
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextGetClipBoundingBox");
+    return (fn && ctx) ? ::ftlc_objc::c_call_ffi<CGRect>(fn, ctx) : CGRectZero;
 }
 inline void CGContextEOClip(CGContextRef ctx) {
     static auto fn = reinterpret_cast<void (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextEOClip"));
     if (fn && ctx) fn(ctx);
 }
 inline void CGContextConcatCTM(CGContextRef ctx, CGAffineTransform t) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGAffineTransform)>(::ftlc_objc::dlsym_default("CGContextConcatCTM"));
-    if (fn && ctx) fn(ctx, t);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextConcatCTM");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, t);
 }
 inline CGColorRef CGColorGetConstantColor(CFStringRef name) {
     static auto fn = reinterpret_cast<CGColorRef (*)(CFStringRef)>(::ftlc_objc::dlsym_default("CGColorGetConstantColor"));
@@ -2171,16 +2300,16 @@ inline bool CGImageDestinationFinalize(CGImageDestinationRef dst) {
     return (fn && dst) ? fn(dst) : false;
 }
 inline void CGContextSetTextMatrix(CGContextRef ctx, CGAffineTransform t) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGAffineTransform)>(::ftlc_objc::dlsym_default("CGContextSetTextMatrix"));
-    if (fn && ctx) fn(ctx, t);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextSetTextMatrix");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, t);
 }
 inline void CGContextClipToRects(CGContextRef ctx, const CGRect* rects, std::size_t count) {
     static auto fn = reinterpret_cast<void (*)(CGContextRef, const CGRect*, std::size_t)>(::ftlc_objc::dlsym_default("CGContextClipToRects"));
     if (fn && ctx) fn(ctx, rects, count);
 }
 inline void CGContextAddRect(CGContextRef ctx, CGRect r) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect)>(::ftlc_objc::dlsym_default("CGContextAddRect"));
-    if (fn && ctx) fn(ctx, r);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextAddRect");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, r);
 }
 inline bool CGPreflightListenEventAccess() {
     static auto fn = reinterpret_cast<bool (*)()>(::ftlc_objc::dlsym_default("CGPreflightListenEventAccess"));
@@ -2203,16 +2332,16 @@ inline const CFIndex* CTRunGetStringIndicesPtr(CTRunRef run) {
     return (fn && run) ? fn(run) : nullptr;
 }
 inline void CTRunGetStringIndices(CTRunRef run, CFRange r, CFIndex* buf) {
-    static auto fn = reinterpret_cast<void (*)(CTRunRef, CFRange, CFIndex*)>(::ftlc_objc::dlsym_default("CTRunGetStringIndices"));
-    if (fn && run) fn(run, r, buf);
+    static void* fn = ::ftlc_objc::dlsym_default("CTRunGetStringIndices");
+    if (fn && run) ::ftlc_objc::c_call_ffi<void>(fn, run, r, buf);
 }
 inline std::uint32_t CTRunGetStatus(CTRunRef run) {
     static auto fn = reinterpret_cast<std::uint32_t (*)(CTRunRef)>(::ftlc_objc::dlsym_default("CTRunGetStatus"));
     return (fn && run) ? fn(run) : 0U;
 }
 inline CFRange CTRunGetStringRange(CTRunRef run) {
-    static auto fn = reinterpret_cast<CFRange (*)(CTRunRef)>(::ftlc_objc::dlsym_default("CTRunGetStringRange"));
-    return (fn && run) ? fn(run) : CFRange{0, 0};
+    static void* fn = ::ftlc_objc::dlsym_default("CTRunGetStringRange");
+    return (fn && run) ? ::ftlc_objc::c_call_ffi<CFRange>(fn, run) : CFRange{0, 0};
 }
 inline void CFRunLoopRemoveSource(CFRunLoopRef rl, CFRunLoopSourceRef src, CFStringRef mode) {
     static auto fn = reinterpret_cast<void (*)(CFRunLoopRef, CFRunLoopSourceRef, CFStringRef)>(::ftlc_objc::dlsym_default("CFRunLoopRemoveSource"));
@@ -2463,8 +2592,8 @@ inline constexpr OSType keyOriginalAddressAttr = 0x6F726164U;
 #define kCGSessionOnConsoleKey (__ftlc_cf_sym("kCGSessionOnConsoleKey"))
 using CGEventTapCallBack = CGEventRef (*)(CGEventTapProxy, std::uint32_t, CGEventRef, void*);
 inline OSStatus RegisterEventHotKey(std::uint32_t code, std::uint32_t mods, EventHotKeyID id, void* target, std::uint32_t opts, EventHotKeyRef* outRef) {
-    static auto fn = reinterpret_cast<OSStatus (*)(std::uint32_t, std::uint32_t, EventHotKeyID, void*, std::uint32_t, EventHotKeyRef*)>(::ftlc_objc::dlsym_default("RegisterEventHotKey"));
-    return fn ? fn(code, mods, id, target, opts, outRef) : -1;
+    static void* fn = ::ftlc_objc::dlsym_default("RegisterEventHotKey");
+    return fn ? ::ftlc_objc::c_call_ffi<OSStatus>(fn, code, mods, id, target, opts, outRef) : -1;
 }
 
 // Sweep 24 Apple SDK C extras & NSValue boxing overloads
@@ -2597,8 +2726,8 @@ inline CGImageRef CGImageRetain(CGImageRef image) {
     return (fn && image) ? fn(image) : image;
 }
 inline void CGContextClipToMask(CGContextRef ctx, CGRect rect, CGImageRef mask) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect, CGImageRef)>(::ftlc_objc::dlsym_default("CGContextClipToMask"));
-    if (fn && ctx && mask) fn(ctx, rect, mask);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextClipToMask");
+    if (fn && ctx && mask) ::ftlc_objc::c_call_ffi<void>(fn, ctx, rect, mask);
 }
 inline std::size_t CGColorGetNumberOfComponents(CGColorRef color) {
     static auto fn = reinterpret_cast<std::size_t (*)(CGColorRef)>(::ftlc_objc::dlsym_default("CGColorGetNumberOfComponents"));
@@ -2645,28 +2774,28 @@ inline CTFramesetterRef CTFramesetterCreateWithAttributedString(CFAttributedStri
     return (fn && s) ? fn(s) : nullptr;
 }
 inline CGSize CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterRef fs, CFRange range, CFDictionaryRef attrs, CGSize constraints, CFRange* fitRange) {
-    static auto fn = reinterpret_cast<CGSize (*)(CTFramesetterRef, CFRange, CFDictionaryRef, CGSize, CFRange*)>(::ftlc_objc::dlsym_default("CTFramesetterSuggestFrameSizeWithConstraints"));
-    return (fn && fs) ? fn(fs, range, attrs, constraints, fitRange) : CGSize{0, 0};
+    static void* fn = ::ftlc_objc::dlsym_default("CTFramesetterSuggestFrameSizeWithConstraints");
+    return (fn && fs) ? ::ftlc_objc::c_call_ffi<CGSize>(fn, fs, range, attrs, constraints, fitRange) : CGSize{0, 0};
 }
 inline CTFrameRef CTFramesetterCreateFrame(CTFramesetterRef fs, CFRange range, CGPathRef path, CFDictionaryRef attrs) {
-    static auto fn = reinterpret_cast<CTFrameRef (*)(CTFramesetterRef, CFRange, CGPathRef, CFDictionaryRef)>(::ftlc_objc::dlsym_default("CTFramesetterCreateFrame"));
-    return (fn && fs) ? fn(fs, range, path, attrs) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("CTFramesetterCreateFrame");
+    return (fn && fs) ? ::ftlc_objc::c_call_ffi<CTFrameRef>(fn, fs, range, path, attrs) : nullptr;
 }
 inline void CTFrameDraw(CTFrameRef frame, CGContextRef ctx) {
     static auto fn = reinterpret_cast<void (*)(CTFrameRef, CGContextRef)>(::ftlc_objc::dlsym_default("CTFrameDraw"));
     if (fn && frame && ctx) fn(frame, ctx);
 }
 inline CGRect CGRectApplyAffineTransform(CGRect r, CGAffineTransform t) {
-    static auto fn = reinterpret_cast<CGRect (*)(CGRect, CGAffineTransform)>(::ftlc_objc::dlsym_default("CGRectApplyAffineTransform"));
-    return fn ? fn(r, t) : r;
+    static void* fn = ::ftlc_objc::dlsym_default("CGRectApplyAffineTransform");
+    return fn ? ::ftlc_objc::c_call_ffi<CGRect>(fn, r, t) : r;
 }
 inline int CGColorSpaceGetModel(CGColorSpaceRef cs) {
     static auto fn = reinterpret_cast<int (*)(CGColorSpaceRef)>(::ftlc_objc::dlsym_default("CGColorSpaceGetModel"));
     return (fn && cs) ? fn(cs) : -1;
 }
 inline void CGContextBeginTransparencyLayerWithRect(CGContextRef ctx, CGRect rect, CFDictionaryRef aux) {
-    static auto fn = reinterpret_cast<void (*)(CGContextRef, CGRect, CFDictionaryRef)>(::ftlc_objc::dlsym_default("CGContextBeginTransparencyLayerWithRect"));
-    if (fn && ctx) fn(ctx, rect, aux);
+    static void* fn = ::ftlc_objc::dlsym_default("CGContextBeginTransparencyLayerWithRect");
+    if (fn && ctx) ::ftlc_objc::c_call_ffi<void>(fn, ctx, rect, aux);
 }
 inline void CGContextEndTransparencyLayer(CGContextRef ctx) {
     static auto fn = reinterpret_cast<void (*)(CGContextRef)>(::ftlc_objc::dlsym_default("CGContextEndTransparencyLayer"));
@@ -2677,8 +2806,8 @@ inline CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef ctx) {
     return (fn && ctx) ? fn(ctx) : nullptr;
 }
 inline CFStringRef CFStringCreateWithSubstring(CFAllocatorRef alloc, CFStringRef str, CFRange range) {
-    static auto fn = reinterpret_cast<CFStringRef (*)(CFAllocatorRef, CFStringRef, CFRange)>(::ftlc_objc::dlsym_default("CFStringCreateWithSubstring"));
-    return (fn && str) ? fn(alloc, str, range) : nullptr;
+    static void* fn = ::ftlc_objc::dlsym_default("CFStringCreateWithSubstring");
+    return (fn && str) ? ::ftlc_objc::c_call_ffi<CFStringRef>(fn, alloc, str, range) : nullptr;
 }
 inline CFStringRef CFStringCreateCopy(CFAllocatorRef alloc, CFStringRef str) {
     static auto fn = reinterpret_cast<CFStringRef (*)(CFAllocatorRef, CFStringRef)>(::ftlc_objc::dlsym_default("CFStringCreateCopy"));
@@ -2705,8 +2834,8 @@ inline void CFArrayRemoveAllValues(CFMutableArrayRef arr) {
     if (fn && arr) fn(arr);
 }
 inline void CFArrayReplaceValues(CFMutableArrayRef arr, CFRange range, const void** newValues, CFIndex newCount) {
-    static auto fn = reinterpret_cast<void (*)(CFMutableArrayRef, CFRange, const void**, CFIndex)>(::ftlc_objc::dlsym_default("CFArrayReplaceValues"));
-    if (fn && arr) fn(arr, range, newValues, newCount);
+    static void* fn = ::ftlc_objc::dlsym_default("CFArrayReplaceValues");
+    if (fn && arr) ::ftlc_objc::c_call_ffi<void>(fn, arr, range, newValues, newCount);
 }
 inline CFMutableStringRef CFStringCreateMutableWithExternalCharactersNoCopy(CFAllocatorRef alloc, UniChar* chars, CFIndex numChars, CFIndex capacity, CFAllocatorRef externalCharactersAllocator) {
     static auto fn = reinterpret_cast<CFMutableStringRef (*)(CFAllocatorRef, UniChar*, CFIndex, CFIndex, CFAllocatorRef)>(::ftlc_objc::dlsym_default("CFStringCreateMutableWithExternalCharactersNoCopy"));

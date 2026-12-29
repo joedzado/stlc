@@ -808,7 +808,7 @@ SwiftObjCExport emit_swift_objc_exports(
     auto emit_method_header = [&](const Decl* m, bool is_static, const BridgedType& ret, std::string& out_sel) {
         const std::string exp = get_objc_explicit(*m);
         hdr += is_static ? "+ (" : "- (";
-        hdr += ret.objc_decl + ")";
+        hdr += (m->is_throws && ret.is_void) ? "BOOL)" : (ret.objc_decl + ")");
         if (!exp.empty()) {
             out_sel = exp;
             if (!exp.contains(':')) {
@@ -836,8 +836,13 @@ SwiftObjCExport emit_swift_objc_exports(
             return;
         }
         if (m->params.empty()) {
-            out_sel = m->name;
-            hdr += m->name + ";\n";
+            if (m->is_throws) {
+                out_sel = m->name + "AndReturnError:";
+                hdr += m->name + "AndReturnError:(NSError **)error;\n";
+            } else {
+                out_sel = m->name;
+                hdr += m->name + ";\n";
+            }
             return;
         }
         for (std::size_t i = 0; i < m->params.size(); ++i) {
@@ -861,6 +866,10 @@ SwiftObjCExport emit_swift_objc_exports(
                 hdr += " " + pk + ":(" + pt.objc_decl + ")" + p.name;
             }
         }
+        if (m->is_throws) {
+            out_sel += "error:";
+            hdr += " error:(NSError **)error";
+        }
         hdr += ";\n";
     };
 
@@ -881,6 +890,14 @@ SwiftObjCExport emit_swift_objc_exports(
         return false;
     };
     std::vector<const Decl*> all_classes;
+    std::unordered_map<std::string, std::vector<const Decl*>> class_extensions;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> proto_method_objc_sel;
+    auto is_base_class_name = [&](const std::string& n) {
+        return n == "NSObject" || n == "NSView" || n == "NSWindow" || n == "NSResponder" ||
+               n == "NSWindowController" || n == "NSViewController" || n == "NSDocument" ||
+               n == "NSApplication" || n == "NSControl" || n == "NSButton" || n == "NSTextField" ||
+               (objc_known_classes && objc_known_classes->contains(n));
+    };
     auto collect_classes = [&](auto&& self, const Decl* d) -> void {
         if (!d) return;
         if (d->kind == Decl::Kind::IfConfig) {
@@ -890,9 +907,35 @@ SwiftObjCExport emit_swift_objc_exports(
             return;
         }
         if (d->kind == Decl::Kind::Class) all_classes.push_back(d);
+        if (d->kind == Decl::Kind::Extension && !d->name.empty()) {
+            class_extensions[d->name].push_back(d);
+        }
+        if (d->kind == Decl::Kind::Class || d->kind == Decl::Kind::Extension || d->kind == Decl::Kind::Protocol) {
+            std::vector<std::string> protos;
+            if (d->kind == Decl::Kind::Protocol && !d->name.empty()) protos.push_back(d->name);
+            for (const auto& inh : d->inheritance) {
+                if (inh && inh->kind == TypeRef::Kind::Named && !inh->name.empty() && !is_base_class_name(inh->name)) {
+                    protos.push_back(inh->name);
+                }
+            }
+            if (!protos.empty()) {
+                for (const auto& m : d->members) {
+                    if (!m || m->kind != Decl::Kind::Func || m->name.empty()) continue;
+                    std::string exp = get_objc_explicit(*m);
+                    if (!exp.empty()) {
+                        std::size_t colons = static_cast<std::size_t>(std::count(exp.begin(), exp.end(), ':'));
+                        if (colons == m->params.size()) {
+                            std::string key = m->name + "#" + std::to_string(m->params.size());
+                            for (const auto& p : protos) proto_method_objc_sel[p].try_emplace(key, exp);
+                        }
+                    }
+                }
+            }
+        }
         for (const auto& m : d->members) {
             if (m && (m->kind == Decl::Kind::Class || m->kind == Decl::Kind::Struct ||
-                      m->kind == Decl::Kind::Extension || m->kind == Decl::Kind::IfConfig)) {
+                      m->kind == Decl::Kind::Extension || m->kind == Decl::Kind::Protocol ||
+                      m->kind == Decl::Kind::IfConfig)) {
                 self(self, m.get());
             }
         }
@@ -943,6 +986,8 @@ SwiftObjCExport emit_swift_objc_exports(
         std::vector<RegEntry> regs;
     };
     std::vector<ClassReg> class_regs;
+    std::unordered_map<std::string, std::vector<RegEntry>> objc_ext_regs;
+    std::unordered_map<std::string, std::unordered_set<std::string>> objc_ext_sels;
     std::unordered_set<std::string> seen_reg_classes;
     std::unordered_set<std::string> emitted_imps;
     std::unordered_set<std::string> top_level_classes;
@@ -968,6 +1013,14 @@ SwiftObjCExport emit_swift_objc_exports(
                n == "Float";
     };
 
+    auto is_nonescaping_void_closure = [](const TypeRef* tr) -> bool {
+        if (!tr || tr->kind != TypeRef::Kind::Function || tr->is_escaping || !tr->args.empty()) return false;
+        if (!tr->value_type) return true;
+        if (tr->value_type->kind == TypeRef::Kind::Named && tr->value_type->name == "Void") return true;
+        if (tr->value_type->kind == TypeRef::Kind::Tuple && tr->value_type->args.empty()) return true;
+        return false;
+    };
+
     auto make_dummy_arg = [](const std::string& abi) -> std::string {
         if (abi == "::ftlc_objc::id" || abi.ends_with("*")) {
             return "reinterpret_cast<" + abi + ">(_v)";
@@ -979,7 +1032,7 @@ SwiftObjCExport emit_swift_objc_exports(
             abi == "int64_t" || abi == "uint64_t") {
             return "static_cast<" + abi + ">(_v)";
         }
-        return abi + "{}";
+        return "*reinterpret_cast<std::remove_reference_t<" + abi + ">*>(_v)";
     };
 
     std::size_t ext_serial = 0;
@@ -1077,8 +1130,39 @@ SwiftObjCExport emit_swift_objc_exports(
                 else if (m->kind == Decl::Kind::Var && (ext_is_objc || has_attr(*m, "objc"))) ext_vars.push_back(m.get());
             }
             if (!d->name.empty() && (!ext_methods.empty() || !ext_vars.empty())) {
+                auto map_swift_ext_objc_class = [](const std::string& n) -> std::string {
+                    if (n == "Bundle") return "NSBundle";
+                    if (n == "URL") return "NSURL";
+                    if (n == "Date") return "NSDate";
+                    if (n == "Data") return "NSData";
+                    if (n == "String") return "NSString";
+                    if (n == "Array") return "NSArray";
+                    if (n == "Dictionary") return "NSDictionary";
+                    if (n == "Set") return "NSSet";
+                    if (n == "IndexSet") return "NSIndexSet";
+                    if (n == "CharacterSet") return "NSCharacterSet";
+                    if (n == "NotificationCenter") return "NSNotificationCenter";
+                    if (n == "UserDefaults") return "NSUserDefaults";
+                    if (n == "FileManager") return "NSFileManager";
+                    if (n == "ProcessInfo") return "NSProcessInfo";
+                    if (n == "RunLoop") return "NSRunLoop";
+                    if (n == "Timer") return "NSTimer";
+                    if (n == "Thread") return "NSThread";
+                    if (n == "Locale") return "NSLocale";
+                    if (n == "Calendar") return "NSCalendar";
+                    if (n == "TimeZone") return "NSTimeZone";
+                    if (n == "UUID") return "NSUUID";
+                    if (n == "IndexPath") return "NSIndexPath";
+                    if (n == "Notification") return "NSNotification";
+                    if (n == "AttributedString") return "NSAttributedString";
+                    if (n == "URLRequest") return "NSURLRequest";
+                    if (n == "URLComponents") return "NSURLComponents";
+                    if (n == "URLQueryItem") return "NSURLQueryItem";
+                    return n;
+                };
+                const std::string ext_objc_cls = map_swift_ext_objc_class(d->name);
                 res.has_exports = true;
-                hdr += "@interface " + d->name + " (SwiftExt" + std::to_string(++ext_serial) + ")\n";
+                hdr += "@interface " + ext_objc_cls + " (SwiftExt" + std::to_string(++ext_serial) + ")\n";
                 for (const Decl* v : ext_vars) {
                     const std::string exp = get_objc_explicit(*v);
                     const bool is_static = v->is_static || v->is_class_member || has_mod(*v, "static") || has_mod(*v, "class");
@@ -1139,6 +1223,269 @@ SwiftObjCExport emit_swift_objc_exports(
                     const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names);
                     std::string sel;
                     emit_method_header(m, is_static, ret, sel);
+                    if (emit_units_mode && !swift_class_objc_names.contains(d->name)) {
+                        if (objc_ext_sels[ext_objc_cls].insert((is_static ? "+" : "-") + sel).second) {
+                            auto is_apple_struct = [](const std::string& n) {
+                                return n == "NSSize" || n == "CGSize" || n == "NSRect" || n == "CGRect" ||
+                                       n == "NSPoint" || n == "CGPoint" || n == "NSRange";
+                            };
+                            auto ext_param_ok = [&](const TypeRef* tr, std::string& abi, std::string& conv_pfx, std::string& conv_sfx) -> bool {
+                                if (!tr) return false;
+                                if (is_simple_bridge_type(tr)) {
+                                    auto pt = map_swift_type_to_bridged(tr, &objc_enums);
+                                    abi = pt.objc_abi;
+                                    conv_pfx = "::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(";
+                                    conv_sfx = ")";
+                                    return true;
+                                }
+                                if (tr->kind == TypeRef::Kind::Named && is_apple_struct(tr->name)) {
+                                    abi = tr->name;
+                                    conv_pfx = "";
+                                    conv_sfx = "";
+                                    return true;
+                                }
+                                if (tr->kind == TypeRef::Kind::Named && objc_known_classes && objc_known_classes->contains(tr->name)) {
+                                    abi = "::ftlc_objc::id";
+                                    conv_pfx = "::ftlc_bridge::from_objc<" + ns_pfx + sanitize_cpp_ident(tr->name) + ">(";
+                                    conv_sfx = ")";
+                                    return true;
+                                }
+                                if ((tr->kind == TypeRef::Kind::Optional || tr->kind == TypeRef::Kind::ImplicitOpt) && tr->inner) {
+                                    const TypeRef* in = tr->inner.get();
+                                    if (in->kind == TypeRef::Kind::Named && in->name == "UnsafePointer" && in->args.size() == 1 &&
+                                        in->args[0] && in->args[0]->kind == TypeRef::Kind::Named && is_apple_struct(in->args[0]->name)) {
+                                        const std::string& elem = in->args[0]->name;
+                                        abi = "const " + elem + "*";
+                                        conv_pfx = "(";
+                                        conv_sfx = " ? std::optional<const " + elem + "*>("; // handled specially
+                                        return true;
+                                    }
+                                    if (in->kind == TypeRef::Kind::Named && objc_known_classes && objc_known_classes->contains(in->name)) {
+                                        abi = "::ftlc_objc::id";
+                                        conv_pfx = "::ftlc_bridge::from_objc<std::optional<" + ns_pfx + sanitize_cpp_ident(in->name) + ">>(";
+                                        conv_sfx = ")";
+                                        return true;
+                                    }
+                                }
+                                if (tr->kind == TypeRef::Kind::Function && !tr->is_escaping && tr->args.empty() &&
+                                    tr->value_type && tr->value_type->kind == TypeRef::Kind::Named && is_apple_struct(tr->value_type->name)) {
+                                    const std::string& rt = tr->value_type->name;
+                                    abi = "::ftlc_objc::Block<" + rt + "()>";
+                                    conv_pfx = "__BLK_RET__" + rt;
+                                    conv_sfx = "";
+                                    return true;
+                                }
+                                return false;
+                            };
+                            bool can_ext_imp = !m->is_async && !m->is_throws && m->generic_params.empty() &&
+                                               !has_mod(*m, "private") && !has_mod(*m, "fileprivate") &&
+                                               !m->name.empty() && objc_known_classes && objc_known_classes->contains(d->name) &&
+                                               (ret.is_void || is_simple_bridge_type(m->ret_type.get()) ||
+                                                (m->ret_type && m->ret_type->kind == TypeRef::Kind::Named && is_apple_struct(m->ret_type->name)));
+                            std::vector<std::string> p_abis, p_exprs;
+                            if (can_ext_imp) {
+                                for (std::size_t pi = 0; pi < m->params.size(); ++pi) {
+                                    const auto& p = m->params[pi];
+                                    std::string abi, pfx, sfx;
+                                    if (p.is_inout || p.is_variadic || !ext_param_ok(p.type.get(), abi, pfx, sfx)) {
+                                        can_ext_imp = false;
+                                        break;
+                                    }
+                                    p_abis.push_back(abi);
+                                    std::string pn = "_p" + std::to_string(pi);
+                                    if (sfx.contains("std::optional<const ")) {
+                                        p_exprs.push_back("(" + pn + sfx + pn + ") : std::nullopt)");
+                                    } else if (pfx.starts_with("__BLK_RET__")) {
+                                        std::string rt = pfx.substr(11);
+                                        p_exprs.push_back("swiftrt::Fn<" + rt + "()>([=]() -> " + rt + " { return " + pn + " ? " + pn + "() : " + rt + "{}; })");
+                                    } else {
+                                        p_exprs.push_back(pfx + pn + sfx);
+                                    }
+                                }
+                            }
+                            if (can_ext_imp) {
+                                const std::string imp_name = "__ftlc_swift_ext_" + d->name + "_" + sanitize_sel_ident(sel);
+                                if (emitted_imps.insert(imp_name).second) {
+                                    const bool ret_is_struct = (m->ret_type && m->ret_type->kind == TypeRef::Kind::Named && is_apple_struct(m->ret_type->name));
+                                    const std::string ret_abi = ret_is_struct ? m->ret_type->name : ret.objc_abi;
+                                    cpp += "extern \"C\" __attribute__((noinline)) " + ret_abi + " " + imp_name + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd";
+                                    std::string dummy_args = "reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
+                                    for (std::size_t pi = 0; pi < p_abis.size(); ++pi) {
+                                        cpp += ", " + p_abis[pi] + " _p" + std::to_string(pi);
+                                        dummy_args += ", " + make_dummy_arg(p_abis[pi]);
+                                    }
+                                    cpp += ") {\n    (void)_self; (void)_cmd;\n    try {\n";
+                                    const std::string qual_cls = ns_pfx + sanitize_cpp_ident(d->name);
+                                    const std::string cpp_method = sanitize_cpp_ident(m->name);
+                                    std::string args_str;
+                                    for (std::size_t pi = 0; pi < p_exprs.size(); ++pi) {
+                                        if (pi > 0) args_str += ", ";
+                                        args_str += p_exprs[pi];
+                                    }
+                                    if (is_static) {
+                                        std::string call = qual_cls + "::" + cpp_method + "(" + args_str + ")";
+                                        if (ret.is_void) {
+                                            cpp += "        if constexpr (requires { " + call + "; }) { " + call + "; }\n";
+                                        } else if (ret_is_struct) {
+                                            cpp += "        if constexpr (requires { " + call + "; }) return " + call + ";\n";
+                                        } else {
+                                            cpp += "        if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + ");\n";
+                                        }
+                                    } else {
+                                        cpp += "        auto _inst = ::ftlc_bridge::from_objc<" + qual_cls + ">(_self);\n";
+                                        std::string call = "_inst." + cpp_method + "(" + args_str + ")";
+                                        if (ret.is_void) {
+                                            cpp += "        if constexpr (requires { " + call + "; }) { " + call + "; }\n";
+                                        } else if (ret_is_struct) {
+                                            cpp += "        if constexpr (requires { " + call + "; }) return " + call + ";\n";
+                                        } else {
+                                            cpp += "        if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + ");\n";
+                                        }
+                                    }
+                                    cpp += "    } catch (...) {}\n";
+                                    if (!ret.is_void) cpp += "    return " + ret_abi + "{};\n";
+                                    cpp += "}\n";
+                                    bool any_param_struct = false;
+                                    for (const auto& pa : p_abis) {
+                                        if (is_apple_struct(pa)) { any_param_struct = true; break; }
+                                    }
+                                    if (ret_is_struct || any_param_struct) {
+                                        cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + imp_name + "_raw, (void)" + imp_name + "(" + dummy_args + "))\n";
+                                        std::string wsig = ret_abi + ", ::ftlc_objc::id, ::ftlc_objc::SEL";
+                                        for (const auto& pa : p_abis) wsig += ", " + pa;
+                                        cpp += "static void* __ftlc_np_" + imp_name + "() { return ::ftlc_objc::wrap_struct_imp<" + wsig + ">(__ftlc_np_" + imp_name + "_raw()); }\n";
+                                    } else if (ret.is_void) {
+                                        cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + imp_name + ", (void)" + imp_name + "(" + dummy_args + "))\n";
+                                    } else {
+                                        cpp += "FTLC_NATIVE_PTR_CALL(__ftlc_np_" + imp_name + ", " + imp_name + "(" + dummy_args + "))\n";
+                                    }
+                                }
+                                objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, sel, imp_name});
+                            } else {
+                                std::string fb = ret.is_void ? "__ftlc_sw_noop_void"
+                                               : (ret.objc_abi == "double" ? "__ftlc_sw_noop_f64"
+                                               : (ret.objc_abi == "float" ? "__ftlc_sw_noop_f32"
+                                               : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64")));
+                                objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, sel, fb});
+                            }
+                        }
+                    }
+                }
+                if (emit_units_mode && !swift_class_objc_names.contains(d->name)) {
+                    auto prop_imp_kind = [](const std::string& pdecl) -> std::string {
+                        if (pdecl == "BOOL") return "i8";
+                        if (pdecl == "NSInteger" || pdecl == "NSUInteger" || pdecl == "int" || pdecl == "uint32_t" ||
+                            pdecl == "short" || pdecl == "unichar" || pdecl == "int8_t" || pdecl == "uint8_t") return "i64";
+                        if (pdecl == "double" || pdecl == "CGFloat") return "f64";
+                        if (pdecl == "float") return "f32";
+                        if (pdecl == "CGRect" || pdecl == "NSRect") return "CGRect";
+                        if (pdecl == "CGSize" || pdecl == "NSSize") return "CGSize";
+                        if (pdecl == "CGPoint" || pdecl == "NSPoint") return "CGPoint";
+                        if (pdecl == "NSRange" || pdecl == "CFRange") return "NSRange";
+                        return "id";
+                    };
+                    const bool can_ext_var_cls = (objc_known_classes && objc_known_classes->contains(d->name));
+                    const std::string qual_cls = ns_pfx + sanitize_cpp_ident(d->name);
+                    for (const Decl* v : ext_vars) {
+                        const std::string exp = get_objc_explicit(*v);
+                        const bool is_static = v->is_static || v->is_class_member || has_mod(*v, "static") || has_mod(*v, "class");
+                        const bool can_ext_var = can_ext_var_cls && !has_mod(*v, "private") && !has_mod(*v, "fileprivate");
+                        for (const auto& b : v->bindings) {
+                            if (b.name.empty()) continue;
+                            const std::string pname = exp.empty() ? b.name : exp;
+                            if (pname.contains(':')) continue;
+                            std::string pdecl = b.type ? map_swift_type_to_bridged(b.type.get(), &objc_enums, objc_value_types, nullptr, objc_known_classes, &swift_class_objc_names).objc_decl : "id";
+                            if (pdecl == "void") continue;
+                            const std::string kind = prop_imp_kind(pdecl);
+                            const bool is_struct_kind = (kind == "CGRect" || kind == "CGSize" || kind == "CGPoint" || kind == "NSRange");
+                            const std::string pabi = is_struct_kind ? kind
+                                                   : (kind == "id") ? "::ftlc_objc::id"
+                                                   : (kind == "i8") ? "signed char"
+                                                   : (kind == "f64") ? "double"
+                                                   : (kind == "f32") ? "float"
+                                                   : "long";
+                            const std::string cpp_prop = sanitize_cpp_ident(b.name);
+                            if (objc_ext_sels[ext_objc_cls].insert((is_static ? "+" : "-") + pname).second) {
+                                if (can_ext_var && b.name != "description" && b.name != "debugDescription") {
+                                    const std::string gimp = "__ftlc_swift_ext_pget_" + d->name + "_" + sanitize_sel_ident(pname);
+                                    if (emitted_imps.insert(gimp).second) {
+                                        cpp += "extern \"C\" __attribute__((noinline)) " + pabi + " " + gimp + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd) {\n";
+                                        cpp += "    (void)_self; (void)_cmd;\n    try {\n";
+                                        if (is_static) {
+                                            cpp += "        return [&]<typename _C = " + qual_cls + ">() -> " + pabi + " {\n";
+                                            cpp += "            if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "()); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "());\n";
+                                            cpp += "            else if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + ");\n";
+                                            cpp += "            else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
+                                            cpp += "        }();\n";
+                                        } else {
+                                            cpp += "        auto _inst = ::ftlc_bridge::from_objc<" + qual_cls + ">(_self);\n";
+                                            cpp += "        return [&](auto& _o) -> " + pabi + " {\n";
+                                            cpp += "            if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "()); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "());\n";
+                                            cpp += "            else if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + ");\n";
+                                            cpp += "            else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
+                                            cpp += "        }(_inst);\n";
+                                        }
+                                        cpp += "    } catch (...) {}\n    return " + pabi + "{};\n}\n";
+                                        if (is_struct_kind) {
+                                            cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + gimp + "_raw, (void)" + gimp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
+                                            cpp += "static void* __ftlc_np_" + gimp + "() { return ::ftlc_objc::wrap_struct_imp<" + pabi + ", ::ftlc_objc::id, ::ftlc_objc::SEL>(__ftlc_np_" + gimp + "_raw()); }\n";
+                                        } else {
+                                            cpp += "FTLC_NATIVE_PTR_CALL(__ftlc_np_" + gimp + ", " + gimp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
+                                        }
+                                    }
+                                    objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, pname, gimp});
+                                } else if (is_struct_kind) {
+                                    const std::string gimp = "__ftlc_sw_pget_abi_" + kind;
+                                    if (emitted_imps.insert(gimp).second) {
+                                        cpp += "static void* __ftlc_np_" + gimp + "() { return ::ftlc_objc::wrap_struct_imp<" + kind + ", ::ftlc_objc::id, ::ftlc_objc::SEL>(__ftlc_np___ftlc_sw_pget_" + kind + "()); }\n";
+                                    }
+                                    objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, pname, gimp});
+                                } else {
+                                    objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, pname, "__ftlc_sw_pget_" + kind});
+                                }
+                            }
+                            if (!v->is_let && (!b.has_getter || b.has_setter)) {
+                                const std::string ssel = "set" + capitalize_first(pname) + ":";
+                                if (objc_ext_sels[ext_objc_cls].insert((is_static ? "+" : "-") + ssel).second) {
+                                    if (can_ext_var && b.has_setter) {
+                                        const std::string simp = "__ftlc_swift_ext_pset_" + d->name + "_" + sanitize_sel_ident(pname);
+                                        if (emitted_imps.insert(simp).second) {
+                                            cpp += "extern \"C\" __attribute__((noinline)) void " + simp + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd, " + pabi + " _val) {\n";
+                                            cpp += "    (void)_self; (void)_cmd;\n    try {\n";
+                                            if (is_static) {
+                                                cpp += "        [&]<typename _C = " + qual_cls + ">() {\n";
+                                                cpp += "            if constexpr (requires { _C::set_" + cpp_prop + "(_val); }) _C::set_" + cpp_prop + "(_val);\n";
+                                                cpp += "            else __ftlc_sw_pset_" + kind + "(_self, _cmd, _val);\n";
+                                                cpp += "        }();\n";
+                                            } else {
+                                                cpp += "        auto _inst = ::ftlc_bridge::from_objc<" + qual_cls + ">(_self);\n";
+                                                cpp += "        [&](auto& _o) {\n";
+                                                cpp += "            if constexpr (requires { _o.set_" + cpp_prop + "(_val); }) _o.set_" + cpp_prop + "(_val);\n";
+                                                cpp += "            else __ftlc_sw_pset_" + kind + "(_self, _cmd, _val);\n";
+                                                cpp += "        }(_inst);\n";
+                                            }
+                                            cpp += "    } catch (...) {}\n}\n";
+                                            if (is_struct_kind) {
+                                                cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + simp + "_raw, " + simp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + pabi + "{}))\n";
+                                                cpp += "static void* __ftlc_np_" + simp + "() { return ::ftlc_objc::wrap_struct_imp<void, ::ftlc_objc::id, ::ftlc_objc::SEL, " + pabi + ">(__ftlc_np_" + simp + "_raw()); }\n";
+                                            } else {
+                                                cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + simp + ", " + simp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + make_dummy_arg(pabi) + "))\n";
+                                            }
+                                        }
+                                        objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, ssel, simp});
+                                    } else if (is_struct_kind) {
+                                        const std::string simp = "__ftlc_sw_pset_abi_" + kind;
+                                        if (emitted_imps.insert(simp).second) {
+                                            cpp += "static void* __ftlc_np_" + simp + "() { return ::ftlc_objc::wrap_struct_imp<void, ::ftlc_objc::id, ::ftlc_objc::SEL, " + kind + ">(__ftlc_np___ftlc_sw_pset_" + kind + "()); }\n";
+                                        }
+                                        objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, ssel, simp});
+                                    } else {
+                                        objc_ext_regs[ext_objc_cls].push_back(RegEntry{is_static, ssel, "__ftlc_sw_pset_" + kind});
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 hdr += "@end\n\n";
             }
@@ -1153,11 +1500,53 @@ SwiftObjCExport emit_swift_objc_exports(
             }
         }
         const bool class_is_objc = is_objc_decl || swift_objc_classes.contains(d->name);
+        std::vector<std::string> class_protos;
+        for (const auto& inh : d->inheritance) {
+            if (inh && inh->kind == TypeRef::Kind::Named && !inh->name.empty()) class_protos.push_back(inh->name);
+        }
         std::vector<const Decl*> exported_methods;
+        std::unordered_set<const Decl*> runtime_only_methods;
+        std::unordered_map<const Decl*, std::string> proto_sel_override;
+        auto lookup_proto_sel = [&](const Decl* m, const std::vector<std::string>& protos) -> std::string {
+            if (!get_objc_explicit(*m).empty()) return {};
+            std::string mkey = m->name + "#" + std::to_string(m->params.size());
+            for (const auto& p : protos) {
+                auto pit = proto_method_objc_sel.find(p);
+                if (pit != proto_method_objc_sel.end()) {
+                    auto mit = pit->second.find(mkey);
+                    if (mit != pit->second.end()) return mit->second;
+                }
+            }
+            return {};
+        };
         for (const auto& m : d->members) {
             if (!m || m->kind != Decl::Kind::Func) continue;
-            if (is_objc_decl || has_attr(*m, "objc")) {
+            std::string psel = lookup_proto_sel(m.get(), class_protos);
+            if (is_objc_decl || has_attr(*m, "objc") || !psel.empty()) {
                 exported_methods.push_back(m.get());
+                if (!psel.empty()) proto_sel_override[m.get()] = std::move(psel);
+            }
+        }
+        if (auto eit = class_extensions.find(d->name); eit != class_extensions.end()) {
+            for (const Decl* ext : eit->second) {
+                const bool ext_objc = has_attr(*ext, "objc");
+                const bool ext_has_proto = !ext->inheritance.empty();
+                std::vector<std::string> ext_protos = class_protos;
+                for (const auto& inh : ext->inheritance) {
+                    if (inh && inh->kind == TypeRef::Kind::Named && !inh->name.empty()) ext_protos.push_back(inh->name);
+                }
+                for (const auto& m : ext->members) {
+                    if (!m || m->kind != Decl::Kind::Func) continue;
+                    std::string psel = lookup_proto_sel(m.get(), ext_protos);
+                    const bool is_pub = !has_mod(*m, "private") && !has_mod(*m, "fileprivate");
+                    if (ext_objc || has_attr(*m, "objc") || !psel.empty()) {
+                        exported_methods.push_back(m.get());
+                        if (!psel.empty()) proto_sel_override[m.get()] = std::move(psel);
+                    } else if (ext_has_proto && is_pub && emit_units_mode) {
+                        exported_methods.push_back(m.get());
+                        runtime_only_methods.insert(m.get());
+                    }
+                }
             }
         }
         if (!class_is_objc && exported_methods.empty()) return;
@@ -1243,19 +1632,27 @@ SwiftObjCExport emit_swift_objc_exports(
         std::unordered_set<std::string> reg_sels;
 
         // Register `@objc` property getters and setters using shared ABI-typed IMPs.
+        const bool can_emit_imps =
+            !emit_units_mode ||
+            (top_level_classes.contains(d->name) && d->generic_params.empty() &&
+             !has_mod(*d, "private") && !has_mod(*d, "fileprivate"));
         if (emit_units_mode) {
             auto prop_imp_kind = [](const std::string& pdecl) -> std::string {
                 if (pdecl == "BOOL") return "i8";
                 if (pdecl == "NSInteger" || pdecl == "NSUInteger" || pdecl == "int" || pdecl == "uint32_t" ||
                     pdecl == "short" || pdecl == "unichar" || pdecl == "int8_t" || pdecl == "uint8_t") return "i64";
-                if (pdecl == "double") return "f64";
+                if (pdecl == "double" || pdecl == "CGFloat") return "f64";
                 if (pdecl == "float") return "f32";
-                if (pdecl == "CGRect" || pdecl == "CGSize" || pdecl == "CGPoint" || pdecl == "NSRange") return pdecl;
+                if (pdecl == "CGRect" || pdecl == "NSRect") return "CGRect";
+                if (pdecl == "CGSize" || pdecl == "NSSize") return "CGSize";
+                if (pdecl == "CGPoint" || pdecl == "NSPoint") return "CGPoint";
+                if (pdecl == "NSRange" || pdecl == "CFRange") return "NSRange";
                 return "id";
             };
-            for (const auto& m : d->members) {
-                if (!m || m->kind != Decl::Kind::Var) continue;
-                if (!is_objc_decl && !has_attr(*m, "objc")) continue;
+            auto register_var_decl = [&](const Decl* m, bool force_export) {
+                if (!m || m->kind != Decl::Kind::Var) return;
+                if ((has_mod(*m, "private") || has_mod(*m, "fileprivate")) && !has_attr(*m, "objc")) return;
+                if (!force_export && !is_objc_decl && !has_attr(*m, "objc")) return;
                 const std::string exp = get_objc_explicit(*m);
                 const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
                 for (const auto& b : m->bindings) {
@@ -1272,14 +1669,112 @@ SwiftObjCExport emit_swift_objc_exports(
                     const std::string pname = exp.empty() ? b.name : exp;
                     if (pname.contains(':')) continue;
                     const std::string kind = prop_imp_kind(pdecl);
+                    const bool is_struct_kind = (kind == "CGRect" || kind == "CGSize" || kind == "CGPoint" || kind == "NSRange");
+                    const std::string pabi = is_struct_kind ? kind
+                                           : (kind == "id") ? "::ftlc_objc::id"
+                                           : (kind == "i8") ? "signed char"
+                                           : (kind == "f64") ? "double"
+                                           : (kind == "f32") ? "float"
+                                           : "long";
+                    const std::string qual_cls = ns_pfx + sanitize_cpp_ident(d->name);
+                    const std::string cpp_prop = sanitize_cpp_ident(b.name);
                     if (reg_sels.insert((is_static ? "+" : "-") + pname).second) {
-                        regs.push_back(RegEntry{is_static, pname, "__ftlc_sw_pget_" + kind});
+                        const bool safe_comp_prop = (b.name != "description" && b.name != "debugDescription");
+                        if (can_emit_imps && (is_static || !b.has_getter || safe_comp_prop)) {
+                            const std::string gimp = "__ftlc_swift_pget_" + d->name + "_" + sanitize_sel_ident(pname);
+                            if (emitted_imps.insert(gimp).second) {
+                                cpp += "extern \"C\" __attribute__((noinline)) " + pabi + " " + gimp + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd) {\n";
+                                if (is_static) {
+                                    const bool is_self_singleton = (pabi == "::ftlc_objc::id" && b.init &&
+                                        b.init->kind == Expr::Kind::Call && b.init->lhs &&
+                                        b.init->lhs->kind == Expr::Kind::Ident && b.init->lhs->text == d->name);
+                                    if (is_self_singleton) {
+                                        cpp += "    (void)_cmd;\n    static ::ftlc_objc::id _cached = nullptr;\n";
+                                        cpp += "    if (!_cached) _cached = ::ftlc_objc::msg_send<::ftlc_objc::id>(_self, ::ftlc_objc::sel(\"new\"));\n";
+                                        cpp += "    return _cached;\n}\n";
+                                    } else {
+                                        cpp += "    try {\n        return [&]<typename _C = " + qual_cls + ">() -> " + pabi + " {\n";
+                                        cpp += "            if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "()); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_C::" + cpp_prop + "());\n";
+                                        cpp += "            else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
+                                        cpp += "        }();\n    } catch (...) { return " + pabi + "{}; }\n}\n";
+                                    }
+                                } else if (!b.has_getter) {
+                                    cpp += "    auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
+                                    cpp += "    return [&](auto& _o) -> " + pabi + " {\n";
+                                    cpp += "        if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + ");\n";
+                                    cpp += "        else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
+                                    cpp += "    }(_inst);\n}\n";
+                                } else {
+                                    cpp += "    static thread_local ::ftlc_objc::id _in_self = nullptr;\n";
+                                    cpp += "    if (_in_self == _self) return ::ftlc_objc::msg_send_super<" + pabi + ">(_self, ::ftlc_objc::get_class(\"" + objc_cls_name + "\"), _cmd);\n";
+                                    cpp += "    struct _ReGuard { ::ftlc_objc::id& r; ::ftlc_objc::id prev; ~_ReGuard() { r = prev; } } _rg{_in_self, _in_self};\n";
+                                    cpp += "    _in_self = _self;\n";
+                                    cpp += "    try {\n        auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
+                                    cpp += "        return [&](auto& _o) -> " + pabi + " {\n";
+                                    cpp += "            if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "()); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "());\n";
+                                    cpp += "            else if constexpr (requires { ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + "); }) return ::ftlc_bridge::get_swift_prop<" + pabi + ">(_o." + cpp_prop + ");\n";
+                                    cpp += "            else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
+                                    cpp += "        }(_inst);\n    } catch (...) { return " + pabi + "{}; }\n}\n";
+                                }
+                                if (is_struct_kind) {
+                                    cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + gimp + "_raw, (void)" + gimp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
+                                    cpp += "static void* __ftlc_np_" + gimp + "() { return ::ftlc_objc::wrap_struct_imp<" + pabi + ", ::ftlc_objc::id, ::ftlc_objc::SEL>(__ftlc_np_" + gimp + "_raw()); }\n";
+                                } else {
+                                    cpp += "FTLC_NATIVE_PTR_CALL(__ftlc_np_" + gimp + ", " + gimp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))\n";
+                                }
+                            }
+                            regs.push_back(RegEntry{is_static, pname, gimp});
+                        } else if (is_struct_kind) {
+                            const std::string gimp = "__ftlc_sw_pget_abi_" + kind;
+                            if (emitted_imps.insert(gimp).second) {
+                                cpp += "static void* __ftlc_np_" + gimp + "() { return ::ftlc_objc::wrap_struct_imp<" + kind + ", ::ftlc_objc::id, ::ftlc_objc::SEL>(__ftlc_np___ftlc_sw_pget_" + kind + "()); }\n";
+                            }
+                            regs.push_back(RegEntry{is_static, pname, gimp});
+                        } else {
+                            regs.push_back(RegEntry{is_static, pname, "__ftlc_sw_pget_" + kind});
+                        }
                     }
                     if (!m->is_let) {
                         const std::string ssel = "set" + capitalize_first(pname) + ":";
                         if (reg_sels.insert((is_static ? "+" : "-") + ssel).second) {
-                            regs.push_back(RegEntry{is_static, ssel, "__ftlc_sw_pset_" + kind});
+                            if (!is_static && can_emit_imps && !b.has_getter) {
+                                const std::string simp = "__ftlc_swift_pset_" + d->name + "_" + sanitize_sel_ident(pname);
+                                if (emitted_imps.insert(simp).second) {
+                                    cpp += "extern \"C\" __attribute__((noinline)) void " + simp + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd, " + pabi + " _val) {\n";
+                                    cpp += "    auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
+                                    cpp += "    [&](auto& _o) {\n";
+                                    cpp += "        if constexpr (requires { ::ftlc_bridge::set_swift_prop(_o." + cpp_prop + ", _val); }) ::ftlc_bridge::set_swift_prop(_o." + cpp_prop + ", _val);\n";
+                                    cpp += "        else __ftlc_sw_pset_" + kind + "(_self, _cmd, _val);\n";
+                                    cpp += "    }(_inst);\n}\n";
+                                    if (is_struct_kind) {
+                                        cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + simp + "_raw, " + simp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + pabi + "{}))\n";
+                                        cpp += "static void* __ftlc_np_" + simp + "() { return ::ftlc_objc::wrap_struct_imp<void, ::ftlc_objc::id, ::ftlc_objc::SEL, " + pabi + ">(__ftlc_np_" + simp + "_raw()); }\n";
+                                    } else {
+                                        cpp += "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" + simp + ", " + simp + "(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), " + make_dummy_arg(pabi) + "))\n";
+                                    }
+                                }
+                                regs.push_back(RegEntry{is_static, ssel, simp});
+                            } else if (is_struct_kind) {
+                                const std::string simp = "__ftlc_sw_pset_abi_" + kind;
+                                if (emitted_imps.insert(simp).second) {
+                                    cpp += "static void* __ftlc_np_" + simp + "() { return ::ftlc_objc::wrap_struct_imp<void, ::ftlc_objc::id, ::ftlc_objc::SEL, " + kind + ">(__ftlc_np___ftlc_sw_pset_" + kind + "()); }\n";
+                                }
+                                regs.push_back(RegEntry{is_static, ssel, simp});
+                            } else {
+                                regs.push_back(RegEntry{is_static, ssel, "__ftlc_sw_pset_" + kind});
+                            }
                         }
+                    }
+                }
+            };
+            for (const auto& m : d->members) register_var_decl(m.get(), false);
+            if (auto eit = class_extensions.find(d->name); eit != class_extensions.end()) {
+                for (const Decl* ext : eit->second) {
+                    const bool ext_force = has_attr(*ext, "objc") || !ext->inheritance.empty();
+                    for (const auto& m : ext->members) {
+                        if (!m || m->kind != Decl::Kind::Var) continue;
+                        const bool is_pub = !has_mod(*m, "private") && !has_mod(*m, "fileprivate");
+                        register_var_decl(m.get(), ext_force && is_pub);
                     }
                 }
             }
@@ -1305,16 +1800,96 @@ SwiftObjCExport emit_swift_objc_exports(
                         }
                     }
                 }
-                if (isel != "init" && reg_sels.insert("-" + isel).second) {
-                    regs.push_back(RegEntry{false, isel, "__ftlc_sw_init_self"});
+                if (isel != "init" && isel != "initWithFrame:" && isel != "initWithCoder:" &&
+                    reg_sels.insert("-" + isel).second) {
+                    auto unwrap_p = [](const TypeRef* t) -> const TypeRef* {
+                        while (t && t->kind == TypeRef::Kind::Tuple && t->args.size() == 1) t = t->args[0].get();
+                        return t;
+                    };
+                    auto res_obj = [&](const TypeRef* t) -> std::string {
+                        t = unwrap_p(t);
+                        if (!t || t->kind != TypeRef::Kind::Named) return {};
+                        if (t->name == "AnyObject") return "::ftlc_bridge::ObjCObject";
+                        if (t->name == "NSData" || t->name == "NSNumber" || t->name == "NSError" ||
+                            (objc_known_classes && objc_known_classes->contains(t->name)) ||
+                            swift_class_objc_names.contains(t->name)) {
+                            return ns_pfx + sanitize_cpp_ident(t->name);
+                        }
+                        return {};
+                    };
+                    bool init_ok = can_emit_imps && !m->params.empty() && !m->is_throws && !m->is_async &&
+                                   m->generic_params.empty() && !has_mod(*m, "private") && !has_mod(*m, "fileprivate");
+                    std::vector<std::string> ip_abis, ip_exprs;
+                    if (init_ok) {
+                        for (std::size_t pi = 0; pi < m->params.size(); ++pi) {
+                            const auto& p = m->params[pi];
+                            const std::string pn = "_p" + std::to_string(pi);
+                            if (p.is_inout || p.is_variadic || !p.type) { init_ok = false; break; }
+                            if (is_simple_bridge_type(p.type.get())) {
+                                const BridgedType pt = map_swift_type_to_bridged(p.type.get(), &objc_enums);
+                                if (pt.objc_abi == "void" || pt.swift_cpp == "void") { init_ok = false; break; }
+                                ip_abis.push_back(pt.objc_abi);
+                                ip_exprs.push_back("::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(" + pn + ")");
+                                continue;
+                            }
+                            const TypeRef* tr = unwrap_p(p.type.get());
+                            if (tr && tr->kind == TypeRef::Kind::Named && tr->name == d->name) {
+                                init_ok = false;
+                                break;
+                            }
+                            if (tr && tr->kind == TypeRef::Kind::Optional && tr->inner &&
+                                tr->inner->kind == TypeRef::Kind::Named && tr->inner->name == d->name) {
+                                init_ok = false;
+                                break;
+                            }
+                            std::string d_ocpp = res_obj(tr);
+                            if (!d_ocpp.empty()) {
+                                ip_abis.push_back("::ftlc_objc::id");
+                                ip_exprs.push_back(d_ocpp + "(::ftlc_objc::msg_send<::ftlc_objc::id>(" + pn + ", ::ftlc_objc::sel(\"retain\")))");
+                                continue;
+                            }
+                            if (tr && tr->kind == TypeRef::Kind::Optional && tr->inner) {
+                                std::string ocpp = res_obj(tr->inner.get());
+                                if (!ocpp.empty()) {
+                                    ip_abis.push_back("::ftlc_objc::id");
+                                    ip_exprs.push_back("(" + pn + " ? std::optional<" + ocpp + ">(" + ocpp + "(::ftlc_objc::msg_send<::ftlc_objc::id>(" + pn + ", ::ftlc_objc::sel(\"retain\")))) : std::nullopt)");
+                                    continue;
+                                }
+                            }
+                            init_ok = false;
+                            break;
+                        }
+                    }
+                    if (init_ok) {
+                        const std::string iimp = "__ftlc_swift_init_" + d->name + "_" + sanitize_sel_ident(isel);
+                        if (emitted_imps.insert(iimp).second) {
+                            const std::string qual_cls = ns_pfx + sanitize_cpp_ident(d->name);
+                            cpp += "extern \"C\" __attribute__((noinline)) ::ftlc_objc::id " + iimp + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd";
+                            std::string dummy_args = "reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
+                            std::string args_str;
+                            for (std::size_t pi = 0; pi < ip_abis.size(); ++pi) {
+                                cpp += ", " + ip_abis[pi] + " _p" + std::to_string(pi);
+                                dummy_args += ", " + make_dummy_arg(ip_abis[pi]);
+                                if (pi > 0) args_str += ", ";
+                                args_str += ip_exprs[pi];
+                            }
+                            cpp += ") {\n    _self = __ftlc_sw_init_self(_self, _cmd);\n    if (!_self) return nullptr;\n";
+                            cpp += "    try {\n        [&]<typename _C = " + qual_cls + ">() {\n";
+                            cpp += "            if constexpr (requires { _C(" + args_str + "); }) {\n";
+                            cpp += "                ::ftlc_bridge::swift_instance<_C>(_self) = _C(" + args_str + ");\n";
+                            cpp += "                ::ftlc_bridge::bind_self(::ftlc_bridge::swift_instance<_C>(_self), _self);\n";
+                            cpp += "            }\n";
+                            cpp += "        }();\n    } catch (...) {}\n    return _self;\n}\n";
+                            cpp += "FTLC_NATIVE_PTR_CALL(__ftlc_np_" + iimp + ", " + iimp + "(" + dummy_args + "))\n";
+                        }
+                        regs.push_back(RegEntry{false, isel, iimp});
+                    } else {
+                        regs.push_back(RegEntry{false, isel, "__ftlc_sw_init_self"});
+                    }
                 }
             }
         }
 
-        const bool can_emit_imps =
-            !emit_units_mode ||
-            (top_level_classes.contains(d->name) && d->generic_params.empty() &&
-             !has_mod(*d, "private") && !has_mod(*d, "fileprivate"));
         std::unordered_map<std::string, int> method_name_counts;
         if (emit_units_mode) {
             for (const auto& m : d->members) {
@@ -1326,21 +1901,62 @@ SwiftObjCExport emit_swift_objc_exports(
 
         for (const Decl* m : exported_methods) {
             const bool is_static = m->is_static || m->is_class_member || has_mod(*m, "static") || has_mod(*m, "class");
-            const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get(), &objc_enums, objc_value_types, &used_headers, objc_known_classes, &swift_class_objc_names);
+            const bool rt_only = runtime_only_methods.contains(m);
+            const BridgedType ret = map_swift_type_to_bridged(m->ret_type.get(), &objc_enums, objc_value_types, rt_only ? nullptr : &used_headers, objc_known_classes, &swift_class_objc_names);
 
             std::string sel;
-            emit_method_header(m, is_static, ret, sel);
+            if (rt_only) {
+                std::string saved_hdr = std::move(hdr);
+                auto saved_uh = used_headers;
+                emit_method_header(m, is_static, ret, sel);
+                hdr = std::move(saved_hdr);
+                used_headers = std::move(saved_uh);
+            } else {
+                emit_method_header(m, is_static, ret, sel);
+            }
+            if (auto oit = proto_sel_override.find(m); oit != proto_sel_override.end() && !oit->second.empty()) {
+                sel = oit->second;
+            }
 
+            auto add_prep_alias = [&](const std::string& imp_fn) {
+                if (!m->params.empty() && get_objc_explicit(*m).empty()) {
+                    const auto& p0 = m->params[0];
+                    if (!p0.label.empty() && p0.label != "_" && !p0.name.empty() && p0.name != p0.label &&
+                        starts_with_objc_preposition(p0.label)) {
+                        std::size_t first_colon = sel.find(':');
+                        std::string rest = (first_colon != std::string::npos) ? sel.substr(first_colon + 1) : std::string();
+                        std::string alt = m->name + capitalize_first(p0.label) + capitalize_first(p0.name) + ":" + rest;
+                        if (alt != sel && reg_sels.insert((is_static ? "+" : "-") + alt).second) {
+                            regs.push_back(RegEntry{is_static, alt, imp_fn});
+                        }
+                    }
+                }
+            };
+            auto is_self_factory = [&]() -> bool {
+                if (!is_static || !m->params.empty() || !m->ret_type) return false;
+                const TypeRef* rt = m->ret_type.get();
+                if (rt->kind != TypeRef::Kind::Named) return false;
+                return rt->name == "Self" || rt->name == d->name || rt->name == objc_cls_name;
+            };
             if (!can_emit_imps) {
                 if (emit_units_mode && reg_sels.insert((is_static ? "+" : "-") + sel).second) {
-                    std::string fb = ret.is_void ? "__ftlc_sw_noop_void"
+                    const bool run_blk0 = ret.is_void && m->params.size() == 1 && is_nonescaping_void_closure(m->params[0].type.get());
+                    std::string fb = run_blk0 ? "__ftlc_sw_run_blk0"
+                                   : (is_self_factory() ? "__ftlc_sw_factory_self"
+                                   : (ret.is_void ? "__ftlc_sw_noop_void"
                                    : (ret.objc_abi == "double" ? "__ftlc_sw_noop_f64"
                                    : (ret.objc_abi == "float" ? "__ftlc_sw_noop_f32"
-                                   : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64")));
+                                   : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64")))));
                     regs.push_back(RegEntry{is_static, sel, fb});
+                    add_prep_alias(fb);
                 }
                 continue;
             }
+            bool ret_is_swift_cls = false;
+            std::string ret_swift_cpp_cls;
+            std::string ret_swift_objc_cls;
+            std::vector<std::string> cls_p_abis;
+            std::vector<std::string> cls_p_exprs;
             if (emit_units_mode) {
                 bool skip_real = false;
                 if (m->is_async || m->is_throws || !m->generic_params.empty() ||
@@ -1348,22 +1964,135 @@ SwiftObjCExport emit_swift_objc_exports(
                     m->name.empty() || method_name_counts[m->name] > 1) {
                     skip_real = true;
                 }
-                if (!skip_real && !is_simple_bridge_type(m->ret_type.get())) skip_real = true;
+                if (!skip_real && !is_simple_bridge_type(m->ret_type.get())) {
+                    if (m->ret_type && m->ret_type->kind == TypeRef::Kind::Named &&
+                        swift_class_objc_names.contains(m->ret_type->name)) {
+                        ret_is_swift_cls = true;
+                        ret_swift_cpp_cls = ns_pfx + sanitize_cpp_ident(m->ret_type->name);
+                        ret_swift_objc_cls = swift_class_objc_names[m->ret_type->name];
+                    } else {
+                        skip_real = true;
+                    }
+                }
+                auto unwrap_paren = [](const TypeRef* t) -> const TypeRef* {
+                    while (t && t->kind == TypeRef::Kind::Tuple && t->args.size() == 1) {
+                        t = t->args[0].get();
+                    }
+                    return t;
+                };
+                auto is_void_ret_ty = [&](const TypeRef* t) -> bool {
+                    t = unwrap_paren(t);
+                    if (!t) return true;
+                    if (t->kind == TypeRef::Kind::Named && t->name == "Void") return true;
+                    if (t->kind == TypeRef::Kind::Tuple && t->args.empty()) return true;
+                    return false;
+                };
+                auto resolve_obj_cpp = [&](const TypeRef* t) -> std::string {
+                    t = unwrap_paren(t);
+                    if (!t || t->kind != TypeRef::Kind::Named) return {};
+                    if (t->name == "AnyObject") return "::ftlc_bridge::ObjCObject";
+                    if (t->name == "NSError" || t->name == "NSNumber" ||
+                        (objc_known_classes && objc_known_classes->contains(t->name)) ||
+                        swift_class_objc_names.contains(t->name)) {
+                        return ns_pfx + sanitize_cpp_ident(t->name);
+                    }
+                    return {};
+                };
                 if (!skip_real) {
-                    for (const auto& p : m->params) {
-                        if (p.is_inout || p.is_variadic || !is_simple_bridge_type(p.type.get())) {
+                    for (std::size_t pi = 0; pi < m->params.size(); ++pi) {
+                        const auto& p = m->params[pi];
+                        const std::string pn = "_p" + std::to_string(pi);
+                        if (p.is_inout || p.is_variadic || !p.type) {
                             skip_real = true;
                             break;
                         }
+                        if (is_simple_bridge_type(p.type.get())) {
+                            const BridgedType pt = map_swift_type_to_bridged(p.type.get(), &objc_enums);
+                            cls_p_abis.push_back(pt.objc_abi);
+                            cls_p_exprs.push_back("::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(" + pn + ")");
+                            continue;
+                        }
+                        const TypeRef* tr = unwrap_paren(p.type.get());
+                        if (tr && tr->kind == TypeRef::Kind::Array && tr->inner) {
+                            std::string ecpp = resolve_obj_cpp(tr->inner.get());
+                            if (!ecpp.empty()) {
+                                cls_p_abis.push_back("::ftlc_objc::id");
+                                cls_p_exprs.push_back("::ftlc_bridge::from_objc<::swiftrt::Array<" + ecpp + ">>(" + pn + ")");
+                                continue;
+                            }
+                        }
+                        auto bridge_void_fn = [&](const TypeRef* fn_ty, bool is_opt) -> std::string {
+                            fn_ty = unwrap_paren(fn_ty);
+                            if (!fn_ty || fn_ty->kind != TypeRef::Kind::Function || !is_void_ret_ty(fn_ty->value_type.get())) {
+                                return {};
+                            }
+                            if (fn_ty->args.empty()) {
+                                std::string fne = "swiftrt::Fn<void()>([_b = ::ftlc_objc::Block<void()>::from_abi(" + pn + ")]() { _b(); })";
+                                return is_opt ? ("(" + pn + " ? std::optional<swiftrt::Fn<void()>>(" + fne + ") : std::nullopt)") : fne;
+                            }
+                            if (fn_ty->args.size() == 1) {
+                                std::string acpp = resolve_obj_cpp(fn_ty->args[0].get());
+                                if (!acpp.empty()) {
+                                    std::string fne = "swiftrt::Fn<void(" + acpp + ")>([_b = ::ftlc_objc::Block<void(::ftlc_objc::id)>::from_abi(" + pn + ")](" + acpp + " _a) { _b(::ftlc_bridge::to_objc(_a)); })";
+                                    return is_opt ? ("(" + pn + " ? std::optional<swiftrt::Fn<void(" + acpp + ")>>(" + fne + ") : std::nullopt)") : fne;
+                                }
+                                if (is_simple_bridge_type(fn_ty->args[0].get())) {
+                                    const BridgedType abt = map_swift_type_to_bridged(fn_ty->args[0].get(), &objc_enums);
+                                    if (abt.objc_abi != "void" && abt.swift_cpp != "void") {
+                                        std::string fne = "swiftrt::Fn<void(" + abt.swift_cpp + ")>([_b = ::ftlc_objc::Block<void(" + abt.objc_abi + ")>::from_abi(" + pn + ")](" + abt.swift_cpp + " _a) { _b(static_cast<" + abt.objc_abi + ">(::ftlc_bridge::to_objc(_a))); })";
+                                        return is_opt ? ("(" + pn + " ? std::optional<swiftrt::Fn<void(" + abt.swift_cpp + ")>>(" + fne + ") : std::nullopt)") : fne;
+                                    }
+                                }
+                            }
+                            return {};
+                        };
+                        if (tr && tr->kind == TypeRef::Kind::Function) {
+                            std::string fexpr = bridge_void_fn(tr, false);
+                            if (!fexpr.empty()) {
+                                cls_p_abis.push_back("::ftlc_objc::id");
+                                cls_p_exprs.push_back(std::move(fexpr));
+                                continue;
+                            }
+                        }
+                        if (tr && tr->kind == TypeRef::Kind::Optional && tr->inner) {
+                            const TypeRef* in = unwrap_paren(tr->inner.get());
+                            std::string ocpp = resolve_obj_cpp(in);
+                            if (!ocpp.empty()) {
+                                cls_p_abis.push_back("::ftlc_objc::id");
+                                cls_p_exprs.push_back("(" + pn + " ? std::optional<" + ocpp + ">(" + ocpp + "(::ftlc_objc::msg_send<::ftlc_objc::id>(" + pn + ", ::ftlc_objc::sel(\"retain\")))) : std::nullopt)");
+                                continue;
+                            }
+                            std::string fexpr = bridge_void_fn(in, true);
+                            if (!fexpr.empty()) {
+                                cls_p_abis.push_back("::ftlc_objc::id");
+                                cls_p_exprs.push_back(std::move(fexpr));
+                                continue;
+                            }
+                        }
+                        skip_real = true;
+                        break;
                     }
                 }
                 if (skip_real) {
                     if (reg_sels.insert((is_static ? "+" : "-") + sel).second) {
-                        std::string fb = ret.is_void ? "__ftlc_sw_noop_void"
+                        const bool run_blk0 = ret.is_void && m->params.size() == 1 && is_nonescaping_void_closure(m->params[0].type.get());
+                        bool pass_comp2_4 = false;
+                        if (ret.is_void && m->params.size() == 4) {
+                            const auto& p3 = m->params[3];
+                            if (p3.type && p3.type->kind == TypeRef::Kind::Function && p3.type->args.size() == 2 &&
+                                (p3.label == "completion" || p3.name == "completion")) {
+                                pass_comp2_4 = true;
+                            }
+                        }
+                        std::string fb = run_blk0 ? "__ftlc_sw_run_blk0"
+                                       : (pass_comp2_4 ? "__ftlc_sw_pass_comp2_4"
+                                       : (is_self_factory() ? "__ftlc_sw_factory_self"
+                                       : (ret.is_void ? "__ftlc_sw_noop_void"
                                        : (ret.objc_abi == "double" ? "__ftlc_sw_noop_f64"
                                        : (ret.objc_abi == "float" ? "__ftlc_sw_noop_f32"
-                                       : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64")));
+                                       : (ret.objc_abi == "::ftlc_objc::id" ? "__ftlc_sw_noop_id" : "__ftlc_sw_noop_i64"))))));
                         regs.push_back(RegEntry{is_static, sel, fb});
+                        add_prep_alias(fb);
                     }
                     continue;
                 }
@@ -1373,43 +2102,91 @@ SwiftObjCExport emit_swift_objc_exports(
             const std::string imp_name = "__ftlc_swift_imp_" + d->name + "_" + sanitize_sel_ident(sel);
             if (!emitted_imps.insert(imp_name).second) continue;
 
-            cpp += "extern \"C\" __attribute__((noinline)) " + ret.objc_abi + " " + imp_name + "(::ftlc_objc::id _self, ::ftlc_objc::SEL";
+            const std::string ret_abi = ret_is_swift_cls ? "::ftlc_objc::id" : ret.objc_abi;
+            cpp += "extern \"C\" __attribute__((noinline)) " + ret_abi + " " + imp_name + "(::ftlc_objc::id _self, ::ftlc_objc::SEL _cmd";
             std::string dummy_args = "reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)";
+            std::string raw_pnames;
             for (std::size_t i = 0; i < m->params.size(); ++i) {
-                const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums);
-                cpp += ", " + pt.objc_abi + " _p" + std::to_string(i);
-                dummy_args += ", " + make_dummy_arg(pt.objc_abi);
+                const std::string p_abi = (i < cls_p_abis.size())
+                    ? cls_p_abis[i]
+                    : map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums).objc_abi;
+                cpp += ", " + p_abi + " _p" + std::to_string(i);
+                dummy_args += ", " + make_dummy_arg(p_abi);
+                raw_pnames += ", _p" + std::to_string(i);
             }
             cpp += ") {\n";
-            cpp += "    (void)_self;\n";
+            cpp += "    (void)_self; (void)_cmd;\n";
 
             std::string args_str;
             for (std::size_t i = 0; i < m->params.size(); ++i) {
                 if (i > 0) args_str += ", ";
-                const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums);
-                args_str += "::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(_p" + std::to_string(i) + ")";
+                if (i < cls_p_exprs.size()) {
+                    args_str += cls_p_exprs[i];
+                } else {
+                    const BridgedType pt = map_swift_type_to_bridged(m->params[i].type.get(), &objc_enums);
+                    args_str += "::ftlc_bridge::from_objc<" + pt.swift_cpp + ">(_p" + std::to_string(i) + ")";
+                }
             }
 
             const std::string qual_cls = ns_pfx + sanitize_cpp_ident(d->name);
             const std::string cpp_method = sanitize_cpp_ident(m->name);
             std::string call;
             if (is_static) {
-                call = qual_cls + "::" + cpp_method + "(" + args_str + ")";
+                call = "_C::" + cpp_method + "(" + args_str + ")";
             } else {
-                cpp += "    auto _inst = ::ftlc_bridge::from_objc<" + qual_cls + ">(_self);\n";
-                call = "_inst." + cpp_method + "(" + args_str + ")";
+                cpp += "    static thread_local ::ftlc_objc::id _in_self = nullptr;\n";
+                cpp += "    if (_in_self == _self) {\n";
+                if (ret.is_void) {
+                    cpp += "        ::ftlc_objc::msg_send_super<void>(_self, ::ftlc_objc::get_class(\"" + objc_cls_name + "\"), _cmd" + raw_pnames + ");\n";
+                    cpp += "        return;\n";
+                } else {
+                    cpp += "        return ::ftlc_objc::msg_send_super<" + ret_abi + ">(_self, ::ftlc_objc::get_class(\"" + objc_cls_name + "\"), _cmd" + raw_pnames + ");\n";
+                }
+                cpp += "    }\n";
+                cpp += "    struct _ReGuard { ::ftlc_objc::id& r; ::ftlc_objc::id prev; ~_ReGuard() { r = prev; } } _rg{_in_self, _in_self};\n";
+                cpp += "    _in_self = _self;\n";
+                cpp += "    auto& _inst = ::ftlc_bridge::swift_instance<" + qual_cls + ">(_self);\n";
+                call = "_o." + cpp_method + "(" + args_str + ")";
             }
 
             if (ret.is_void) {
-                cpp += "    try { " + call + "; } catch (...) {}\n";
+                if (is_static) {
+                    cpp += "    try { [&]<typename _C = " + qual_cls + ">() { if constexpr (requires { " + call + "; }) { " + call + "; } }(); } catch (...) {}\n";
+                } else {
+                    cpp += "    try { [&](auto& _o) { if constexpr (requires { " + call + "; }) { " + call + "; } }(_inst); } catch (...) {}\n";
+                }
+            } else if (ret_is_swift_cls) {
+                cpp += "    try {\n";
+                if (is_static) {
+                    cpp += "        return [&]<typename _C = " + qual_cls + ">() -> ::ftlc_objc::id {\n";
+                } else {
+                    cpp += "        return [&](auto& _o) -> ::ftlc_objc::id {\n";
+                }
+                cpp += "            if constexpr (requires { " + call + "; }) {\n";
+                cpp += "                auto _res = " + call + ";\n";
+                cpp += "                ::ftlc_objc::id _obj = ::ftlc_objc::msg_send<::ftlc_objc::id>(::ftlc_objc::get_class(\"" + ret_swift_objc_cls + "\"), ::ftlc_objc::sel(\"new\"));\n";
+                cpp += "                ::ftlc_bridge::swift_instance<" + ret_swift_cpp_cls + ">(_obj) = std::move(_res);\n";
+                cpp += "                ::ftlc_bridge::bind_self(::ftlc_bridge::swift_instance<" + ret_swift_cpp_cls + ">(_obj), _obj);\n";
+                cpp += "                return _obj;\n";
+                cpp += "            }\n";
+                cpp += "            return nullptr;\n";
+                cpp += is_static ? "        }();\n" : "        }(_inst);\n";
+                cpp += "    } catch (...) {}\n";
+                cpp += "    return nullptr;\n";
             } else {
-                cpp += "    try { auto _res = " + call + "; return ::ftlc_bridge::to_objc(_res); } catch (...) { return " + ret.objc_abi + "{}; }\n";
+                if (is_static) {
+                    cpp += "    try { return [&]<typename _C = " + qual_cls + ">() -> " + ret_abi + " { if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + "); return " + ret_abi + "{}; }(); } catch (...) {}\n";
+                } else {
+                    cpp += "    try { return [&](auto& _o) -> " + ret_abi + " { if constexpr (requires { " + call + "; }) return ::ftlc_bridge::to_objc(" + call + "); return " + ret_abi + "{}; }(_inst); } catch (...) {}\n";
+                }
+                cpp += "    return " + ret_abi + "{};\n";
             }
             cpp += "}\n";
             cpp += (ret.is_void ? "FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np_" : "FTLC_NATIVE_PTR_CALL(__ftlc_np_") +
                    imp_name + ", " + imp_name + "(" + dummy_args + "))\n";
 
             regs.push_back(RegEntry{is_static, sel, imp_name});
+            add_prep_alias(imp_name);
         }
 
         hdr += "@end\n\n";
@@ -1468,6 +2245,38 @@ SwiftObjCExport emit_swift_objc_exports(
             cpp += "    return 1;\n}\n";
             cpp += "static const int " + bfn + "_init = " + bfn + "();\n\n";
         }
+        // Register `@objc` methods/properties from Swift `extension ObjCClass { ... }` onto existing Obj-C classes.
+        if (!objc_ext_regs.empty()) {
+            std::vector<std::string> ext_names;
+            ext_names.reserve(objc_ext_regs.size());
+            for (const auto& [k, _] : objc_ext_regs) ext_names.push_back(k);
+            std::sort(ext_names.begin(), ext_names.end());
+            for (std::size_t start = 0; start < ext_names.size(); start += kBatchSize, ++batch_idx) {
+                const std::size_t end = std::min(start + kBatchSize, ext_names.size());
+                const std::string bfn = "__ftlc_swift_ext_batch_" + std::to_string(batch_idx);
+                cpp += "__attribute__((noinline)) static int " + bfn + "() {\n";
+                for (std::size_t k = start; k < end; ++k) {
+                    const std::string& cname = ext_names[k];
+                    cpp += "    if (::ftlc_objc::Class _c = ::ftlc_objc::get_class(\"" + cname + "\")) {\n";
+                    for (const auto& r : objc_ext_regs[cname]) {
+                        const bool is_fb = r.imp_name.starts_with("__ftlc_sw_noop_") ||
+                                           r.imp_name.starts_with("__ftlc_sw_pget") ||
+                                           r.imp_name.starts_with("__ftlc_sw_pset");
+                        if (is_fb) {
+                            cpp += r.is_class ? "        ::ftlc_objc::add_class_method(_c, \""
+                                              : "        ::ftlc_objc::add_method(_c, \"";
+                        } else {
+                            cpp += r.is_class ? "        ::ftlc_objc::replace_class_method(_c, \""
+                                              : "        ::ftlc_objc::replace_method(_c, \"";
+                        }
+                        cpp += r.sel + "\", __ftlc_np_" + r.imp_name + "());\n";
+                    }
+                    cpp += "    }\n";
+                }
+                cpp += "    return 1;\n}\n";
+                cpp += "static const int " + bfn + "_init = " + bfn + "();\n\n";
+            }
+        }
     }
 
     if (res.has_exports) {
@@ -1507,13 +2316,48 @@ inline std::unordered_map<std::uint64_t, T>& __ftlc_sw_pmap() {
 }
 }  // namespace
 
-extern "C" __attribute__((noinline)) ::ftlc_objc::id __ftlc_sw_init_self(::ftlc_objc::id _self, ::ftlc_objc::SEL) { return _self; }
+extern "C" __attribute__((noinline)) ::ftlc_objc::id __ftlc_sw_init_self(::ftlc_objc::id _self, ::ftlc_objc::SEL) {
+    if (!_self) return nullptr;
+    ::ftlc_objc::Class _cls = ::ftlc_objc::object_get_class(_self);
+    static ::ftlc_objc::Class c_view = ::ftlc_objc::get_class("NSView");
+    static ::ftlc_objc::SEL s_kind = ::ftlc_objc::sel("isKindOfClass:");
+    if (c_view && ::ftlc_objc::msg_send<signed char>(_self, s_kind, c_view)) {
+        struct _SwRect { double x, y, w, h; };
+        ::ftlc_objc::id _r = ::ftlc_objc::msg_send_super<::ftlc_objc::id>(_self, _cls, ::ftlc_objc::sel("initWithFrame:"), _SwRect{0, 0, 100, 20});
+        if (_r) {
+            ::ftlc_objc::id _ha = ::ftlc_objc::msg_send<::ftlc_objc::id>(_r, ::ftlc_objc::sel("heightAnchor"));
+            if (_ha) {
+                ::ftlc_objc::id _c = ::ftlc_objc::msg_send<::ftlc_objc::id>(_ha, ::ftlc_objc::sel("constraintGreaterThanOrEqualToConstant:"), 20.0);
+                if (_c) {
+                    ::ftlc_objc::msg_send<void>(_c, ::ftlc_objc::sel("setPriority:"), 250.0f);
+                    ::ftlc_objc::msg_send<void>(_c, ::ftlc_objc::sel("setActive:"), static_cast<signed char>(1));
+                }
+            }
+        }
+        return _r;
+    }
+    return ::ftlc_objc::msg_send_super<::ftlc_objc::id>(_self, _cls, ::ftlc_objc::sel("init"));
+}
 FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_init_self, __ftlc_sw_init_self(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
 
 extern "C" __attribute__((noinline)) void __ftlc_sw_noop_void(::ftlc_objc::id, ::ftlc_objc::SEL) {}
 FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np___ftlc_sw_noop_void, __ftlc_sw_noop_void(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+extern "C" __attribute__((noinline)) void __ftlc_sw_run_blk0(::ftlc_objc::id, ::ftlc_objc::SEL, ::ftlc_objc::Block<void()> _b) {
+    try { if (_b) _b(); } catch (...) {}
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np___ftlc_sw_run_blk0, __ftlc_sw_run_blk0(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), ::ftlc_objc::Block<void()>{}))
+extern "C" __attribute__((noinline)) void __ftlc_sw_pass_comp2_4(::ftlc_objc::id, ::ftlc_objc::SEL, ::ftlc_objc::id, ::ftlc_objc::id _a, ::ftlc_objc::id _b, ::ftlc_objc::Block<void(::ftlc_objc::id, ::ftlc_objc::id)> _cb) {
+    try { if (_cb) _cb(_a, _b); } catch (...) {}
+}
+FTLC_NATIVE_PTR_VOID_CALL(__ftlc_np___ftlc_sw_pass_comp2_4, __ftlc_sw_pass_comp2_4(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v), reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::id>(_v), ::ftlc_objc::Block<void(::ftlc_objc::id, ::ftlc_objc::id)>{}))
 extern "C" __attribute__((noinline)) ::ftlc_objc::id __ftlc_sw_noop_id(::ftlc_objc::id, ::ftlc_objc::SEL) { return nullptr; }
 FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_noop_id, __ftlc_sw_noop_id(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
+extern "C" __attribute__((noinline)) ::ftlc_objc::id __ftlc_sw_factory_self(::ftlc_objc::id _self, ::ftlc_objc::SEL) {
+    if (!_self) return nullptr;
+    ::ftlc_objc::id _o = ::ftlc_objc::msg_send<::ftlc_objc::id>(_self, ::ftlc_objc::sel("alloc"));
+    return _o ? ::ftlc_objc::msg_send<::ftlc_objc::id>(_o, ::ftlc_objc::sel("init")) : nullptr;
+}
+FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_factory_self, __ftlc_sw_factory_self(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
 extern "C" __attribute__((noinline)) long __ftlc_sw_noop_i64(::ftlc_objc::id, ::ftlc_objc::SEL) { return 0; }
 FTLC_NATIVE_PTR_CALL(__ftlc_np___ftlc_sw_noop_i64, __ftlc_sw_noop_i64(reinterpret_cast<::ftlc_objc::id>(_v), reinterpret_cast<::ftlc_objc::SEL>(_v)))
 extern "C" __attribute__((noinline)) double __ftlc_sw_noop_f64(::ftlc_objc::id, ::ftlc_objc::SEL) { return 0.0; }

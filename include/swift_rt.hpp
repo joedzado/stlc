@@ -2676,9 +2676,13 @@ requires requires { typename T::first_prop_value_type; }
 inline std::optional<typename T::first_prop_value_type> to_opt(const T& v) {
     return static_cast<std::optional<typename T::first_prop_value_type>>(v);
 }
+inline std::optional<Any> to_opt(const Any&) {
+    return std::nullopt;
+}
 template <typename T>
 requires (!requires { typename T::first_prop_value_type; })
 inline std::optional<T> to_opt(T v) {
+    if (is_nil(v)) return std::nullopt;
     return std::optional<T>(std::move(v));
 }
 
@@ -3071,7 +3075,11 @@ struct Data {
     }
     operator const void*() const { return bytes.empty() ? nullptr : bytes.data(); }
     template <typename O>
-    Data(const O&) requires (requires(const O& o) { o.raw; } && !requires(O u) { u.path; }) {}
+    Data(const O& o) requires (requires(const O& x) { x.raw; } && !requires(O u) { u.path; }) {
+        if constexpr (requires { o._copy_nsdata_bytes(bytes); }) {
+            o._copy_nsdata_bytes(bytes);
+        }
+    }
     std::size_t count() const { return bytes.size(); }
     bool empty() const { return bytes.empty(); }
     void append(int b) { bytes.push_back(static_cast<std::uint8_t>(b)); }
@@ -3633,12 +3641,31 @@ struct Any {
     std::optional<std::string> tmux{};
     std::optional<std::string> tmuxPane{};
     FirstHelper first{};
+    std::uint8_t _any_tag = 0;
+    std::int64_t _any_int = 0;
+    double _any_flt = 0.0;
+    std::string _any_str{};
     Any() = default;
-    template <typename T> Any(const T&) {}
+    template <typename T> Any(const T& _v) {
+        using _D = std::decay_t<T>;
+        if constexpr (std::is_integral_v<_D> || std::is_enum_v<_D>) {
+            _any_tag = 1;
+            _any_int = static_cast<std::int64_t>(_v);
+        } else if constexpr (std::is_floating_point_v<_D>) {
+            _any_tag = 2;
+            _any_flt = static_cast<double>(_v);
+        } else if constexpr (std::is_same_v<_D, std::string>) {
+            _any_tag = 3;
+            _any_str = _v;
+        } else if constexpr (std::is_same_v<_D, const char*> || std::is_same_v<_D, char*>) {
+            _any_tag = 3;
+            if (_v) _any_str = _v;
+        }
+    }
     template <typename A0, typename A1, typename... As> Any(const A0&, const A1&, const As&...) {}
     template <typename R, typename... As> Any(R (*)(As...)) {}
-    template <typename T> Any& operator=(const T&) { return *this; }
-    template <typename T> const Any& operator=(const T&) const { return *this; }
+    template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any>) Any& operator=(const T& _v) { *this = Any(_v); return *this; }
+    template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any>) const Any& operator=(const T&) const { return *this; }
     template <typename T> Any& operator+=(const T&) { return *this; }
     template <typename T> const Any& operator+=(const T&) const { return *this; }
     template <typename T> Any& operator-=(const T&) { return *this; }
@@ -3647,15 +3674,26 @@ struct Any {
     template <typename T> const Any& operator*=(const T&) const { return *this; }
     template <typename T> Any& operator/=(const T&) { return *this; }
     template <typename T> const Any& operator/=(const T&) const { return *this; }
-    template <typename T> requires (!std::is_pointer_v<T> && !std::is_same_v<T, char> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !is_optional_v<std::decay_t<T>> && !requires { typename std::decay_t<T>::_has_any_ctor; } && std::is_default_constructible_v<T>) operator T() const { return T{}; }
+    template <typename T> requires (!std::is_pointer_v<T> && !std::is_same_v<T, char> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !is_optional_v<std::decay_t<T>> && !requires { typename std::decay_t<T>::_has_any_ctor; } && std::is_default_constructible_v<T>) operator T() const {
+        using _D = std::decay_t<T>;
+        if constexpr (std::is_integral_v<_D> || std::is_enum_v<_D>) {
+            if (_any_tag == 1) return static_cast<T>(_any_int);
+        } else if constexpr (std::is_floating_point_v<_D>) {
+            if (_any_tag == 2) return static_cast<T>(_any_flt);
+            if (_any_tag == 1) return static_cast<T>(_any_int);
+        } else if constexpr (std::is_same_v<_D, std::string>) {
+            if (_any_tag == 3) return _any_str;
+        }
+        return T{};
+    }
     template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator==(const Any&, const T&) { return false; }
     template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator==(const T&, const Any&) { return false; }
     template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator!=(const Any&, const T&) { return true; }
     template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator!=(const T&, const Any&) { return true; }
-    friend bool operator==(const Any&, const std::string&) { return false; }
-    friend bool operator==(const std::string&, const Any&) { return false; }
-    friend bool operator!=(const Any&, const std::string&) { return true; }
-    friend bool operator!=(const std::string&, const Any&) { return true; }
+    friend bool operator==(const Any& a, const std::string& b) { return a._any_tag == 3 && a._any_str == b; }
+    friend bool operator==(const std::string& a, const Any& b) { return b == a; }
+    friend bool operator!=(const Any& a, const std::string& b) { return !(a == b); }
+    friend bool operator!=(const std::string& a, const Any& b) { return !(b == a); }
     template <typename T> Any operator+(const T&) const { return Any{}; }
     friend double operator+(const Any&, const Any&) { return 0.0; }
     friend double operator-(const Any&, const Any&) { return 0.0; }
@@ -3738,16 +3776,26 @@ struct Any {
     const Any* begin() const { return nullptr; }
     const Any* end() const { return nullptr; }
     template <typename T> void add(const T&) const {}
-    bool operator==(const Any&) const { return true; }
-    bool operator!=(const Any&) const { return false; }
+    bool operator==(const Any& o) const {
+        if (_any_tag != o._any_tag) return false;
+        if (_any_tag == 1) return _any_int == o._any_int;
+        if (_any_tag == 2) return _any_flt == o._any_flt;
+        if (_any_tag == 3) return _any_str == o._any_str;
+        return true;
+    }
+    bool operator!=(const Any& o) const { return !(*this == o); }
     template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
-    friend bool operator==(const Any&, I) { return false; }
+    friend bool operator==(const Any& a, I b) {
+        if constexpr (std::is_integral_v<I>) return a._any_tag == 1 && a._any_int == static_cast<std::int64_t>(b);
+        else return (a._any_tag == 2 && a._any_flt == static_cast<double>(b)) ||
+                    (a._any_tag == 1 && static_cast<double>(a._any_int) == static_cast<double>(b));
+    }
     template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
-    friend bool operator!=(const Any&, I) { return true; }
+    friend bool operator!=(const Any& a, I b) { return !(a == b); }
     template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
-    friend bool operator==(I, const Any&) { return false; }
+    friend bool operator==(I a, const Any& b) { return b == a; }
     template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
-    friend bool operator!=(I, const Any&) { return true; }
+    friend bool operator!=(I a, const Any& b) { return !(b == a); }
     template <typename T> bool operator<(const T&) const { return false; }
     template <typename T> bool operator<=(const T&) const { return true; }
     template <typename T> bool operator>(const T&) const { return false; }
@@ -3864,9 +3912,15 @@ struct DispatchQueue {
     explicit DispatchQueue(std::string l) : label(std::move(l)) {}
     template <typename... A> explicit DispatchQueue(std::string l, A&&...) : label(std::move(l)) {}
     static DispatchQueue global(DispatchQoS = DispatchQoS::default_) { return DispatchQueue{"global"}; }
-    template <typename F> void async(F&& f) const { f(); }
-    template <typename G, typename F> void async(const G&, F&& f) const { f(); }
-    template <typename T, typename F> void asyncAfter(const T&, F&& f) const { f(); }
+    template <typename F> void async(F&& f) const {
+        static thread_local int depth = 0;
+        if (depth >= 8) return;
+        ++depth;
+        struct Guard { ~Guard() { --depth; } } g;
+        f();
+    }
+    template <typename G, typename F> void async(const G&, F&& f) const { async(std::forward<F>(f)); }
+    template <typename T, typename F> void asyncAfter(const T&, F&&) const {}
     template <typename F> auto sync(F&& f) const -> decltype(f()) { return f(); }
     template <typename K, typename V> void setSpecific(const K&, const V&) const {}
     template <typename K> static Any getSpecific(const K&) { return {}; }
@@ -4900,7 +4954,20 @@ inline _AnyPtr addr_if_val(Any&) { return {}; }
 inline _AnyPtr addr_if_val(const Any&) { return {}; }
 template <typename T>
 inline auto addr_if_val(T& x) {
-    if constexpr (std::is_pointer_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
+    if constexpr (std::is_pointer_v<std::decay_t<T>>) {
+        using P = std::remove_pointer_t<std::decay_t<T>>;
+        if (!x) {
+            if constexpr (!std::is_void_v<P> && !std::is_const_v<P>) {
+                if constexpr (!std::is_const_v<T>) {
+                    x = static_cast<P*>(std::calloc(1, 128));
+                } else {
+                    static thread_local alignas(16) unsigned char _dummy[128] = {};
+                    return reinterpret_cast<P*>(_dummy);
+                }
+            }
+        }
+        return x;
+    } else if constexpr (std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
     else if constexpr (std::is_same_v<std::decay_t<T>, ObjCBool>) return &x.boolValue;
     else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return x.c_str();
     else if constexpr (requires { x.ptr; }) return x.ptr;
@@ -4910,7 +4977,16 @@ inline auto addr_if_val(T& x) {
 }
 template <typename T>
 inline auto addr_if_val(const T& x) {
-    if constexpr (std::is_pointer_v<std::decay_t<T>> || std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
+    if constexpr (std::is_pointer_v<std::decay_t<T>>) {
+        using P = std::remove_pointer_t<std::decay_t<T>>;
+        if (!x) {
+            if constexpr (!std::is_void_v<P> && !std::is_const_v<P>) {
+                static thread_local alignas(16) unsigned char _dummy[128] = {};
+                return reinterpret_cast<P*>(_dummy);
+            }
+        }
+        return x;
+    } else if constexpr (std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
     else if constexpr (std::is_same_v<std::decay_t<T>, ObjCBool>) return &x.boolValue;
     else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return x.c_str();
     else if constexpr (requires { x.ptr; }) return x.ptr;
