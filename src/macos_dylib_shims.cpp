@@ -1,5 +1,6 @@
 // General-purpose macOS system dylib runtime shims for ftlc whole-program linking.
 // Resolves macOS-only libSystem.B / CoreGraphics / Security / libicucore SPIs via dlopen/dlsym.
+#define FTLC_MACHO_SHARD_IMPL 1
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +13,8 @@ struct termios;
 struct winsize;
 struct uregex;
 struct UParseError;
+
+extern "C" volatile std::uintptr_t __ftl_obj_inits_bounds[2] = {1, 1};
 
 namespace {
 inline void* icu_sym(const char* name) {
@@ -65,6 +68,14 @@ static __attribute__((noinline)) int preload_macos_frameworks() {
                     }
                 }
             }
+        }
+    }
+    if (__ftl_obj_inits_bounds[0] > 1 && __ftl_obj_inits_bounds[1] > __ftl_obj_inits_bounds[0]) {
+        auto* p = reinterpret_cast<void (**)(void)>(__ftl_obj_inits_bounds[0]);
+        auto* e = reinterpret_cast<void (**)(void)>(__ftl_obj_inits_bounds[1]);
+        while (p < e) {
+            if (*p) (*p)();
+            ++p;
         }
     }
     return 1;
@@ -231,8 +242,6 @@ int CGContextGetFontSmoothingStyle(void* ctx) {
     return fn ? fn(ctx) : 0;
 }
 
-}  // extern "C"
-
 const void* SecTranslocateCreateOriginalPathForURL(const void* translocatedPath, void** error) {
     using Fn = const void* (*)(const void*, void**);
     static auto fn = reinterpret_cast<Fn>(::ftlc_objc::dlsym_default("SecTranslocateCreateOriginalPathForURL"));
@@ -323,3 +332,29 @@ int uregex_appendTail(uregex* regexp, unsigned short** destBuf, int* destCapacit
     static auto fn = reinterpret_cast<Fn>(icu_sym("uregex_appendTail"));
     return fn ? fn(regexp, destBuf, destCapacity, status) : 0;
 }
+
+bool* ftlc_objc_in_varargs_flag() {
+    static thread_local bool f = false;
+    return &f;
+}
+
+void** ftlc_objc_synth_super_ceil() {
+    static thread_local void* c = nullptr;
+    return &c;
+}
+
+void* ftlc_objc_synth_prop_table() {
+    static ::ftlc_objc::SynthPropTable t{};
+    return &t;
+}
+
+void* ftlc_objc_assign_assoc_store() {
+    static ::ftlc_objc::detail::AssignAssocStore* s = new ::ftlc_objc::detail::AssignAssocStore();
+    return s;
+}
+
+void** ftlc_qsort_b_tls() {
+    static thread_local void* fn = nullptr;
+    return &fn;
+}
+}  // extern "C"

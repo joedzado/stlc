@@ -1413,6 +1413,14 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < non_cat.size(); ++i) {
             for (const auto& cls : owned_cls[i]) cls_owner[cls] = i;
         }
+        std::vector<std::string> ordered_objc_cpp;
+        std::vector<std::string> ordered_c;
+        auto push_src = [&](const fs::path& p) {
+            const std::string fn = p.filename().string();
+            const bool is_main = fn == "main.cpp" || fn.ends_with("_main.cpp");
+            if (p.extension() == ".cpp" && !is_main) ordered_objc_cpp.push_back(p.string());
+            else ordered_c.push_back(p.string());
+        };
         std::vector<uint8_t> vis(non_cat.size(), 0);
         auto visit = [&](auto& self, std::size_t i) -> void {
             if (vis[i]) return;
@@ -1422,13 +1430,64 @@ int main(int argc, char** argv) {
                 if (it != cls_owner.end() && it->second != i) self(self, it->second);
             }
             vis[i] = 2;
-            link_args.push_back(non_cat[i]->src.string());
+            push_src(non_cat[i]->src);
         };
         for (std::size_t i = 0; i < non_cat.size(); ++i) visit(visit, i);
-    }
-    for (const auto& j : objc_jobs) {
-        if (j.obj != shims_o && j.obj.filename().string().contains('+')) {
-            link_args.push_back(j.src.string());
+        for (const auto& j : objc_jobs) {
+            if (j.obj != shims_o && j.obj.filename().string().contains('+')) {
+                push_src(j.src);
+            }
+        }
+
+        const bool shard_objc = ordered_objc_cpp.size() >= 64 && !std::getenv("STLC_NO_SHARD_OBJC");
+        if (shard_objc) {
+            const auto t_osh = std::chrono::steady_clock::now();
+            const std::size_t n_sh = std::min<std::size_t>(6, std::max<std::size_t>(2, nt));
+            std::vector<std::string> shard_objs(n_sh);
+            std::vector<std::string> shard_logs(n_sh);
+            std::atomic<int> shard_fail{0};
+            std::vector<std::thread> sh_pool;
+            sh_pool.reserve(n_sh);
+            for (std::size_t k = 0; k < n_sh; ++k) {
+                const std::size_t b = (k * ordered_objc_cpp.size()) / n_sh;
+                const std::size_t e = ((k + 1) * ordered_objc_cpp.size()) / n_sh;
+                if (b >= e) continue;
+                shard_objs[k] = (obj_objc_dir / ("objc_shard_" + std::to_string(k) + ".o")).string();
+                sh_pool.emplace_back([&, k, b, e]() {
+                    std::vector<std::string> cmd = {
+                        "ftlc", "-std=c++23", opt_flag, "-w", "--macho-obj", "-DFTLC_MACHO_SHARD",
+                        "-include", (inc_root / "darwin_compat.h").string(),
+                        "-I" + (inc_root / "darwin").string(),
+                        "-I" + inc_root.string(),
+                        "-I" + sdk_dir.string(),
+                        "-I" + gen_swift_dir.string()
+                    };
+                    for (const auto& d : defines) cmd.push_back("-D" + d);
+                    for (const auto& d : mf.inc_dirs) {
+                        cmd.push_back("-I");
+                        cmd.push_back(d);
+                    }
+                    for (std::size_t i = b; i < e; ++i) cmd.push_back(ordered_objc_cpp[i]);
+                    cmd.push_back("-o");
+                    cmd.push_back(shard_objs[k]);
+                    if (run_cmd(cmd, &shard_logs[k]) != 0) shard_fail.store(1);
+                });
+            }
+            for (auto& th : sh_pool) th.join();
+            if (shard_fail.load()) {
+                join_res_pool();
+                for (std::size_t k = 0; k < n_sh; ++k) {
+                    if (!shard_logs[k].empty()) std::fprintf(stderr, "stlc: objc shard %zu failed:\n%s\n", k, shard_logs[k].c_str());
+                }
+                return 1;
+            }
+            std::printf("[stlc] Obj-C Shards (%zu x parallel): %.2fs\n", n_sh, elapsed_s(t_osh));
+            link_args.insert(link_args.begin() + 4, "-DFTLC_MACHO_SHARD");
+            for (const auto& so : shard_objs) if (!so.empty()) link_args.push_back(so);
+            for (const auto& cf : ordered_c) link_args.push_back(cf);
+        } else {
+            for (const auto& of : ordered_objc_cpp) link_args.push_back(of);
+            for (const auto& cf : ordered_c) link_args.push_back(cf);
         }
     }
     for (const auto& s : swift_srcs) link_args.push_back(s.string());

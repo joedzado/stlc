@@ -11365,7 +11365,7 @@ struct Codegen {
                     }
                 }
                 if (mt.name == "NSWorkspace") {
-                    indent(); out += "using OpenConfiguration = NSWorkspaceOpenConfiguration;\n";
+                    indent(); out += "struct OpenConfiguration : ::ftlc_bridge::ObjCObject { using ObjCObject::ObjCObject; };\n";
                     indent(); out += "inline static const ::ftlc_bridge::NSStringName activeSpaceDidChangeNotification{\"NSWorkspaceActiveSpaceDidChangeNotification\"}, didActivateApplicationNotification{\"NSWorkspaceDidActivateApplicationNotification\"}, didDeactivateApplicationNotification{\"NSWorkspaceDidDeactivateApplicationNotification\"}, didLaunchApplicationNotification{\"NSWorkspaceDidLaunchApplicationNotification\"}, didTerminateApplicationNotification{\"NSWorkspaceDidTerminateApplicationNotification\"}, willSleepNotification{\"NSWorkspaceWillSleepNotification\"}, didWakeNotification{\"NSWorkspaceDidWakeNotification\"}, screensDidSleepNotification{\"NSWorkspaceScreensDidSleepNotification\"}, screensDidWakeNotification{\"NSWorkspaceScreensDidWakeNotification\"}, sessionDidBecomeActiveNotification{\"NSWorkspaceSessionDidBecomeActiveNotification\"}, sessionDidResignActiveNotification{\"NSWorkspaceSessionDidResignActiveNotification\"};\n";
                     indent(); out += "template <typename _A> std::optional<swiftrt::URL> urlForApplication(const _A&) const { return std::nullopt; }\n";
                     indent(); out += "template <typename _A> void activateFileViewerSelecting(const _A&) const {}\n";

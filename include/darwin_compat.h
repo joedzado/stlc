@@ -407,6 +407,19 @@ uint64_t clock_gettime_nsec_np(int clock_id);
 void qsort(void* base, size_t nel, size_t width, int (*compar)(const void*, const void*));
 #ifdef __cplusplus
 }
+#if defined(FTLC_MACHO_SHARD) && !defined(FTLC_MACHO_SHARD_IMPL)
+extern "C" void** ftlc_qsort_b_tls();
+template <typename F>
+inline void qsort_b(void* base, size_t nel, size_t width, F&& cmp) {
+    void** slot = ftlc_qsort_b_tls();
+    void* prev = *slot;
+    *slot = const_cast<void*>(static_cast<const void*>(&cmp));
+    qsort(base, nel, width, [](const void* a, const void* b) -> int {
+        return (*reinterpret_cast<const std::remove_reference_t<F>*>(*ftlc_qsort_b_tls()))(a, b);
+    });
+    *slot = prev;
+}
+#else
 template <typename F>
 inline void qsort_b(void* base, size_t nel, size_t width, F&& cmp) {
     static thread_local void* tls_fn = nullptr;
@@ -417,6 +430,7 @@ inline void qsort_b(void* base, size_t nel, size_t width, F&& cmp) {
     });
     tls_fn = prev;
 }
+#endif
 #endif
 
 #endif

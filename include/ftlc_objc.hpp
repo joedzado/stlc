@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -16,6 +17,15 @@
 // Minimal Objective-C runtime bridge for FTLC on arm64 macOS.
 // Declares real dyld-bound slots for libobjc.A.dylib, CoreFoundation, and libSystem
 // dlopen/dlsym, patched after compilation by `ftlc-bind` + `codesign -s - -f`.
+
+#if defined(FTLC_MACHO_SHARD) && !defined(FTLC_MACHO_SHARD_IMPL)
+extern "C" {
+void* ftlc_objc_assign_assoc_store();
+bool* ftlc_objc_in_varargs_flag();
+void** ftlc_objc_synth_super_ceil();
+void* ftlc_objc_synth_prop_table();
+}
+#endif
 
 namespace ftlc_objc {
 
@@ -169,10 +179,16 @@ struct AssignAssocStore {
     std::mutex mu;
     std::unordered_map<std::pair<void*, const void*>, id, AssocKeyHash> map;
 };
+#if defined(FTLC_MACHO_SHARD) && !defined(FTLC_MACHO_SHARD_IMPL)
+inline AssignAssocStore& assign_assoc_store() {
+    return *reinterpret_cast<AssignAssocStore*>(::ftlc_objc_assign_assoc_store());
+}
+#else
 inline AssignAssocStore& assign_assoc_store() {
     static AssignAssocStore* s = new AssignAssocStore();
     return *s;
 }
+#endif
 }  // namespace detail
 
 inline void set_associated_object(id obj, const void* key, id value, std::uintptr_t policy = 0) {
@@ -707,10 +723,16 @@ inline Ret c_call_ffi(void* fn, Args... args) {
     }
 }
 
+#if defined(FTLC_MACHO_SHARD) && !defined(FTLC_MACHO_SHARD_IMPL)
+inline bool& in_varargs_flag() {
+    return *::ftlc_objc_in_varargs_flag();
+}
+#else
 inline bool& in_varargs_flag() {
     static thread_local bool f = false;
     return f;
 }
+#endif
 
 inline id ns_number(bool v);
 inline id ns_number(long long v);
@@ -1031,10 +1053,16 @@ inline Class class_get_superclass(Class cls) {
     return fn(cls);
 }
 
+#if defined(FTLC_MACHO_SHARD) && !defined(FTLC_MACHO_SHARD_IMPL)
+inline Class& synth_super_ceil() {
+    return *reinterpret_cast<Class*>(::ftlc_objc_synth_super_ceil());
+}
+#else
 inline Class& synth_super_ceil() {
     static thread_local Class c = nullptr;
     return c;
 }
+#endif
 
 inline bool is_synth_imp(void* imp);
 
@@ -1286,22 +1314,101 @@ struct Block<R(Args...)> {
     using sig_type = R(Args...);
     static constexpr std::uint64_t kMagic = 0x46544c43424c4b31ULL;
     std::uint64_t magic_ = kMagic;
-    std::function<R(Args...)> fn;
+    void* invoke_imp_ = nullptr;
+    void* manage_imp_ = nullptr;
+    void* fn_ptr_ = nullptr;
+
+    __attribute__((noinline)) static void __invoke_impl(void* fn_p, void* args_p, void* ret_p) {
+        auto& f = *static_cast<std::function<R(Args...)>*>(fn_p);
+        if constexpr (sizeof...(Args) == 0) {
+            if constexpr (std::is_void_v<R>) {
+                f();
+            } else {
+                *static_cast<R*>(ret_p) = f();
+            }
+        } else {
+            auto& ptrs = *static_cast<std::tuple<std::remove_reference_t<Args>*...>*>(args_p);
+            auto apply = [&]<std::size_t... I>(std::index_sequence<I...>) {
+                if constexpr (std::is_void_v<R>) {
+                    f(static_cast<Args>(*std::get<I>(ptrs))...);
+                } else {
+                    *static_cast<R*>(ret_p) = f(static_cast<Args>(*std::get<I>(ptrs))...);
+                }
+            };
+            apply(std::index_sequence_for<Args...>{});
+        }
+    }
+
+    __attribute__((noinline)) static void* __manage_impl(void* fn_p, int op) {
+        auto* f = static_cast<std::function<R(Args...)>*>(fn_p);
+        if (op == 0) return f ? new std::function<R(Args...)>(*f) : nullptr;
+        delete f;
+        return nullptr;
+    }
+
+    __attribute__((noinline)) static void* __invoke_np() {
+        volatile std::uint64_t _ftlc_cb = 0x424354414E434C54ULL;
+        std::uint64_t _v = _ftlc_cb;
+        if (_v == 1ULL) { __invoke_impl(reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v)); }
+        if (_v == 2ULL) { __invoke_impl(reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v), reinterpret_cast<void*>(_v)); }
+        return nullptr;
+    }
+
+    __attribute__((noinline)) static void* __manage_np() {
+        volatile std::uint64_t _ftlc_cb = 0x424354414E434C54ULL;
+        std::uint64_t _v = _ftlc_cb;
+        volatile std::uint64_t _ftlc_sink = 0;
+        if (_v == 1ULL) { _ftlc_sink = reinterpret_cast<std::uint64_t>(__manage_impl(reinterpret_cast<void*>(_v), static_cast<int>(_v))); }
+        if (_v == 2ULL) { _ftlc_sink = reinterpret_cast<std::uint64_t>(__manage_impl(reinterpret_cast<void*>(_v), static_cast<int>(_v))); }
+        (void)_ftlc_sink;
+        return nullptr;
+    }
+
+    void reset() {
+        if (fn_ptr_ && manage_imp_) {
+            reinterpret_cast<void* (*)(void*, int)>(manage_imp_)(fn_ptr_, 1);
+        }
+        invoke_imp_ = nullptr;
+        manage_imp_ = nullptr;
+        fn_ptr_ = nullptr;
+    }
+
+    void set_local_fn(std::function<R(Args...)> f) {
+        reset();
+        if (f) {
+            fn_ptr_ = new std::function<R(Args...)>(std::move(f));
+            invoke_imp_ = __invoke_np();
+            manage_imp_ = __manage_np();
+        }
+    }
+
+    void copy_from(const Block& o) {
+        if (this == &o) return;
+        reset();
+        if (o.fn_ptr_ && o.manage_imp_) {
+            fn_ptr_ = reinterpret_cast<void* (*)(void*, int)>(o.manage_imp_)(o.fn_ptr_, 0);
+            invoke_imp_ = o.invoke_imp_;
+            manage_imp_ = o.manage_imp_;
+        }
+    }
 
     void init_from_abi(const void* raw) {
         if (!raw || raw == make_apple_noop_block()) {
-            fn = nullptr;
+            reset();
             return;
         }
         const auto addr = reinterpret_cast<std::uintptr_t>(raw);
         if ((addr & 7ULL) == 0 && (addr & (1ULL << 63)) == 0 &&
             *static_cast<const std::uint64_t*>(raw) == kMagic) {
-            fn = static_cast<const Block*>(raw)->fn;
+            copy_from(*static_cast<const Block*>(raw));
             return;
         }
         if (void* p = unwrap_ns_value_ptr(const_cast<id>(raw))) {
-            fn = *reinterpret_cast<std::function<R(Args...)>*>(p);
-            return;
+            const auto* b = static_cast<const Block*>(p);
+            if (b->magic_ == kMagic) {
+                copy_from(*b);
+                return;
+            }
         }
         if constexpr ((std::is_void_v<R> || std::is_pointer_v<R> || std::is_integral_v<R> || std::is_enum_v<R>) &&
                       sizeof...(Args) <= 2 &&
@@ -1310,18 +1417,18 @@ struct Block<R(Args...)> {
             static SEL s_kind = sel("isKindOfClass:");
             if (c_nsblock && msg_send_ffi<signed char>(const_cast<id>(raw), s_kind, c_nsblock)) {
                 void* copied = block_copy(const_cast<void*>(raw));
-                fn = [copied](Args... a) -> R {
+                set_local_fn([copied](Args... a) -> R {
                     std::uint64_t u[4] = { va_slot(a)..., 0, 0 };
                     std::uint64_t r = invoke_apple_block_u64(copied, static_cast<unsigned>(sizeof...(Args)), u[0], u[1]);
                     if constexpr (!std::is_void_v<R>) {
                         if constexpr (std::is_pointer_v<R>) return reinterpret_cast<R>(static_cast<std::uintptr_t>(r));
                         else return static_cast<R>(r);
                     }
-                };
+                });
                 return;
             }
         }
-        fn = nullptr;
+        reset();
     }
 
     static Block from_abi(const void* raw) {
@@ -1331,26 +1438,43 @@ struct Block<R(Args...)> {
     }
 
     Block() = default;
-    Block(std::nullptr_t) : fn(nullptr) {}
+    Block(std::nullptr_t) {}
+    ~Block() { reset(); }
     Block(const Block& o) {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
-        if (p) fn = o.fn;
+        if (p) copy_from(o);
     }
     Block(Block&& o) noexcept {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
-        if (p) fn = std::move(o.fn);
+        if (p) {
+            invoke_imp_ = o.invoke_imp_;
+            manage_imp_ = o.manage_imp_;
+            fn_ptr_ = o.fn_ptr_;
+            o.invoke_imp_ = nullptr;
+            o.manage_imp_ = nullptr;
+            o.fn_ptr_ = nullptr;
+        }
     }
     Block& operator=(const Block& o) {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
-        if (p) fn = o.fn; else fn = nullptr;
+        if (p) copy_from(o); else reset();
         return *this;
     }
     Block& operator=(Block&& o) noexcept {
+        if (this == &o) return *this;
+        reset();
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(&o);
-        if (p) fn = std::move(o.fn); else fn = nullptr;
+        if (p) {
+            invoke_imp_ = o.invoke_imp_;
+            manage_imp_ = o.manage_imp_;
+            fn_ptr_ = o.fn_ptr_;
+            o.invoke_imp_ = nullptr;
+            o.manage_imp_ = nullptr;
+            o.fn_ptr_ = nullptr;
+        }
         return *this;
     }
-    Block& operator=(std::nullptr_t) { fn = nullptr; return *this; }
+    Block& operator=(std::nullptr_t) { reset(); return *this; }
 
     Block(id raw) {
         init_from_abi(raw);
@@ -1368,46 +1492,62 @@ struct Block<R(Args...)> {
     Block(F&& f) {
         if constexpr (std::is_integral_v<std::decay_t<F>>) {
             // Allow `0` / `NULL` (often `0L`) to construct a null block
-            fn = nullptr;
         } else if constexpr (std::is_pointer_v<R> && !std::is_const_v<std::remove_pointer_t<R>> &&
                              !std::is_convertible_v<F, std::function<R(Args...)>>) {
-            fn = [g = std::forward<F>(f)](Args... a) mutable -> R {
+            set_local_fn([g = std::forward<F>(f)](Args... a) mutable -> R {
                 auto _res = g(std::forward<Args>(a)...);
                 if constexpr (std::is_pointer_v<decltype(_res)>) return const_cast<R>(_res);
                 else return nullptr;
-            };
+            });
         } else if constexpr (std::is_convertible_v<F, std::function<R(Args...)>>) {
-            fn = std::forward<F>(f);
-        } else {
-            fn = nullptr;
+            set_local_fn(std::forward<F>(f));
         }
     }
 
     operator id() const {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
-        if (!p || !fn) return nullptr;
-        return ns_value_ptr(new std::function<R(Args...)>(fn));
+        if (!p || !fn_ptr_) return nullptr;
+        return ns_value_ptr(new Block(*this));
     }
 
     explicit operator bool() const {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
-        return p && static_cast<bool>(fn);
+        return p && fn_ptr_ != nullptr;
     }
     bool operator==(std::nullptr_t) const {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
-        return !p || !fn;
+        return !p || fn_ptr_ == nullptr;
     }
     bool operator!=(std::nullptr_t) const {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
-        return p && static_cast<bool>(fn);
+        return p && fn_ptr_ != nullptr;
     }
 
     R operator()(Args... args) const {
         volatile std::uintptr_t p = reinterpret_cast<std::uintptr_t>(this);
-        if constexpr (std::is_same_v<R, void>) {
-            if (p && fn) fn(args...);
+        if (!p || !fn_ptr_ || !invoke_imp_) {
+            if constexpr (!std::is_void_v<R>) return R{};
+            else return;
+        }
+        void* args_p = nullptr;
+        if constexpr (sizeof...(Args) > 0) {
+            std::tuple<std::remove_reference_t<Args>*...> ptrs(&args...);
+            args_p = &ptrs;
+            if constexpr (std::is_void_v<R>) {
+                reinterpret_cast<void (*)(void*, void*, void*)>(invoke_imp_)(fn_ptr_, args_p, nullptr);
+            } else {
+                R res{};
+                reinterpret_cast<void (*)(void*, void*, void*)>(invoke_imp_)(fn_ptr_, args_p, &res);
+                return res;
+            }
         } else {
-            return (p && fn) ? fn(args...) : R{};
+            if constexpr (std::is_void_v<R>) {
+                reinterpret_cast<void (*)(void*, void*, void*)>(invoke_imp_)(fn_ptr_, nullptr, nullptr);
+            } else {
+                R res{};
+                reinterpret_cast<void (*)(void*, void*, void*)>(invoke_imp_)(fn_ptr_, nullptr, &res);
+                return res;
+            }
         }
     }
     template <typename... UArgs>
@@ -1451,8 +1591,8 @@ inline id block_to_abi(const B& b) {
 template <typename... Args>
 inline id invoke_id_block(id raw, Args... args) {
     if (!raw) return nullptr;
-    auto& fn = *reinterpret_cast<std::function<id(Args...)>*>(raw);
-    return fn ? fn(args...) : nullptr;
+    auto b = Block<id(Args...)>::from_abi(raw);
+    return b ? b(args...) : nullptr;
 }
 
 inline id fast_enumerator(id col);
@@ -1473,7 +1613,7 @@ struct EnumBlkRunner<R(P0, P1, P2)> {
             signed char stop = 0;
             for (id en = fast_enumerator(col), item = nullptr;
                  (item = msg_send_ffi<id>(en, s_next)) != nullptr; ++idx) {
-                blk.fn(static_cast<P0>(item), static_cast<P1>(idx), reinterpret_cast<P2>(&stop));
+                blk(static_cast<P0>(item), static_cast<P1>(idx), reinterpret_cast<P2>(&stop));
                 if (stop) break;
             }
         }
@@ -1488,7 +1628,7 @@ struct EnumBlkRunner<R(P0, P1, P2)> {
             for (id en = fast_enumerator(col), key = nullptr;
                  (key = msg_send_ffi<id>(en, s_next)) != nullptr; ) {
                 id val = msg_send_ffi<id>(col, s_ofk, key);
-                blk.fn(static_cast<P0>(key), static_cast<P1>(val), reinterpret_cast<P2>(&stop));
+                blk(static_cast<P0>(key), static_cast<P1>(val), reinterpret_cast<P2>(&stop));
                 if (stop) break;
             }
         }
@@ -1503,7 +1643,7 @@ struct EnumBlkRunner<R(P0, P1)> {
             signed char stop = 0;
             for (id en = fast_enumerator(col), item = nullptr;
                  (item = msg_send_ffi<id>(en, s_next)) != nullptr; ) {
-                blk.fn(static_cast<P0>(item), reinterpret_cast<P1>(&stop));
+                blk(static_cast<P0>(item), reinterpret_cast<P1>(&stop));
                 if (stop) break;
             }
         }
@@ -2007,10 +2147,16 @@ struct SynthPropTable {
     std::size_t count = 0;
 };
 
+#if defined(FTLC_MACHO_SHARD) && !defined(FTLC_MACHO_SHARD_IMPL)
+inline SynthPropTable& synth_prop_table() {
+    return *reinterpret_cast<SynthPropTable*>(::ftlc_objc_synth_prop_table());
+}
+#else
 inline SynthPropTable& synth_prop_table() {
     static SynthPropTable t{};
     return t;
 }
+#endif
 
 inline std::size_t synth_slot_hash(Class cls, SEL s) noexcept {
     const std::uint64_t a = reinterpret_cast<std::uintptr_t>(cls);

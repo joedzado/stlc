@@ -750,8 +750,17 @@ int main(int argc, char** argv) {
                     std::int32_t imm26 = static_cast<std::int32_t>(insn & 0x03FFFFFFU);
                     if (imm26 & 0x02000000) imm26 |= static_cast<std::int32_t>(0xFC000000U);
                     const std::uint64_t bl_vmaddr = text_vmaddr + (q - text_fileoff);
-                    bl_targets.push_back(static_cast<std::uint64_t>(
-                        static_cast<std::int64_t>(bl_vmaddr) + (static_cast<std::int64_t>(imm26) << 2)));
+                    const std::uint64_t tgt = static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(bl_vmaddr) + (static_cast<std::int64_t>(imm26) << 2));
+                    // Skip __ftl_tls_loc_* / __ftl_errno_loc runtime TLS getters emitted after calls in --macho-obj shards.
+                    bool is_tls_getter = false;
+                    if (tgt >= text_vmaddr && tgt + 12 <= text_vmaddr + text_filesize) {
+                        const std::size_t toff = static_cast<std::size_t>(text_fileoff + (tgt - text_vmaddr));
+                        std::uint32_t ti2 = 0;
+                        std::memcpy(&ti2, buf.data() + toff + 8, 4);
+                        if (ti2 == 0xD53BD060U) is_tls_getter = true;  // mrs x0, TPIDRRO_EL0
+                    }
+                    if (!is_tls_getter) bl_targets.push_back(tgt);
                 }
             }
             // In `if (_v == 1ULL) { target(tmp1, ..., tmpN); }`, N arg ctors precede `target`
