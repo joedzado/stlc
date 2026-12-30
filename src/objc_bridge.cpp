@@ -1705,7 +1705,7 @@ SwiftObjCExport emit_swift_objc_exports(
                                     cpp += "        else return __ftlc_sw_pget_" + kind + "(_self, _cmd);\n";
                                     cpp += "    }(_inst);\n}\n";
                                 } else {
-                                    cpp += "    static thread_local ::ftlc_objc::id _in_self = nullptr;\n";
+                                    cpp += "    static ::ftlc_objc::id _in_self = nullptr;\n";
                                     cpp += "    if (_in_self == _self) return ::ftlc_objc::msg_send_super<" + pabi + ">(_self, ::ftlc_objc::get_class(\"" + objc_cls_name + "\"), _cmd);\n";
                                     cpp += "    struct _ReGuard { ::ftlc_objc::id& r; ::ftlc_objc::id prev; ~_ReGuard() { r = prev; } } _rg{_in_self, _in_self};\n";
                                     cpp += "    _in_self = _self;\n";
@@ -2134,7 +2134,7 @@ SwiftObjCExport emit_swift_objc_exports(
             if (is_static) {
                 call = "_C::" + cpp_method + "(" + args_str + ")";
             } else {
-                cpp += "    static thread_local ::ftlc_objc::id _in_self = nullptr;\n";
+                cpp += "    static ::ftlc_objc::id _in_self = nullptr;\n";
                 cpp += "    if (_in_self == _self) {\n";
                 if (ret.is_void) {
                     cpp += "        ::ftlc_objc::msg_send_super<void>(_self, ::ftlc_objc::get_class(\"" + objc_cls_name + "\"), _cmd" + raw_pnames + ");\n";

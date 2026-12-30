@@ -3913,7 +3913,7 @@ struct DispatchQueue {
     template <typename... A> explicit DispatchQueue(std::string l, A&&...) : label(std::move(l)) {}
     static DispatchQueue global(DispatchQoS = DispatchQoS::default_) { return DispatchQueue{"global"}; }
     template <typename F> void async(F&& f) const {
-        static thread_local int depth = 0;
+        static int depth = 0;
         if (depth >= 8) return;
         ++depth;
         struct Guard { ~Guard() { --depth; } } g;
@@ -4961,7 +4961,7 @@ inline auto addr_if_val(T& x) {
                 if constexpr (!std::is_const_v<T>) {
                     x = static_cast<P*>(std::calloc(1, 128));
                 } else {
-                    static thread_local alignas(16) unsigned char _dummy[128] = {};
+                    static alignas(16) unsigned char _dummy[128] = {};
                     return reinterpret_cast<P*>(_dummy);
                 }
             }
@@ -4981,7 +4981,7 @@ inline auto addr_if_val(const T& x) {
         using P = std::remove_pointer_t<std::decay_t<T>>;
         if (!x) {
             if constexpr (!std::is_void_v<P> && !std::is_const_v<P>) {
-                static thread_local alignas(16) unsigned char _dummy[128] = {};
+                static alignas(16) unsigned char _dummy[128] = {};
                 return reinterpret_cast<P*>(_dummy);
             }
         }

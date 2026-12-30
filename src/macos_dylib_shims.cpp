@@ -1,10 +1,14 @@
 // General-purpose macOS system dylib runtime shims for ftlc whole-program linking.
 // Resolves macOS-only libSystem.B / CoreGraphics / Security / libicucore SPIs via dlopen/dlsym.
 #define FTLC_MACHO_SHARD_IMPL 1
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <regex>
+#include <sstream>
 #include <string>
 #include <sys/types.h>
 #include "ftlc_objc.hpp"
