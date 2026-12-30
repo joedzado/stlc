@@ -1165,12 +1165,23 @@ int main(int argc, char** argv) {
                 }
             }
             // Propagate adopted Obj-C protocol properties & methods onto conforming classes
+            // (skipping members already inherited through the C++ superclass chain)
             for (int pass = 0; pass < 2; ++pass) {
                 for (auto& [cname, iface] : proxy_map) {
                     if (iface.protocols.empty()) continue;
                     std::unordered_set<std::string> have_p, have_m;
                     for (const auto& pr : iface.properties) have_p.insert(pr.name);
                     for (const auto& m : iface.methods) have_m.insert((m.is_class ? "+" : "-") + m.selector);
+                    if (!iface.is_protocol) {
+                        std::string sup = iface.super_name;
+                        for (int depth = 0; depth < 12 && !sup.empty() && sup != cname; ++depth) {
+                            auto sit = proxy_map.find(sup);
+                            if (sit == proxy_map.end() || sit->second.is_protocol) break;
+                            for (const auto& pr : sit->second.properties) have_p.insert(pr.name);
+                            for (const auto& m : sit->second.methods) have_m.insert((m.is_class ? "+" : "-") + m.selector);
+                            sup = sit->second.super_name;
+                        }
+                    }
                     for (const auto& pn : iface.protocols) {
                         auto pit = proxy_map.find(pn);
                         if (pit == proxy_map.end() || pn == cname) continue;
@@ -2141,7 +2152,7 @@ int main(int argc, char** argv) {
                 const std::string& content = units.unit_cpps[i].second;
                 std::size_t sz = content.size();
                 if (units.unit_cpps[i].first == "zzzz_swift_objc_exports.cpp") {
-                    sz /= 3;
+                    sz /= 5;
                 } else {
                     std::size_t tmpl_cnt = 0;
                     for (std::size_t p = 0; (p = content.find("_ftlc_", p)) != std::string::npos; p += 6) ++tmpl_cnt;

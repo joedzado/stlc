@@ -1356,14 +1356,20 @@ int main(int argc, char** argv) {
                                     if (k >= n_sh) break;
                                     const auto& bin = (*oc_bins_sp)[k];
                                     if (bin.empty()) continue;
-                                    std::vector<std::string> cmd = {
+                                    std::vector<std::string> cmd;
+                                    if (!std::getenv("STLC_NO_OC_BG")) {
+                                        cmd.push_back("/usr/bin/nice");
+                                        cmd.push_back("-n");
+                                        cmd.push_back("10");
+                                    }
+                                    cmd.insert(cmd.end(), {
                                         "ftlc", "-std=c++23", opt_flag, "-w", "-j", oc_j, "--macho-obj", "-DFTLC_MACHO_SHARD",
                                         "-include", (inc_root / "darwin_compat.h").string(),
                                         "-I" + (inc_root / "darwin").string(),
                                         "-I" + inc_root.string(),
                                         "-I" + sdk_dir.string(),
                                         "-I" + gen_swift_dir.string()
-                                    };
+                                    });
                                     for (const auto& d : defines) cmd.push_back("-D" + d);
                                     for (const auto& d : mf.inc_dirs) {
                                         cmd.push_back("-I");

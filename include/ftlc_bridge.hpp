@@ -331,6 +331,12 @@ inline T from_objc(const U& v) {
     }
 }
 
+struct ReGuard {
+    ::ftlc_objc::id& r;
+    ::ftlc_objc::id prev;
+    ~ReGuard() { r = prev; }
+};
+
 inline void*& swift_instance_slot(std::size_t type_hash, void* obj) {
     struct Key {
         std::size_t tag;
@@ -349,15 +355,11 @@ inline void*& swift_instance_slot(std::size_t type_hash, void* obj) {
 }
 
 template <typename T>
-inline T& swift_instance(::ftlc_objc::id obj) {
-    constexpr std::size_t th = []() constexpr {
-        std::size_t h = 14695981039346656037ULL;
-        for (const char* p = __PRETTY_FUNCTION__; *p; ++p) {
-            h ^= static_cast<unsigned char>(*p);
-            h *= 1099511628211ULL;
-        }
-        return h;
-    }();
+inline T& swift_instance(::ftlc_objc::id obj, std::size_t th = 0) {
+    if (!th) {
+        static char _tag;
+        th = reinterpret_cast<std::size_t>(&_tag);
+    }
     void*& ptr = swift_instance_slot(th, obj);
     if (!ptr) {
         if constexpr (std::is_constructible_v<T, ::ftlc_objc::id>) {

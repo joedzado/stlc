@@ -308,7 +308,7 @@ struct StrongId {
 };
 
 template <typename T>
-[[gnu::always_inline]] inline auto wrap_msg_arg(T v) {
+inline auto wrap_msg_arg(T v) {
     using D = std::decay_t<T>;
     if constexpr (std::is_same_v<D, StrongId>) {
         return v.p;
@@ -331,24 +331,28 @@ template <typename T>
 struct MsgArgHolder {
     static constexpr bool is_blk = false;
     T val;
-    [[gnu::always_inline]] T abi_arg(bool) const { return val; }
+    T abi_arg(bool) const { return val; }
 };
 
 template <typename Sig>
 struct MsgArgHolder<Block<Sig>> {
     static constexpr bool is_blk = true;
     Block<Sig> val;
-    [[gnu::always_inline]] const void* abi_arg(bool is_local) const {
+    const void* abi_arg(bool is_local) const {
         if (!val) return nullptr;
         return is_local ? static_cast<const void*>(&val) : make_apple_noop_block();
     }
 };
 
 template <typename T>
-[[gnu::always_inline]] inline auto hold_msg_arg(T v) {
+inline auto hold_msg_arg(T v) {
     auto w = wrap_msg_arg(std::move(v));
     return MsgArgHolder<decltype(w)>{std::move(w)};
 }
+
+template <typename T>
+inline constexpr bool is_plain_msg_arg_v =
+    std::is_pointer_v<std::decay_t<T>> || std::is_arithmetic_v<std::decay_t<T>> || std::is_enum_v<std::decay_t<T>>;
 
 namespace ffi_detail {
 struct FfiType {
@@ -1168,12 +1172,12 @@ inline bool should_skip_empty_xpc_iface(id receiver, SEL selector) {
 }
 
 template <typename A0, typename... Rest>
-[[gnu::always_inline]] inline const A0& pack_arg0(const A0& a0, const Rest&...) {
+inline const A0& pack_arg0(const A0& a0, const Rest&...) {
     return a0;
 }
 
 template <typename A0, typename A1, typename... Rest>
-[[gnu::always_inline]] inline const A1& pack_arg1(const A0&, const A1& a1, const Rest&...) {
+inline const A1& pack_arg1(const A0&, const A1& a1, const Rest&...) {
     return a1;
 }
 
@@ -1235,14 +1239,22 @@ inline Ret msg_send_raw(id receiver, SEL selector, Args... args) {
             }
         }
     }
-    return msg_send_ffi<Ret>(receiver, selector, args...);
+    void* imp = lookup_imp(receiver, selector);
+    if (!imp || !resolve_msg_forward(receiver, selector, imp,
+                                     sizeof...(Args) == 0 && !std::is_void_v<Ret> && (std::is_integral_v<Ret> || std::is_same_v<Ret, bool>))) {
+        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        else return;
+    }
+    bool local = is_ftlc_abi_imp(imp);
+    void* target = reinterpret_cast<void*>(static_cast<std::uintptr_t>(detail::slot_objc_msgSend.target));
+    return msg_send_ffi_dispatch<Ret>(target, receiver, selector, local, imp, receiver, args...);
 }
 
 template <typename H>
 inline bool try_apple_block_collection_op(id receiver, SEL selector, const H& h);
 
 template <typename Ret = id, typename... Holders>
-[[gnu::always_inline]] inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
+inline Ret msg_send_held(id receiver, SEL selector, const Holders&... holders) {
     bool local = true;
     if constexpr ((Holders::is_blk || ...)) {
         local = is_local_imp(lookup_imp(receiver, selector));
@@ -1256,8 +1268,12 @@ template <typename Ret = id, typename... Holders>
 }
 
 template <typename Ret = id, typename... Args>
-[[gnu::always_inline]] inline Ret msg_send(id receiver, SEL selector, Args... args) {
-    return msg_send_held<Ret>(receiver, selector, hold_msg_arg(std::move(args))...);
+inline Ret msg_send(id receiver, SEL selector, Args... args) {
+    if constexpr ((is_plain_msg_arg_v<Args> && ...)) {
+        return msg_send_raw<Ret>(receiver, selector, args...);
+    } else {
+        return msg_send_held<Ret>(receiver, selector, hold_msg_arg(std::move(args))...);
+    }
 }
 
 template <typename Ret = id, typename... Args>

@@ -1371,6 +1371,30 @@ inline std::optional<std::string> opt_from_cstr(const char* p) {
     return std::string(p);
 }
 
+struct _StrPart {
+    const char* ptr = nullptr;
+    std::size_t len = 0;
+    std::string owned;
+    _StrPart(const char* s) : ptr(s ? s : ""), len(s ? std::char_traits<char>::length(s) : 0) {}
+    _StrPart(std::string_view s) : ptr(s.data()), len(s.size()) {}
+    _StrPart(const std::string& s) : ptr(s.data()), len(s.size()) {}
+    _StrPart(std::string&& s) : owned(std::move(s)) {}
+    template <typename T>
+    _StrPart(const T& x) : owned(to_string(x)) {}
+};
+
+inline std::string str_concat_parts(std::initializer_list<_StrPart> parts) {
+    std::size_t n = 0;
+    for (const auto& p : parts) n += p.ptr ? p.len : p.owned.size();
+    std::string out;
+    out.reserve(n);
+    for (const auto& p : parts) {
+        if (p.ptr) out.append(p.ptr, p.len);
+        else out.append(p.owned);
+    }
+    return out;
+}
+
 template <typename... Args>
 inline std::string str_concat(const Args&... args) {
     std::string out;
@@ -2532,6 +2556,12 @@ auto opt_chain(const std::optional<T>& opt, F&& fn) {
 }
 
 template <typename F>
+inline Any opt_chain(const Any&, F&&) { return Any{}; }
+
+template <typename F>
+inline std::optional<Any> opt_chain(const std::optional<Any>&, F&&) { return std::nullopt; }
+
+template <typename F>
 auto opt_chain(void* p, F&& fn) {
     if constexpr (requires { fn(p); }) {
         using Raw = std::decay_t<decltype(fn(p))>;
@@ -2543,10 +2573,7 @@ auto opt_chain(void* p, F&& fn) {
             return p ? std::optional<Raw>(fn(p)) : std::optional<Raw>(std::nullopt);
         }
     } else {
-        using Raw = std::decay_t<decltype(fn(std::declval<Any&>()))>;
-        if constexpr (std::is_void_v<Raw>) return;
-        else if constexpr (requires(Raw r) { r.has_value(); *r; }) return Raw(std::nullopt);
-        else return std::optional<Raw>(std::nullopt);
+        return Any{};
     }
 }
 
@@ -6503,7 +6530,8 @@ inline auto remove_first(const C& c) {
 }
 template <typename C, typename N>
 inline void remove_first(C& c, N n) {
-    if constexpr (std::is_integral_v<std::decay_t<N>>) {
+    if constexpr (std::is_const_v<C>) { (void)c; (void)n; return; }
+    else if constexpr (std::is_integral_v<std::decay_t<N>>) {
         std::size_t k = n > 0 ? static_cast<std::size_t>(n) : 0;
         if constexpr (std::is_same_v<std::decay_t<C>, std::string>) {
             if (k >= c.size()) c.clear();
