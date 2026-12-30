@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <chrono>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -1119,6 +1120,45 @@ struct Transpiler {
                 }
             }
         };
+        auto diff_map_g = [](const std::unordered_map<std::string, std::string>& cur,
+                             const std::unordered_map<std::string, std::string>& base,
+                             const std::unordered_map<std::string, std::string>* glob,
+                             std::unordered_map<std::string, std::string>& out) {
+            for (const auto& [k, v] : cur) {
+                auto it = base.find(k);
+                if (it != base.end() && it->second == v) continue;
+                if (glob) {
+                    auto git = glob->find(k);
+                    if (git != glob->end() && git->second == v) continue;
+                }
+                out.emplace(k, v);
+            }
+        };
+        auto diff_map2_g = [](const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& cur,
+                              const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& base,
+                              const std::unordered_map<std::string, std::unordered_map<std::string, std::string>>* glob,
+                              std::unordered_map<std::string, std::unordered_map<std::string, std::string>>& out) {
+            for (const auto& [k1, m] : cur) {
+                auto bit = base.find(k1);
+                const std::unordered_map<std::string, std::string>* gm = nullptr;
+                if (glob) {
+                    auto git = glob->find(k1);
+                    if (git != glob->end()) gm = &git->second;
+                }
+                if (bit == base.end() && !gm) { out.emplace(k1, m); continue; }
+                for (const auto& [k2, v] : m) {
+                    if (bit != base.end()) {
+                        auto it2 = bit->second.find(k2);
+                        if (it2 != bit->second.end() && it2->second == v) continue;
+                    }
+                    if (gm) {
+                        auto it2 = gm->find(k2);
+                        if (it2 != gm->end() && it2->second == v) continue;
+                    }
+                    out[k1][k2] = v;
+                }
+            }
+        };
         diff_set(emitted_fw_headers, b.emitted_fw_headers, d.emitted_fw_headers);
         for (const auto& fw : required_frameworks) {
             if (!b.required_fw_set.contains(fw)) {
@@ -1134,9 +1174,9 @@ struct Transpiler {
             auto it = b.selector_param_types.find(k);
             if (it == b.selector_param_types.end() || it->second != v) d.selector_param_types.emplace(k, v);
         }
-        diff_map2(class_selector_ret, b.class_selector_ret, d.class_selector_ret);
-        diff_map2(class_selector_ret_class, b.class_selector_ret_class, d.class_selector_ret_class);
-        diff_map2(class_selector_ret_elem, b.class_selector_ret_elem, d.class_selector_ret_elem);
+        diff_map2_g(class_selector_ret, b.class_selector_ret, sdk_class_selectors_ptr, d.class_selector_ret);
+        diff_map2_g(class_selector_ret_class, b.class_selector_ret_class, sdk_class_ret_class_ptr, d.class_selector_ret_class);
+        diff_map2_g(class_selector_ret_elem, b.class_selector_ret_elem, project_class_ret_elem_ptr, d.class_selector_ret_elem);
         diff_set(void_ret_funcs, b.void_ret_funcs, d.void_ret_funcs);
         diff_set(objc_ret_funcs, b.objc_ret_funcs, d.objc_ret_funcs);
         diff_map(struct_objc_fields, b.struct_objc_fields, d.struct_objc_fields);
@@ -8279,6 +8319,9 @@ int main(int argc, char** argv) {
                 for (auto& th : hpool) th.join();
             }
         }
+        const auto _oc_t0 = std::chrono::steady_clock::now();
+        auto _oc_s = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - _oc_t0).count(); };
+        const bool _oc_tm = (std::getenv("STLC_OC_TIME") != nullptr);
         std::unordered_map<std::string, std::string> header_cache;
         std::unordered_map<std::string, std::vector<Token>> header_tok_cache;
         header_cache.reserve(hdr_paths.size());
@@ -8389,6 +8432,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (_oc_tm) std::fprintf(stderr, "[oc_t] pass1+pass2: %.3fs\n", _oc_s());
         std::string prefix_prepend;
         for (const auto& ph : prefix_headers) {
             prefix_prepend += "#import \"" + ph + "\"\n";
@@ -8462,6 +8506,7 @@ int main(int argc, char** argv) {
         memo_table.pch_include = shared_pch_header;
         memo_table.pch_inline = shared_pch_inline;
 
+        if (_oc_tm) std::fprintf(stderr, "[oc_t] pch: %.3fs\n", _oc_s());
         std::atomic<std::size_t> next{0};
         std::atomic<int> ok_cnt{0};
         std::atomic<int> err_cnt{0};
@@ -8538,8 +8583,10 @@ int main(int argc, char** argv) {
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < nt; ++t) pool.emplace_back(worker);
         for (auto& th : pool) th.join();
+        if (_oc_tm) std::fprintf(stderr, "[oc_t] workers(%zu): %.3fs (memo_entries=%zu)\n", files.size(), _oc_s(), memo_table.entries.size());
         std::printf("objc2ftlc batch: %d/%zu transpiled (%d errors)\n", ok_cnt.load(), files.size(), err_cnt.load());
-        return err_cnt.load() == 0 ? 0 : 1;
+        std::fflush(nullptr);
+        ::_exit(err_cnt.load() == 0 ? 0 : 1);
     }
 
     if (inputs.empty()) {

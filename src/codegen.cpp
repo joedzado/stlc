@@ -9,6 +9,10 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <chrono>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace swift2ftlc {
@@ -73,122 +77,36 @@ std::string sanitize_ident(const std::string& s) {
     if (s[0] == '~') return "op_match";
     if (s[0] == '.') return "op_range";
     if (s[0] == '$') return "_" + s.substr(1);
-    // Sanitize custom Swift operator identifiers (e.g. `||=`, `&&=`, `??=`, `=~`) into valid C++ identifiers
-    {
-        bool has_non_id = false;
-        for (unsigned char ch : s) {
-            if (!std::isalnum(ch) && ch != '_') { has_non_id = true; break; }
-        }
-        if (has_non_id) {
+    for (unsigned char ch : s) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')) {
             std::string op_id = "_op";
-            for (unsigned char ch : s) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "_%02x", static_cast<unsigned>(ch));
-                op_id += buf;
+            op_id.reserve(3 + s.size() * 3);
+            static constexpr char hex[] = "0123456789abcdef";
+            for (unsigned char c : s) {
+                op_id.push_back('_');
+                op_id.push_back(hex[c >> 4]);
+                op_id.push_back(hex[c & 0xf]);
             }
             return op_id;
         }
     }
-    if (s == "case") return "case_";
-    if (s == "switch") return "switch_";
-    if (s == "char") return "char_";
-    if (s == "short") return "short_";
-    if (s == "long") return "long_";
-    if (s == "int") return "int_";
-    if (s == "float") return "float_";
-    if (s == "double") return "double_";
-    if (s == "bool") return "bool_";
-    if (s == "void") return "void_";
-    if (s == "const") return "const_";
-    if (s == "static") return "static_";
-    if (s == "private") return "private_";
-    if (s == "public") return "public_";
-    if (s == "protected") return "protected_";
-    if (s == "default") return "default_";
-    if (s == "operator") return "operator_";
-    if (s == "template") return "template_";
-    if (s == "typename") return "typename_";
-    if (s == "class") return "class_";
-    if (s == "struct") return "struct_";
-    if (s == "enum") return "enum_";
-    if (s == "true") return "true_";
-    if (s == "false") return "false_";
-    if (s == "virtual") return "virtual_";
-    if (s == "explicit") return "explicit_";
-    if (s == "friend") return "friend_";
-    if (s == "mutable") return "mutable_";
-    if (s == "inline") return "inline_";
-    if (s == "extern") return "extern_";
-    if (s == "signed") return "signed_";
-    if (s == "unsigned") return "unsigned_";
-    if (s == "namespace") return "namespace_";
-    if (s == "delete") return "delete_";
-    if (s == "new") return "new_";
-    if (s == "register") return "register_";
-    if (s == "virtual") return "virtual_";
-    if (s == "explicit") return "explicit_";
-    if (s == "friend") return "friend_";
-    if (s == "mutable") return "mutable_";
-    if (s == "auto") return "auto_";
-    if (s == "union") return "union_";
-    if (s == "and") return "and_";
-    if (s == "or") return "or_";
-    if (s == "not") return "not_";
-    if (s == "xor") return "xor_";
-    if (s == "bitand") return "bitand_";
-    if (s == "bitor") return "bitor_";
-    if (s == "compl") return "compl_";
-    if (s == "and_eq") return "and_eq_";
-    if (s == "or_eq") return "or_eq_";
-    if (s == "not_eq") return "not_eq_";
-    if (s == "xor_eq") return "xor_eq_";
-    if (s == "requires") return "requires_";
-    if (s == "concept") return "concept_";
-    if (s == "co_await") return "co_await_";
-    if (s == "co_return") return "co_return_";
-    if (s == "co_yield") return "co_yield_";
-    if (s == "consteval") return "consteval_";
-    if (s == "constexpr") return "constexpr_";
-    if (s == "constinit") return "constinit_";
-    if (s == "noexcept") return "noexcept_";
-    if (s == "nullptr") return "nullptr_";
-    if (s == "typeid") return "typeid_";
-    if (s == "alignas") return "alignas_";
-    if (s == "alignof") return "alignof_";
-    if (s == "decltype") return "decltype_";
-    if (s == "thread_local") return "thread_local_";
-    if (s == "asm") return "asm_";
-    if (s == "export") return "export_";
-    if (s == "volatile") return "volatile_";
-    if (s == "try") return "try_";
-    if (s == "catch") return "catch_";
-    if (s == "throw") return "throw_";
-    if (s == "this") return "this_";
-    if (s == "return") return "return_";
-    if (s == "if") return "if_";
-    if (s == "else") return "else_";
-    if (s == "for") return "for_";
-    if (s == "while") return "while_";
-    if (s == "do") return "do_";
-    if (s == "break") return "break_";
-    if (s == "continue") return "continue_";
-    if (s == "goto") return "goto_";
-    if (s == "sizeof") return "sizeof_";
-    if (s == "typedef") return "typedef_";
-    if (s == "using") return "using_";
-    if (s == "assert") return "assert_";
-    if (s == "errno") return "errno_";
-    if (s == "stdin") return "stdin_";
-    if (s == "stdout") return "stdout_";
-    if (s == "stderr") return "stderr_";
-    if (s == "MIN") return "MIN_";
-    if (s == "MAX") return "MAX_";
-    if (s == "ABS") return "ABS_";
-    if (s == "YES") return "YES_";
-    if (s == "NO") return "NO_";
-    if (s == "nil") return "nil_";
-    if (s == "NULL") return "NULL_";
-    if (s == "EOF") return "EOF_";
+    if (s.size() < 2 || s.size() > 12) return s;
+    const char c0 = s[0];
+    if (!((c0 >= 'a' && c0 <= 'z') || c0 == 'M' || c0 == 'A' || c0 == 'Y' || c0 == 'N' || c0 == 'E')) return s;
+    static const std::unordered_set<std::string_view> kReserved = {
+        "case", "switch", "char", "short", "long", "int", "float", "double", "bool", "void",
+        "const", "static", "private", "public", "protected", "default", "operator", "template",
+        "typename", "class", "struct", "enum", "true", "false", "virtual", "explicit", "friend",
+        "mutable", "inline", "extern", "signed", "unsigned", "namespace", "delete", "new",
+        "register", "auto", "union", "and", "or", "not", "xor", "bitand", "bitor", "compl",
+        "and_eq", "or_eq", "not_eq", "xor_eq", "requires", "concept", "co_await", "co_return",
+        "co_yield", "consteval", "constexpr", "constinit", "noexcept", "nullptr", "typeid",
+        "alignas", "alignof", "decltype", "thread_local", "asm", "export", "volatile", "try",
+        "catch", "throw", "this", "return", "if", "else", "for", "while", "do", "break",
+        "continue", "goto", "sizeof", "typedef", "using", "assert", "errno", "stdin", "stdout",
+        "stderr", "MIN", "MAX", "ABS", "YES", "NO", "nil", "NULL", "EOF"
+    };
+    if (kReserved.contains(s)) return s + "_";
     return s;
 }
 
@@ -351,6 +269,7 @@ struct Codegen {
     std::unordered_map<std::string, std::unordered_map<std::string, std::unordered_set<std::size_t>>> type_emitted_method_arities;
     std::unordered_map<std::string, std::unordered_set<std::string>> type_emitted_any_member;
     std::unordered_set<std::string, SvHash, std::equal_to<>> used_proxy_idents;
+    std::unordered_set<std::string, SvHash, std::equal_to<>> used_assigned_props;
     std::unordered_set<std::string> used_proxy_classes;
     std::unordered_map<std::string, std::string> first_field_type_by_name;
     std::unordered_map<std::string, std::string> first_defined_field_type_by_name;
@@ -388,11 +307,36 @@ struct Codegen {
         }
     }
     bool in_unit_body = false;
+    bool defer_unit_bodies_mode = true;
+    struct DeferredUnitBody {
+        std::size_t file_idx = 0;
+        std::string header;
+        const std::vector<StmtPtr>* body = nullptr;
+        bool implicit_ret = false;
+        bool is_static = false;
+        bool is_init = false;
+        std::string current_type;
+        std::string current_super;
+        std::string current_ret_type;
+        std::vector<std::string> current_type_stack;
+        std::vector<std::string> super_type_stack;
+        std::unordered_map<std::string, std::string> local_var_types;
+        std::unordered_set<std::string> current_param_names;
+        std::unordered_set<std::string> local_ref_vars;
+        std::shared_ptr<const std::unordered_set<std::string>> shared_ptr_fields;
+    };
+    std::shared_ptr<const std::unordered_set<std::string>> current_shared_ptr_fields;
+    std::vector<DeferredUnitBody> deferred_unit_bodies;
     std::map<std::string, std::pair<std::string, std::string>> mem_get_helpers;
     std::map<std::string, std::pair<std::string, std::string>> mem_get_ext_helpers;
     std::set<std::string> mem_set_helpers;
     std::set<std::string> mem_set0_helpers;
     std::map<std::string, std::string> mem_call_helpers;
+    std::set<std::string> mem_mcall_helpers;
+    std::map<std::string, std::string> mem_get2_helpers;
+    std::set<std::string> mem_ce_helpers;
+    std::set<std::string> mem_sp_helpers;
+    std::set<std::string> mem_oc_helpers;
     std::unordered_map<std::string, const MergedType*> all_types_map;
     std::unordered_map<const Decl*, const std::vector<std::pair<std::string, TypeRefPtr>>*> member_where_eq;
     std::unordered_map<std::string, std::string> c_func_objc_ret_map;
@@ -439,8 +383,10 @@ struct Codegen {
     std::unordered_set<std::string> c_global_int_enums_set;
     std::unordered_set<std::string> c_defined_macros_set;
     std::unordered_map<std::string, const ObjCInterface*> objc_iface_map;
+    std::unordered_map<const ObjCInterface*, std::unordered_map<std::string, std::vector<std::string>>> objc_iface_bsk_cache;
     std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> objc_c_enum_members;
     std::unordered_set<std::string> shared_ptr_field_names;
+    std::size_t sreg_seq = 0;
     std::unordered_set<std::string> leading_dot_names;
 
     std::string current_type;
@@ -1772,6 +1718,7 @@ struct Codegen {
                                     return et + "::_static_" + sm;
                                 }
                                 if (computed_props.contains({et_base, e->text}) || computed_props.contains({et_short, e->text})) {
+                                    if (in_unit_body) { mem_sp_helpers.insert(sm); return "_ftlc_mem::_sp_" + sm + "<" + et + ">()"; }
                                     return "([&]() -> decltype(auto) { if constexpr (requires { " + et + "::" + sm + "(); }) return " + et + "::" + sm + "(); else return (" + et + "::" + sm + "); })()";
                                 }
                                 return et + "::" + sm;
@@ -1890,6 +1837,10 @@ struct Codegen {
                 if (!is_callee && has_opt_chain(has_opt_chain, e->lhs.get())) {
                     const std::string sm = sanitize_ident(e->text);
                     const Expr* base = (e->lhs->kind == Expr::Kind::OptionalChain) ? e->lhs->lhs.get() : e->lhs.get();
+                    if (in_unit_body) {
+                        mem_oc_helpers.insert(sm);
+                        return "_ftlc_mem::_oc_" + sm + "(" + lower_expr(base) + ")";
+                    }
                     return "swiftrt::opt_chain(" + lower_expr(base) +
                            ", [&](const auto& _v) { if constexpr (requires { _v." + sm +
                            "(); }) return _v." + sm + "(); else if constexpr (requires { _v." + sm +
@@ -2065,6 +2016,7 @@ struct Codegen {
                                 return xit->second + "::" + sm + "()";
                             }
                             if (!is_callee && ext_instance_props.contains(e->text)) {
+                                if (in_unit_body) { mem_sp_helpers.insert(sm); return "_ftlc_mem::_sp_" + sm + "<" + xit->second + ">()"; }
                                 return "([&]() -> decltype(auto) { if constexpr (requires { " + xit->second + "::" + sm + "(); }) return " + xit->second + "::" + sm + "(); else return (" + xit->second + "::" + sm + "); })()";
                             }
                             return xit->second + "::" + sm;
@@ -2125,10 +2077,16 @@ struct Codegen {
                         if (computed_props.contains({lhs_tn, e->text})) return qbase + "::_static_" + sm + "()";
                         return qbase + "::_static_" + sm;
                     }
+                    if (!is_callee && !lhs_tn.empty() && objc_proxy_types.contains(lhs_tn) &&
+                        static_method_ret_types.contains({lhs_tn, e->text})) {
+                        return qbase + "::" + sm + "()";
+                    }
                     if (!is_callee && !lhs_tn.empty() && (computed_props.contains({lhs_tn, e->text}) || static_computed_prop_names.contains(e->text))) {
+                        if (in_unit_body) { mem_sp_helpers.insert(sm); return "_ftlc_mem::_sp_" + sm + "<" + qbase + ">()"; }
                         return "([&]() -> decltype(auto) { if constexpr (requires { " + qbase + "::" + sm + "(); }) return " + qbase + "::" + sm + "(); else return (" + qbase + "::" + sm + "); })()";
                     }
                     if (!is_callee && !opts.swift_c_decls_include.empty() && objc_prop_names.contains(e->text)) {
+                        if (in_unit_body) { mem_sp_helpers.insert(sm); return "_ftlc_mem::_sp_" + sm + "<" + qbase + ">()"; }
                         return "([&]() -> decltype(auto) { if constexpr (requires { " + qbase + "::" + sm + "(); }) return " + qbase + "::" + sm + "(); else return (" + qbase + "::" + sm + "); })()";
                     }
                     return qbase + "::" + sm;
@@ -2283,7 +2241,7 @@ struct Codegen {
                 }
                 if (!is_callee && base_may_be_ptr && !opts.swift_c_decls_include.empty()) {
                     const std::string sm = sanitize_ident(e->text);
-                    return "([&](auto&& _r) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any>) { return swiftrt::Any{}; } else { if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } } })(" + emit_recv() + ")";
+                    return "([&](auto&& _r) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*>) { return swiftrt::Any{}; } else { if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } } })(" + emit_recv() + ")";
                 }
                 if (!is_callee && !opts.swift_c_decls_include.empty() && e->lhs && e->lhs->kind == Expr::Kind::Ident) {
                     std::string rty;
@@ -2354,12 +2312,17 @@ struct Codegen {
                                "; }) { return [_o = _r](auto&&... _a) -> decltype(auto) { return _o." + sm +
                                "(std::forward<decltype(_a)>(_a)...); }; }")
                             : "";
+                        if (in_unit_body) {
+                            mem_get2_helpers.try_emplace(sm, mref);
+                            return "_ftlc_mem::_g2_" + sm + "(" + emit_recv() + ")";
+                        }
                         return "([&](auto&& _r) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*>) { return swiftrt::Any{}; } else if constexpr (requires { _r." +
                                sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } else if constexpr (requires { _r." +
                                sm + "(); }) { return _r." + sm + "(); } else if constexpr (requires { _r.has_value(); _r->" +
                                sm + "(); }) { return _r.has_value() ? std::optional(_r->" + sm + "()) : std::nullopt; } else if constexpr (requires { _r.has_value(); _r->" +
                                sm + "; }) { return _r.has_value() ? std::optional(_r->" + sm + ") : std::nullopt; } else if constexpr (requires { _r->" +
-                               sm + "(); }) { return _r->" + sm + "(); } else if constexpr (requires { &_r." +
+                               sm + "(); }) { return _r->" + sm + "(); } else if constexpr (requires { _r->" +
+                               sm + "; }) { return (_r->" + sm + "); } else if constexpr (requires { &_r." +
                                sm + "; }) { return (_r." + sm + "); } else if constexpr (requires { _r." +
                                sm + "; }) { return auto(_r." + sm + "); } else if constexpr (requires { _ftlc_ext::" +
                                sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); }" + mref + " else { return auto(_r." + sm + "); } })(" + emit_recv() + ")";
@@ -2416,7 +2379,7 @@ struct Codegen {
                 }
         std::string lhs_sub = lower_expr(e->lhs.get());
                 if (e->args.size() == 1 && !opts.swift_c_decls_include.empty() &&
-                    lhs_sub.starts_with("swiftrt::opt_chain(")) {
+                    (lhs_sub.starts_with("swiftrt::opt_chain(") || lhs_sub.starts_with("_ftlc_mem::_oc_"))) {
                     return "swiftrt::opt_subscript(" + lhs_sub + ", " + lower_expr(e->args[0].value.get()) + ")";
                 }
         std::string s = lhs_sub + "[";
@@ -4311,10 +4274,16 @@ struct Codegen {
                         (base->kind == Expr::Kind::Member && shared_ptr_field_names.contains(base->text))) {
                         r = "swiftrt::deref_if_ptr(" + r + ")";
                     }
-                    std::string call = "([&](auto&& _r, auto&&... _a) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any>) { return swiftrt::Any(); } else if constexpr (requires { _r." + sm +
-                                       "(_a...); }) { return _r." + sm + "(_a...); } else if constexpr (requires { _r->" + sm +
-                                       "(_a...); }) { return _r->" + sm + "(_a...); } else if constexpr (requires { _ftlc_ext::" + sm +
-                                       "(_r, _a...); }) { return _ftlc_ext::" + sm + "(_r, _a...); } else if constexpr (requires { _ftlc_ext::" + sm + "(const_cast<std::decay_t<decltype(_r)>&>(_r), _a...); }) { return _ftlc_ext::" + sm + "(const_cast<std::decay_t<decltype(_r)>&>(_r), _a...); } else { return swiftrt::Any(); } })(" + r;
+                    if (in_unit_body) {
+                        mem_ce_helpers.insert(sm);
+                        std::string call = "_ftlc_mem::_ce_" + sm + "(" + r;
+                        for (const auto& as : largs) call += ", " + as;
+                        return call + ")";
+                    }
+                    std::string call = "([&](auto&& _r, auto&&... _a) -> decltype(auto) { using _D = std::decay_t<decltype(_r)>; if constexpr (std::is_same_v<_D, swiftrt::Any>) { return swiftrt::Any(); } else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { if constexpr (requires { _r->" + sm +
+                                       "(_a...); }) { return _r->" + sm + "(_a...); } else if constexpr (requires { _ftlc_ext::" + sm + "(_r, _a...); }) { return _ftlc_ext::" + sm + "(_r, _a...); } else { return swiftrt::Any(); } } else if constexpr (requires { _r." + sm +
+                                       "(_a...); }) { return _r." + sm + "(_a...); } else if constexpr (requires { _ftlc_ext::" + sm +
+                                       "(_r, _a...); }) { return _ftlc_ext::" + sm + "(_r, _a...); } else if constexpr (requires { _ftlc_ext::" + sm + "(const_cast<_D&>(_r), _a...); }) { return _ftlc_ext::" + sm + "(const_cast<_D&>(_r), _a...); } else { return swiftrt::Any(); } })(" + r;
                     for (const auto& as : largs) call += ", " + as;
                     return call + ")";
                 }
@@ -5473,18 +5442,38 @@ struct Codegen {
                         if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '_') { ok_meth = false; break; }
                     }
                     bool known_concrete = false;
-                    if (e->lhs->lhs->kind == Expr::Kind::Ident) {
-                        if (auto lit = local_var_types.find(e->lhs->lhs->text); lit != local_var_types.end() &&
-                            !lit->second.empty() && lit->second != "auto" && lit->second != "swiftrt::Any" &&
-                            lit->second != "void*" && !lit->second.starts_with("swiftrt::Ref<")) {
-                            known_concrete = true;
+                    bool known_ref = false;
+                    auto classify_ty = [&](const std::string& t) {
+                        if (t.empty() || t == "auto" || t == "swiftrt::Any" || t == "void*" ||
+                            t == "::ftlc_bridge::ObjCObject" || t.ends_with("*")) return;
+                        if (t.starts_with("swiftrt::Ref<")) known_ref = true;
+                        else known_concrete = true;
+                    };
+                    if (recv_part == "(*this)" || e->lhs->lhs->kind == Expr::Kind::StringLit ||
+                        e->lhs->lhs->kind == Expr::Kind::ArrayLit || e->lhs->lhs->kind == Expr::Kind::DictLit) {
+                        known_concrete = true;
+                    } else if (e->lhs->lhs->kind == Expr::Kind::Ident) {
+                        if (auto lit = local_var_types.find(e->lhs->lhs->text); lit != local_var_types.end()) {
+                            classify_ty(lit->second);
                         } else if (!current_type.empty()) {
-                            if (auto fit = field_types.find({current_type, e->lhs->lhs->text}); fit != field_types.end() &&
-                                !fit->second.empty() && fit->second != "auto" && fit->second != "swiftrt::Any" &&
-                                fit->second != "void*" && !fit->second.starts_with("swiftrt::Ref<")) {
-                                known_concrete = true;
+                            if (auto fit = field_types.find({current_type, e->lhs->lhs->text}); fit != field_types.end()) {
+                                classify_ty(fit->second);
                             }
                         }
+                    } else if (e->lhs->lhs->kind == Expr::Kind::Member && !current_type.empty() &&
+                               e->lhs->lhs->lhs && e->lhs->lhs->lhs->kind == Expr::Kind::Ident &&
+                               e->lhs->lhs->lhs->text == "self") {
+                        if (auto fit = field_types.find({current_type, e->lhs->lhs->text}); fit != field_types.end()) {
+                            classify_ty(fit->second);
+                        }
+                    } else if (e->lhs->lhs->kind == Expr::Kind::Call && e->lhs->lhs->lhs &&
+                               e->lhs->lhs->lhs->kind == Expr::Kind::Ident &&
+                               (objc_proxy_types.contains(e->lhs->lhs->lhs->text) ||
+                                (defined_types.contains(e->lhs->lhs->lhs->text) && !class_types.contains(e->lhs->lhs->lhs->text)))) {
+                        known_concrete = true;
+                    }
+                    if (ok_meth && known_ref) {
+                        return recv_part + "->" + meth_part + "(" + arg_body + ")";
                     }
                     if (ok_meth && !known_concrete) {
                         bool has_bare_brace = false;
@@ -5510,8 +5499,12 @@ struct Codegen {
                         }
                         if (!has_bare_brace) {
                             const std::string call_args = arg_body.empty() ? recv_part : (recv_part + ", " + arg_body);
-                            return "([](auto&& _r, auto&&... _a) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*> || std::is_same_v<std::decay_t<decltype(_r)>, ::ftlc_bridge::ObjCObject>) { return swiftrt::Any{}; } else if constexpr (requires { _r->" +
-                                   meth_part + "(std::forward<decltype(_a)>(_a)...); }) { return _r->" + meth_part + "(std::forward<decltype(_a)>(_a)...); } else { return _r." + meth_part + "(std::forward<decltype(_a)>(_a)...); } })(" + call_args + ")";
+                            if (in_unit_body) {
+                                mem_mcall_helpers.insert(meth_part);
+                                return "_ftlc_mem::_mc_" + meth_part + "(" + call_args + ")";
+                            }
+                            return "([](auto&& _r, auto&&... _a) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*> || std::is_same_v<std::decay_t<decltype(_r)>, ::ftlc_bridge::ObjCObject>) { return swiftrt::Any{}; } else if constexpr (std::is_pointer_v<std::decay_t<decltype(_r)>> || swiftrt::is_ref_v<std::decay_t<decltype(_r)>>) { return _r->" +
+                                   meth_part + "(std::forward<decltype(_a)>(_a)...); } else { return _r." + meth_part + "(std::forward<decltype(_a)>(_a)...); } })(" + call_args + ")";
                         }
                         const std::string cap = (!current_type.empty() && !in_static_member) ? "[&, this]" : "[&]";
                         return "(" + cap + "(auto&& _r) -> decltype(auto) { if constexpr (std::is_same_v<std::decay_t<decltype(_r)>, swiftrt::Any> || std::is_same_v<std::decay_t<decltype(_r)>, void*>) { return swiftrt::Any{}; } else if constexpr (std::is_pointer_v<std::decay_t<decltype(_r)>> || swiftrt::is_ref_v<std::decay_t<decltype(_r)>>) { return _r->" +
@@ -7703,8 +7696,10 @@ struct Codegen {
                             if (!emitted_method_sigs.insert(prop_sig).second) continue;
                             computed_props.insert({struct_name, b.name});
                         }
+                        const bool emit_prop_unit = split_units && !struct_name.empty() &&
+                                                    !any_enclosing_generic(struct_name) && ret != "auto";
                         bool refs_tv = false;
-                        if (!struct_name.empty() && !generic_types.contains(struct_name) && current_type_stack.size() <= 1 && ret != "auto") {
+                        if (!emit_prop_unit && !struct_name.empty() && !generic_types.contains(struct_name) && current_type_stack.size() <= 1 && ret != "auto") {
                             auto check_ex = [&](const Expr* ex, auto& self) -> void {
                                 if (!ex || refs_tv) return;
                                 if (ex->kind == Expr::Kind::Ident && top_var_names.contains(ex->text)) { refs_tv = true; return; }
@@ -7720,8 +7715,6 @@ struct Codegen {
                             };
                             for (const auto& st : b.getter_body) check_st(st.get(), check_st);
                         }
-                        const bool emit_prop_unit = split_units && !struct_name.empty() &&
-                                                    !any_enclosing_generic(struct_name) && ret != "auto";
                         if (refs_tv || emit_prop_unit) {
                             const std::string fq_s = qualified_current_struct(struct_name);
                             const std::string prop_cpp_n = (d->is_static && static_field_collisions.contains({current_type, b.name}))
@@ -7735,6 +7728,25 @@ struct Codegen {
                             if (b.has_setter && !d->is_static && !opts.swift_c_decls_include.empty()) {
                                 indent();
                                 out += "template <typename _SwV> void set_" + sanitize_ident(b.name) + "(const _SwV&) const {}\n";
+                            }
+                            if (emit_prop_unit && defer_unit_bodies_mode) {
+                                DeferredUnitBody db;
+                                db.file_idx = file_idx_of(d);
+                                db.header = "auto " + fq_s + "::" + prop_cpp_n + "()" + (!d->is_static ? " const" : "") + " -> " + ret + " {\n";
+                                db.body = &b.getter_body;
+                                db.implicit_ret = (ret != "void");
+                                db.is_static = d->is_static;
+                                db.is_init = false;
+                                db.current_type = current_type;
+                                db.current_super = current_super;
+                                db.current_ret_type = (ret == "auto" || ret == "void") ? "" : ret;
+                                db.current_type_stack = current_type_stack;
+                                db.super_type_stack = super_type_stack;
+                                if (!current_shared_ptr_fields && !shared_ptr_field_names.empty())
+                            current_shared_ptr_fields = std::make_shared<std::unordered_set<std::string>>(shared_ptr_field_names);
+                        db.shared_ptr_fields = current_shared_ptr_fields;
+                                deferred_unit_bodies.push_back(std::move(db));
+                                continue;
                             }
                             std::string saved_out;
                             saved_out.swap(out);
@@ -7762,11 +7774,8 @@ struct Codegen {
                             in_static_member = prev_static;
                             --indent_level;
                             out += "}\n\n";
-                            if (emit_prop_unit) {
-                                unit_bodies[file_idx_of(d)] += out;
-                            } else {
-                                out_of_line_statics.push_back(std::move(out));
-                            }
+                            if (emit_prop_unit) unit_bodies[file_idx_of(d)] += out;
+                            else out_of_line_statics.push_back(std::move(out));
                             out.swap(saved_out);
                             indent_level = saved_indent;
                             continue;
@@ -7993,7 +8002,6 @@ struct Codegen {
                                 if (b.init->kind == Expr::Kind::Try || b.init->kind == Expr::Kind::Call) {
                                     rhs = "swiftrt::static_eval<decltype(" + fq_decl + "::" + sv_name + ")>([&]() { return " + rhs + "; })";
                                 }
-                                static std::size_t sreg_seq = 0;
                                 def = "decltype(" + fq_decl + "::" + sv_name + ") " + fq_s + "::" + sv_name + "{};\n"
                                       "int " + fq_s + "::__ftlc_sinit_" + sv_name + "() { try { auto _v = [&]() -> decltype(" + fq_decl + "::" + sv_name + ") { return " + rhs + "; }(); " + sv_name + " = std::move(_v); } catch (...) {} return 1; }\n"
                                       "static const int __ftlc_sreg_" + std::to_string(++sreg_seq) + " = " + fq_s + "::__ftlc_sinit_" + sv_name + "();\n";
@@ -8398,7 +8406,9 @@ struct Codegen {
                         ty = "swiftrt::Ref<" + inner_ty + ">";
                         became_shared_ptr = true;
                     }
-                    if (became_shared_ptr || ty.starts_with("swiftrt::Ref<")) shared_ptr_field_names.insert(b.name);
+                    if (became_shared_ptr || ty.starts_with("swiftrt::Ref<")) {
+                        if (shared_ptr_field_names.insert(b.name).second) current_shared_ptr_fields.reset();
+                    }
                     if (ty == "Set") ty = "swiftrt::Set<>";
                     else if (ty == "Mutex" && !defined_types.contains("Mutex")) ty = "swiftrt::Mutex<>";
                     else if (generic_types.contains(ty)) ty += "<>";
@@ -8591,8 +8601,10 @@ struct Codegen {
                 if (init_emits_zero_arg) current_type_emitted_zero_arg_init = true;
                 if (single_auto_init) out += "explicit ";
                 out += struct_name + "(" + init_params_out;
+                const bool emit_init_unit = split_units && !has_fn_param && !any_enclosing_generic(struct_name) &&
+                                            d->generic_params.empty() && !init_sig_no_def.contains("auto ");
                 bool init_refs_tv = false;
-                if (!has_fn_param && !generic_types.contains(struct_name) && d->generic_params.empty() && current_type_stack.size() <= 1 &&
+                if (!emit_init_unit && !has_fn_param && !generic_types.contains(struct_name) && d->generic_params.empty() && current_type_stack.size() <= 1 &&
                     !init_sig_no_def.contains("auto ")) {
                     auto check_ex = [&](const Expr* ex, auto& self) -> void {
                         if (!ex || init_refs_tv) return;
@@ -8610,11 +8622,31 @@ struct Codegen {
                     };
                     for (const auto& st : d->body) check_st(st.get(), check_st);
                 }
-                const bool emit_init_unit = split_units && !has_fn_param && !any_enclosing_generic(struct_name) &&
-                                            d->generic_params.empty() && !init_sig_no_def.contains("auto ");
                 if (init_refs_tv || emit_init_unit) {
                     const std::string fq_s = qualified_current_struct(struct_name);
                     out += ");\n\n";
+                    if (emit_init_unit && defer_unit_bodies_mode) {
+                        DeferredUnitBody db;
+                        db.file_idx = file_idx_of(d);
+                        db.header = fq_s + "::" + struct_name + "(" + init_sig_no_def + ") {\n";
+                        db.body = &d->body;
+                        db.implicit_ret = false;
+                        db.is_static = false;
+                        db.is_init = true;
+                        db.current_type = current_type;
+                        db.current_super = current_super;
+                        db.current_ret_type = current_ret_type;
+                        db.current_type_stack = current_type_stack;
+                        db.super_type_stack = super_type_stack;
+                        db.local_var_types = local_var_types;
+                        db.current_param_names = current_param_names;
+                        db.local_ref_vars = local_ref_vars;
+                        if (!current_shared_ptr_fields && !shared_ptr_field_names.empty())
+                            current_shared_ptr_fields = std::make_shared<std::unordered_set<std::string>>(shared_ptr_field_names);
+                        db.shared_ptr_fields = current_shared_ptr_fields;
+                        deferred_unit_bodies.push_back(std::move(db));
+                        break;
+                    }
                     std::string saved_out;
                     saved_out.swap(out);
                     int saved_indent = indent_level;
@@ -8630,11 +8662,8 @@ struct Codegen {
                     in_init_body = prev_init;
                     --indent_level;
                     out += "}\n\n";
-                    if (emit_init_unit) {
-                        unit_bodies[file_idx_of(d)] += out;
-                    } else {
-                        out_of_line_statics.push_back(std::move(out));
-                    }
+                    if (emit_init_unit) unit_bodies[file_idx_of(d)] += out;
+                    else out_of_line_statics.push_back(std::move(out));
                     out.swap(saved_out);
                     indent_level = saved_indent;
                     break;
@@ -8752,10 +8781,15 @@ struct Codegen {
                 }
                 std::string emit_ret = ret;
                 if (emit_ret.contains("::")) {
-                    for (const auto& tn : defined_types) {
-                        if (tn != current_type && !nested_type_owner.contains(tn) && !emitted_types.contains(tn) && emit_ret.contains(tn + "::")) {
-                            emit_ret = "auto";
-                            break;
+                    for (std::size_t p = emit_ret.find("::"); p != std::string::npos; p = emit_ret.find("::", p + 2)) {
+                        std::size_t b = p;
+                        while (b > 0 && (std::isalnum(static_cast<unsigned char>(emit_ret[b - 1])) || emit_ret[b - 1] == '_')) --b;
+                        if (b < p) {
+                            std::string tn = emit_ret.substr(b, p - b);
+                            if (tn != current_type && defined_types.contains(tn) && !nested_type_owner.contains(tn) && !emitted_types.contains(tn)) {
+                                emit_ret = "auto";
+                                break;
+                            }
                         }
                     }
                 }
@@ -8945,39 +8979,63 @@ struct Codegen {
                 }
                 if (fn_refs_tv || emit_fn_unit) {
                     out += ";\n\n";
-                    std::string saved_out;
-                    saved_out.swap(out);
                     const std::string fq_s = qualified_current_struct(struct_name);
-                    int saved_indent = indent_level;
-                    indent_level = 0;
-                    if (is_bin_op && d->is_static && !struct_name.empty()) {
-                        out += (emit_fn_unit ? "" : "inline ") + emit_ret + " operator" + d->name + "(" + fn_sig_no_def + ")";
+                    if (emit_fn_unit && defer_unit_bodies_mode) {
+                        DeferredUnitBody db;
+                        db.file_idx = file_idx_of(d);
+                        if (is_bin_op && d->is_static && !struct_name.empty()) {
+                            db.header = emit_ret + " operator" + d->name + "(" + fn_sig_no_def + ") {\n";
+                        } else {
+                            db.header = "auto " + fq_s + "::" + fn_cpp_name + "(" + fn_sig_no_def + ")" +
+                                        ((!d->is_static && !d->is_mutating) ? " const" : "") + " -> " + emit_ret + " {\n";
+                        }
+                        db.body = &d->body;
+                        db.implicit_ret = (ret != "void");
+                        db.is_static = d->is_static;
+                        db.is_init = false;
+                        db.current_type = current_type;
+                        db.current_super = current_super;
+                        db.current_ret_type = ret;
+                        db.current_type_stack = current_type_stack;
+                        db.super_type_stack = super_type_stack;
+                        db.local_var_types = local_var_types;
+                        db.current_param_names = current_param_names;
+                        db.local_ref_vars = local_ref_vars;
+                        if (!current_shared_ptr_fields && !shared_ptr_field_names.empty())
+                            current_shared_ptr_fields = std::make_shared<std::unordered_set<std::string>>(shared_ptr_field_names);
+                        db.shared_ptr_fields = current_shared_ptr_fields;
+                        deferred_unit_bodies.push_back(std::move(db));
                     } else {
-                        out += (emit_fn_unit ? "" : "inline ") + std::string("auto ") + fq_s + "::" + fn_cpp_name + "(" + fn_sig_no_def + ")";
-                        if (!d->is_static && !d->is_mutating) out += " const";
-                        out += " -> " + emit_ret;
+                        std::string saved_out;
+                        saved_out.swap(out);
+                        int saved_indent = indent_level;
+                        indent_level = 0;
+                        if (is_bin_op && d->is_static && !struct_name.empty()) {
+                            out += (emit_fn_unit ? "" : "inline ") + emit_ret + " operator" + d->name + "(" + fn_sig_no_def + ")";
+                        } else {
+                            out += (emit_fn_unit ? "" : "inline ") + std::string("auto ") + fq_s + "::" + fn_cpp_name + "(" + fn_sig_no_def + ")";
+                            if (!d->is_static && !d->is_mutating) out += " const";
+                            out += " -> " + emit_ret;
+                        }
+                        out += " {\n";
+                        const std::string saved_ret = current_ret_type;
+                        current_ret_type = ret;
+                        ++indent_level;
+                        bool prev_static = in_static_member;
+                        bool prev_ub = in_unit_body;
+                        in_static_member = d->is_static;
+                        if (emit_fn_unit) in_unit_body = true;
+                        emit_stmt_list(d->body, ret != "void");
+                        in_unit_body = prev_ub;
+                        in_static_member = prev_static;
+                        --indent_level;
+                        current_ret_type = saved_ret;
+                        out += "}\n\n";
+                        if (emit_fn_unit) unit_bodies[file_idx_of(d)] += out;
+                        else out_of_line_statics.push_back(std::move(out));
+                        out.swap(saved_out);
+                        indent_level = saved_indent;
                     }
-                    out += " {\n";
-                    const std::string saved_ret = current_ret_type;
-                    current_ret_type = ret;
-                    ++indent_level;
-                    bool prev_static = in_static_member;
-                    bool prev_ub = in_unit_body;
-                    in_static_member = d->is_static;
-                    if (emit_fn_unit) in_unit_body = true;
-                    emit_stmt_list(d->body, ret != "void");
-                    in_unit_body = prev_ub;
-                    in_static_member = prev_static;
-                    --indent_level;
-                    current_ret_type = saved_ret;
-                    out += "}\n\n";
-                    if (emit_fn_unit) {
-                        unit_bodies[file_idx_of(d)] += out;
-                    } else {
-                        out_of_line_statics.push_back(std::move(out));
-                    }
-                    out.swap(saved_out);
-                    indent_level = saved_indent;
                     // Emit forwarding overload when non-trailing Swift parameters have default values (e.g. f(a, b = false, c))
                     // or when >= 2 trailing defaulted params allow skipping the first defaulted param by label (e.g. f(a, b = [], c = false) called as f(a, c: true)).
                     if (!is_bin_op && d->generic_params.empty() && !has_variadic && !(current_type.empty() && fwd_declared_free_fns.contains(d))) {
@@ -9719,7 +9777,7 @@ struct Codegen {
                 indent(); out += mt.name + "() = default;\n";
             }
             if (!pre_has_id_arg_init) {
-                indent(); out += "template <typename _SwId> requires std::is_same_v<std::decay_t<_SwId>, ::ftlc_objc::id> " + mt.name + "(_SwId r) : " + class_base + "(r) {}\n";
+                indent(); out += "template <_SwIdT _SwId> " + mt.name + "(_SwId r) : " + class_base + "(r) {}\n";
                 if (!mt.is_objc_proxy) {
                     indent(); out += "template <typename _SwO> requires (!std::is_same_v<std::decay_t<_SwO>, " + mt.name + "> && std::is_base_of_v<::ftlc_bridge::ObjCObject, std::decay_t<_SwO>>) explicit " + mt.name + "(const _SwO& _o) : " + class_base + "(_o.raw) {}\n";
                 }
@@ -9727,11 +9785,10 @@ struct Codegen {
             indent(); out += mt.name + "(std::nullptr_t) : " + class_base + "(nullptr) {}\n";
             indent(); out += mt.name + "(std::nullopt_t) : " + class_base + "(nullptr) {}\n";
             if (mt.is_objc_proxy) {
-                indent(); out += "template <typename _SwAny> requires (std::is_same_v<std::decay_t<_SwAny>, swiftrt::Any> || std::is_same_v<std::decay_t<_SwAny>, std::optional<swiftrt::Any>>) " + mt.name + "(const _SwAny&) : " + class_base + "(nullptr) {}\n";
+                indent(); out += "template <_SwAnyT _SwAny> " + mt.name + "(const _SwAny&) : " + class_base + "(nullptr) {}\n";
                 if (class_base != "::ftlc_bridge::ObjCObject") {
                     indent();
-                    out += "template <typename _SwB> requires (std::is_same_v<std::decay_t<_SwB>, ::ftlc_bridge::ObjCObject> || std::is_same_v<std::decay_t<_SwB>, NSObject>) " +
-                           mt.name + "(const _SwB& _b) : " + class_base + "(_b.raw) {}\n";
+                    out += "template <_SwBaseT _SwB> " + mt.name + "(const _SwB& _b) : " + class_base + "(_b.raw) {}\n";
                 }
                 if (mt.objc_iface && mt.objc_iface->is_protocol) {
                     indent(); out += mt.name + "(const ::ftlc_bridge::ObjCObject& _o) : " + class_base + "(_o.raw) {}\n";
@@ -10061,14 +10118,17 @@ struct Codegen {
                 std::unordered_set<std::string> actual_proxy_sigs = emitted_proxy_sigs;
                 // Emit real Obj-C bridging properties & methods for this Obj-C proxy class
                 if (mt.objc_iface && (!mt.objc_iface->properties.empty() || !mt.objc_iface->methods.empty())) {
-                    std::unordered_set<std::string> reserved_names = {
-                        mt.name, "raw", "init", "dealloc", "new", "alloc", "retain", "release", "autorelease",
+                    static const std::unordered_set<std::string> kBaseReservedNames = {
+                        "raw", "init", "dealloc", "new", "alloc", "retain", "release", "autorelease",
                         "self", "superclass", "class", "Key", "Name", "PasteboardType", "ModifierFlags",
                         "EventType", "StyleMask", "Level", "StateValue", "ModalResponse", "Weight",
                         "AttributeName", "FeatureKey", "SymbolicTraits", "AutoresizingMask", "Style",
                         "Format", "FileType", "Encoding", "CompareOptions", "Options", "MatchingOptions",
                         "MatchingFlags", "SymbolConfiguration", "Iterator"
                     };
+                    std::unordered_set<std::string> reserved_names;
+                    reserved_names.insert(mt.name);
+                    auto is_reserved = [&](const std::string& n) { return kBaseReservedNames.contains(n) || reserved_names.contains(n); };
                     std::unordered_set<std::string> swift_ext_fn_sigs;
                     if (mt.name == "WKWebView") swift_ext_fn_sigs.insert("-evaluateJavaScript#2");
                     for (const Decl* m : mt.members) {
@@ -10286,7 +10346,7 @@ struct Codegen {
                         if (pr.name.empty() || pr.name.starts_with("NS_RETURNS_") || pr.name.starts_with("CF_RETURNS_") ||
                             pr.name.starts_with("NS_UNAVAILABLE") || pr.name.starts_with("API_") || pr.name.starts_with("__")) continue;
                         std::string cname = sanitize_ident(pr.name);
-                        if (reserved_names.contains(cname) || !emitted_proxy_props.insert(cname).second) continue;
+                        if (is_reserved(cname) || !emitted_proxy_props.insert(cname).second) continue;
                         if (fast_is_objc_void(pr.raw_type)) continue;
                         std::string sw_ret, abi_ret;
                         bool is_v = false, needs_tpl = false, pr_mapped = false;
@@ -10321,7 +10381,7 @@ struct Codegen {
                         // SE-0005: leading acronym lowercasing (`URL` -> `url`, `UIDelegate` -> `uiDelegate`)
                         if (std::string acro = lowercase_leading_acronym(pr.name); !acro.empty()) {
                             std::string acname = sanitize_ident(acro);
-                            if (!reserved_names.contains(acname) && emitted_proxy_props.insert(acname).second) {
+                            if (!is_reserved(acname) && emitted_proxy_props.insert(acname).second) {
                                 emit_prop_getter(acname);
                             }
                         }
@@ -10331,7 +10391,7 @@ struct Codegen {
                             std::string stripped = pr.name.substr(8);
                             stripped[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(stripped[0])));
                             std::string scname = sanitize_ident(stripped);
-                            if (!reserved_names.contains(scname) && emitted_proxy_props.insert(scname).second) {
+                            if (!is_reserved(scname) && emitted_proxy_props.insert(scname).second) {
                                 emit_prop_getter(scname);
                             }
                         }
@@ -10349,7 +10409,7 @@ struct Codegen {
                                 std::string noun = mt.name.substr(last_cap);
                                 if (noun.size() >= 3 && pr.name.size() > noun.size() + 1 && pr.name.ends_with(noun)) {
                                     std::string scname = sanitize_ident(pr.name.substr(0, pr.name.size() - noun.size()));
-                                    if (!reserved_names.contains(scname) && emitted_proxy_props.insert(scname).second) {
+                                    if (!is_reserved(scname) && emitted_proxy_props.insert(scname).second) {
                                         emit_prop_getter(scname);
                                     }
                                 }
@@ -10357,20 +10417,22 @@ struct Codegen {
                         }
                         if (!pr.getter_sel.empty() && pr.getter_sel != pr.name) {
                             std::string gcname = sanitize_ident(pr.getter_sel);
-                            if (!reserved_names.contains(gcname) && emitted_proxy_props.insert(gcname).second) {
+                            if (!is_reserved(gcname) && emitted_proxy_props.insert(gcname).second) {
                                 emit_prop_getter(gcname);
                             }
                         }
                         if (!pr.is_readonly && !pr.is_class) {
                             std::string set_sel = "set" + std::string(1, static_cast<char>(std::toupper(static_cast<unsigned char>(pr.name[0])))) + pr.name.substr(1) + ":";
-                            if (used_proxy_idents.empty() || used_proxy_idents.contains(cname)) {
+                            if ((used_proxy_idents.empty() || used_proxy_idents.contains(cname)) &&
+                                (used_assigned_props.empty() || used_assigned_props.contains(cname))) {
                                 indent();
                                 out += "template <typename _SwV> void set_" + cname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
                                        set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
                             }
                             if (!pr.getter_sel.empty() && pr.getter_sel != pr.name) {
                                 std::string gcname = sanitize_ident(pr.getter_sel);
-                                if (!reserved_names.contains(gcname) && (used_proxy_idents.empty() || used_proxy_idents.contains(gcname))) {
+                                if (!is_reserved(gcname) && (used_proxy_idents.empty() || used_proxy_idents.contains(gcname)) &&
+                                    (used_assigned_props.empty() || used_assigned_props.contains(gcname))) {
                                     indent();
                                     out += "template <typename _SwV> void set_" + gcname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
                                            set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
@@ -10378,7 +10440,8 @@ struct Codegen {
                             }
                             if (std::string acro = lowercase_leading_acronym(pr.name); !acro.empty()) {
                                 std::string acname = sanitize_ident(acro);
-                                if (!reserved_names.contains(acname) && (used_proxy_idents.empty() || used_proxy_idents.contains(acname))) {
+                                if (!is_reserved(acname) && (used_proxy_idents.empty() || used_proxy_idents.contains(acname)) &&
+                                    (used_assigned_props.empty() || used_assigned_props.contains(acname))) {
                                     indent();
                                     out += "template <typename _SwV> void set_" + acname + "(const _SwV& _v) const { ::ftlc_objc::msg_send<void>(raw, ::ftlc_objc::sel(\"" +
                                            set_sel + "\"), ::ftlc_bridge::to_objc(_v)); }\n";
@@ -10505,7 +10568,7 @@ struct Codegen {
                             std::string raw_fn(raw_fn_sv);
                             std::string cname = sanitize_ident(raw_fn);
                             if (!used_proxy_idents.empty() && !used_proxy_idents.contains(cname)) return;
-                            if (reserved_names.contains(cname)) return;
+                            if (is_reserved(cname)) return;
                             if (!pm.ret_mapped) {
                                 map_objc_ret(om.ret_type, pm.sw_ret, pm.abi_ret, pm.is_v, pm.needs_tpl);
                                 pm.ret_mapped = true;
@@ -10536,9 +10599,10 @@ struct Codegen {
                                     auto c2 = (c1 != std::string::npos) ? om.selector.find(':', c1 + 1) : std::string::npos;
                                     if (c2 != std::string::npos && c2 > c1 + 1) {
                                         std::string seg2 = om.selector.substr(c1 + 1, c2 - c1 - 1);
+                                        if (!used_proxy_idents.empty() && !used_proxy_idents.contains(seg2)) return;
                                         std::string alt_name = cname + "_" + sanitize_ident(seg2);
                                         std::string alt_sk = (om.is_class ? "+" : "-") + alt_name + "#" + std::to_string(arity);
-                                        if (!reserved_names.contains(alt_name) && emitted_proxy_sigs.insert(alt_sk).second) {
+                                        if (!is_reserved(alt_name) && emitted_proxy_sigs.insert(alt_sk).second) {
                                             emit_name = alt_name;
                                             objc_labeled_overloads.insert({raw_fn, seg2, arity});
                                         } else {
@@ -10553,9 +10617,10 @@ struct Codegen {
                                         std::isupper(static_cast<unsigned char>(fp[raw_fn.size()]))) {
                                         std::string lbl(fp.substr(raw_fn.size()));
                                         lbl[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(lbl[0])));
+                                        if (!used_proxy_idents.empty() && !used_proxy_idents.contains(lbl)) return;
                                         std::string alt_name = cname + "_" + sanitize_ident(lbl);
                                         std::string alt_sk = (om.is_class ? "+" : "-") + alt_name + "#1";
-                                        if (!reserved_names.contains(alt_name) && emitted_proxy_sigs.insert(alt_sk).second) {
+                                        if (!is_reserved(alt_name) && emitted_proxy_sigs.insert(alt_sk).second) {
                                             emit_name = alt_name;
                                             objc_labeled_overloads.insert({raw_fn, lbl, 1});
                                         } else {
@@ -10790,7 +10855,7 @@ struct Codegen {
                                 auto emit_sup_factory_named = [&](const std::string& fn_alias, std::size_t arity, bool pad_err) {
                                     if (!used_proxy_idents.empty() && !used_proxy_idents.contains(fn_alias)) return;
                                     std::string sk = "+" + fn_alias + "#" + std::to_string(arity);
-                                    if (reserved_names.contains(fn_alias) || swift_ext_fn_sigs.contains(sk) || !emitted_proxy_sigs.insert(sk).second) return;
+                                    if (is_reserved(fn_alias) || swift_ext_fn_sigs.contains(sk) || !emitted_proxy_sigs.insert(sk).second) return;
                                     actual_proxy_sigs.insert(sk);
                                     indent();
                                     if (arity > 0) {
@@ -10837,21 +10902,31 @@ struct Codegen {
                 // Standard Apple AppKit/Foundation/WebKit Swift overlay bridges (always emitted on proxy classes even if SDK iface had no scraped members)
                 std::unordered_set<std::string> unhidden_proxy_props;
                 if (!class_base.empty() && class_base != "::ftlc_bridge::ObjCObject") {
+                    auto get_iface_bsks = [&](const ObjCInterface* oif) -> const std::unordered_map<std::string, std::vector<std::string>>& {
+                        auto it = objc_iface_bsk_cache.find(oif);
+                        if (it != objc_iface_bsk_cache.end()) return it->second;
+                        auto& m = objc_iface_bsk_cache[oif];
+                        for (const auto& om : oif->methods) {
+                            std::string sfn = sanitize_ident(om.swift_name);
+                            m[sfn].push_back((om.is_class ? "+" : "-") + sfn + "#" + std::to_string(om.params.size()));
+                        }
+                        return m;
+                    };
                     auto has_base_objc_method_other_arity = [&](const std::string& start, const std::string& fn) -> bool {
                         std::string cur = start;
                         for (int depth = 0; depth < 12 && !cur.empty() && cur != "::ftlc_bridge::ObjCObject"; ++depth) {
                             auto oit = objc_iface_map.find(cur);
                             if (oit != objc_iface_map.end() && oit->second) {
-                                bool has_other = false, has_same = false;
-                                for (const auto& om : oit->second->methods) {
-                                    if (sanitize_ident(om.swift_name) == fn) {
-                                        std::string bsk = (om.is_class ? "+" : "-") + fn + "#" + std::to_string(om.params.size());
+                                const auto& m = get_iface_bsks(oit->second);
+                                if (auto mit = m.find(fn); mit != m.end()) {
+                                    bool has_other = false, has_same = false;
+                                    for (const auto& bsk : mit->second) {
                                         if (actual_proxy_sigs.contains(bsk)) has_same = true;
                                         else has_other = true;
                                     }
+                                    if (has_same) return false;
+                                    if (has_other) return true;
                                 }
-                                if (has_same) return false;
-                                if (has_other) return true;
                                 cur = oit->second->super_name;
                             } else {
                                 break;
@@ -10871,8 +10946,33 @@ struct Codegen {
                         }
                     }
                 }
-                const std::unordered_set<std::string> pre_overlay_props = emitted_proxy_props;
-                const std::unordered_set<std::string> pre_overlay_sigs = emitted_proxy_sigs;
+                static const std::unordered_set<std::string_view> kOverlayClasses = {
+                    "NSObject", "NSStatusItem", "NSEvent", "NSTextAttachment", "NSData", "NSMutableData",
+                    "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "NSControl", "NSTableView",
+                    "NSCollectionView", "NSCollectionViewItem", "NSOutlineView", "NSAttributedString",
+                    "NSMutableAttributedString", "NSLayoutConstraint", "NSView", "NSImage", "NSDateFormatter",
+                    "NSBundle", "CIImage", "MTLRenderPassColorAttachmentDescriptorArray", "NSSharingServicePicker",
+                    "NSColorSpace", "UTType", "JSContext", "NSLayoutAnchor", "NSApplication", "NSText",
+                    "NSTextView", "NSNib", "NSToolbarItem", "NSScroller", "NSSegmentedControl", "NSFontManager",
+                    "NSURL", "NSFilePromiseProvider", "SCStream", "NSMenu", "NSPopUpButton", "NSPopover",
+                    "CATransaction", "NSSound", "NSURLComponents", "AVPlayer", "AVPlayerItem", "AVAsset",
+                    "NSColor", "NSScanner", "NSWindow", "NSCondition", "NSSplitViewItem", "NSAppleScript",
+                    "NSStatusBar", "NSColorPanel", "NSMenuItem", "NSWindowController", "NSNumber",
+                    "NSBezierPath", "NSAnimationContext", "WKWebView", "NSDocumentController", "CIFilter",
+                    "WKDownload", "CLLocation", "CNContactStore", "CNContactFormatter", "CNPostalAddress",
+                    "NSWorkspace", "NSIndexSet", "NSMutableIndexSet", "NSRegularExpression", "NSLock",
+                    "NSRecursiveLock", "NSConditionLock", "UNNotificationSettings", "AVAssetWriterInput",
+                    "AVAssetWriter", "SCShareableContent", "CAMetalLayer", "NSEnumerator", "NSDictionary",
+                    "NSMutableDictionary", "UNUserNotificationCenter", "NSArray", "NSMutableArray",
+                    "NSSet", "NSMutableSet"
+                };
+                const bool has_objc_overlay = kOverlayClasses.contains(mt.name);
+                std::unordered_set<std::string> pre_overlay_props;
+                std::unordered_set<std::string> pre_overlay_sigs;
+                if (has_objc_overlay) {
+                    pre_overlay_props = emitted_proxy_props;
+                    pre_overlay_sigs = emitted_proxy_sigs;
+                }
                 if (mt.name == "NSObject") {
                     indent(); out += "template <typename _OptT> requires std::is_base_of_v<::ftlc_bridge::ObjCObject, _OptT> NSObject(const std::optional<_OptT>& _o) : ::ftlc_bridge::ObjCObject(_o ? _o->raw : nullptr) {}\n";
                     indent(); out += "template <typename _OptT> requires (!std::is_base_of_v<::ftlc_bridge::ObjCObject, _OptT>) explicit NSObject(const std::optional<_OptT>&) : ::ftlc_bridge::ObjCObject(nullptr) {}\n";
@@ -11616,8 +11716,10 @@ struct Codegen {
                     }
                 }
                 // Record emitted member names & arities so `_ftlc_comp` wrappers and subclasses know base methods.
-                for (const auto& k : emitted_proxy_props) if (!pre_overlay_props.contains(k)) actual_proxy_props.insert(k);
-                for (const auto& k : emitted_proxy_sigs) if (!pre_overlay_sigs.contains(k)) actual_proxy_sigs.insert(k);
+                if (has_objc_overlay) {
+                    for (const auto& k : emitted_proxy_props) if (!pre_overlay_props.contains(k)) actual_proxy_props.insert(k);
+                    for (const auto& k : emitted_proxy_sigs) if (!pre_overlay_sigs.contains(k)) actual_proxy_sigs.insert(k);
+                }
                 type_emitted_props[mt.name] = actual_proxy_props;
                 auto& any_set = type_emitted_any_member[mt.name];
                 for (const auto& p : actual_proxy_props) any_set.insert(p);
@@ -12004,7 +12106,10 @@ struct Codegen {
         }
         // Pre-scan overloaded method label mangling so earlier methods in the same type can call later labeled overloads
         {
-            std::unordered_set<std::string> sim_sigs = emitted_method_sigs;
+            std::unordered_set<std::string> sim_sigs;
+            auto sim_insert = [&](const std::string& k) -> bool {
+                return !emitted_method_sigs.contains(k) && sim_sigs.insert(k).second;
+            };
             for (const Decl* m : mt.members) {
                 if (!m || m->kind != Decl::Kind::Func || !m->has_body) continue;
                 if (m->params.size() == 1 && m->params[0].type && m->params[0].type->name == "Encoder") continue;
@@ -12022,13 +12127,13 @@ struct Codegen {
                 sk += ")";
                 std::string fcn = sanitize_ident(m->name);
                 if (m->is_static && instance_stored_fields.contains({mt.name, m->name})) fcn = "_static_" + fcn;
-                if (!sim_sigs.insert(mt.name + "::" + sk).second) {
+                if (!sim_insert(mt.name + "::" + sk)) {
                     std::string suffix = (!m->params.empty() && !m->params[0].label.empty() && m->params[0].label != "_")
                                              ? m->params[0].label
                                              : (!m->params.empty() ? m->params[0].name : "2");
                     fcn += "_" + sanitize_ident(suffix);
                     int bump = 2;
-                    while (!sim_sigs.insert(mt.name + "::" + fcn + "(" + sk).second) {
+                    while (!sim_insert(mt.name + "::" + fcn + "(" + sk)) {
                         fcn += std::to_string(bump++);
                     }
                     if (!m->params.empty() && !m->params[0].label.empty() && m->params[0].label != "_") {
@@ -12526,8 +12631,7 @@ struct Codegen {
                     indent();
                     out += "using _has_any_ctor = void;\n";
                     indent();
-                    out += "template <typename _SwAny> requires (std::is_same_v<std::decay_t<_SwAny>, swiftrt::Any> || std::is_same_v<std::decay_t<_SwAny>, std::optional<swiftrt::Any>>) " +
-                           mt.name + "(const _SwAny&) : " + class_base + "(nullptr) {}\n";
+                    out += "template <_SwAnyT _SwAny> " + mt.name + "(const _SwAny&) : " + class_base + "(nullptr) {}\n";
                 }
                 if (mt.is_objc_proxy && mt.objc_iface) {
                     const std::string pbase = mt.objc_super.empty() ? "::ftlc_bridge::ObjCObject" : mt.objc_super;
@@ -12954,7 +13058,10 @@ struct Codegen {
     }
 
     std::string run(const std::vector<SourceFile>& files) {
-        out.reserve(files.size() * 4096 + 1024);
+        const auto _cg_t0 = std::chrono::steady_clock::now();
+        auto _cg_s = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - _cg_t0).count(); };
+        const bool _cg_tm = (std::getenv("STLC_SW_TIME") != nullptr);
+        out.reserve(split_units ? (42 * 1024 * 1024) : (files.size() * 4096 + 1024));
         if (split_units) {
             unit_bodies.assign(files.size(), {});
             unit_cdecl_bodies.assign(files.size(), {});
@@ -13047,6 +13154,17 @@ struct Codegen {
             };
             auto v_ex = [&](const Expr* ex, auto& self_ex, auto& self_st, auto& self_dc) -> void {
                 if (!ex) return;
+                if (ex->kind == Expr::Kind::Binary && !ex->text.empty() && ex->text.back() == '=' &&
+                    ex->text != "==" && ex->text != "!=" && ex->text != "<=" && ex->text != ">=" && ex->text != "===" && ex->text != "!==") {
+                    const Expr* l = ex->lhs.get();
+                    while (l && (l->kind == Expr::Kind::OptionalChain || l->kind == Expr::Kind::ForceUnwrap))
+                        l = l->lhs.get();
+                    if (l && (l->kind == Expr::Kind::Member || l->kind == Expr::Kind::Ident) && !l->text.empty()) {
+                        used_assigned_props.insert(l->text);
+                        std::string san = sanitize_ident(l->text);
+                        if (san != l->text) used_assigned_props.insert(std::move(san));
+                    }
+                }
                 if (ex->kind == Expr::Kind::Ident || ex->kind == Expr::Kind::Member ||
                     ex->kind == Expr::Kind::KeyPath || ex->kind == Expr::Kind::Macro) {
                     scan_toks(ex->text);
@@ -14745,6 +14863,8 @@ struct Codegen {
                 }
             }
         }
+        if (_cg_tm) std::fprintf(stderr, "  [cg] collect+order: %.3fs\n", _cg_s());
+        if (split_units) out.reserve(38 * 1024 * 1024);
         // Emit header preamble with symlink-safe include guard
         std::string guard = "SWIFTF_GUARD_";
         {
@@ -14923,6 +15043,8 @@ struct Codegen {
                            "template <typename _D, typename _N> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && std::is_arithmetic_v<_N>) double operator+(_D, _N _n) { return static_cast<double>(_n); }\n"
                            "template <typename _D, typename _N> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && std::is_arithmetic_v<_N>) double operator-(_D, _N _n) { return -static_cast<double>(_n); }\n"
                            "template <typename _L, typename _D> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && !requires { typename std::decay_t<_L>::_is_ftlc_dot; }) bool operator!=(const _L& l, _D d) { return !(l == d); }\n"
+                           "template <typename _L, typename _D> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; }) bool operator==(const std::optional<_L>& l, _D d) { return l.has_value() && (*l == d); }\n"
+                           "template <typename _L, typename _D> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; }) bool operator!=(const std::optional<_L>& l, _D d) { return !(l == d); }\n"
                            "template <typename _D, typename _R> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && !requires { typename std::decay_t<_R>::_is_ftlc_dot; }) bool operator==(_D d, const _R& r) { return r == d; }\n"
                            "template <typename _D, typename _R> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; } && !requires { typename std::decay_t<_R>::_is_ftlc_dot; }) bool operator!=(_D d, const _R& r) { return !(r == d); }\n"
                            "template <typename _D1, typename _D2> requires (requires { typename std::decay_t<_D1>::_is_ftlc_dot; } && requires { typename std::decay_t<_D2>::_is_ftlc_dot; }) constexpr bool operator==(_D1, _D2) { return std::is_same_v<std::decay_t<_D1>, std::decay_t<_D2>>; }\n"
@@ -14951,43 +15073,51 @@ struct Codegen {
                             if (!ref.empty()) dot_c_int_enum.try_emplace(dsw, ref);
                         }
                     }
+                    std::unordered_set<std::string> static_col_names;
+                    for (const auto& [tn, mn] : static_field_collisions) static_col_names.insert(sanitize_ident(mn));
+                    for (const auto& [tn, fn] : instance_stored_fields) static_col_names.insert(sanitize_ident(fn));
+                    out += "template <typename _L, typename _R> requires (!requires { typename std::decay_t<_L>::_is_ftlc_dot; } && requires { typename std::decay_t<_R>::_is_ftlc_dot; } && requires(const _L& l) { std::decay_t<_R>::_eq(l); }) bool operator==(const _L& l, const _R&) { return std::decay_t<_R>::_eq(l); }\n"
+                           "template <typename _I> concept _DotInt = ((std::is_integral_v<_I> && !std::is_same_v<_I, bool>) || std::is_enum_v<_I> || std::is_floating_point_v<_I>);\n"
+                           "template <typename _A> using _DA = std::conditional_t<std::is_same_v<std::decay_t<_A>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_A>>;\n";
                     for (const auto& dn : dots) {
                         const auto dc_it = dot_c_int_enum.find(dn);
                         const std::string dc_expr = (dc_it != dot_c_int_enum.end()) ? dc_it->second : std::string{};
+                        const bool has_sc = static_col_names.contains(dn);
                         const std::string st_ok = "(((requires { _T::" + dn + "; } && !requires { &_T::" + dn + "; }) || (requires { &_T::" + dn + "; } && !std::is_member_object_pointer_v<decltype(&_T::" + dn + ")>)) && !requires { _T::" + dn + "(); } && std::is_convertible_v<decltype(_T::" + dn + "), _T>)";
                         const std::string st_fn = "(requires { _T::" + dn + "(); })";
-                        const std::string has_st = "(requires { _T::_static_" + dn + "(); } || requires { _T::_static_" + dn + "; } || " + st_ok + " || " + st_fn + ")";
+                        const std::string has_st = has_sc
+                            ? ("(requires { _T::_static_" + dn + "(); } || requires { _T::_static_" + dn + "; } || " + st_ok + " || " + st_fn + ")")
+                            : ("(" + st_ok + " || " + st_fn + ")");
+                        const std::string op_t_body = has_sc
+                            ? ("if constexpr (requires { _T::_static_" + dn + "(); }) return _T::_static_" + dn + "(); else if constexpr (requires { _T::_static_" + dn + "; }) return _T::_static_" + dn + "; else if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else { static bool _in = false; if (_in) return _T{}; _in = true; auto _r = _T::" + dn + "(); _in = false; return _r; }")
+                            : ("if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else { static bool _in = false; if (_in) return _T{}; _in = true; auto _r = _T::" + dn + "(); _in = false; return _r; }");
+                        const std::string op_opt_body = has_sc
+                            ? ("if constexpr (requires { _T::_static_" + dn + "(); }) return _T::_static_" + dn + "(); else if constexpr (requires { _T::_static_" + dn + "; }) return _T::_static_" + dn + "; else if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else return _T::" + dn + "();")
+                            : ("if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else return _T::" + dn + "();");
                         out += "struct _d_" + dn + " {\n"
                                "  using _is_ftlc_dot = void;\n"
-                               "  template <typename _T> requires " + has_st + " operator _T() const { if constexpr (requires { _T::_static_" + dn + "(); }) return _T::_static_" + dn + "(); else if constexpr (requires { _T::_static_" + dn + "; }) return _T::_static_" + dn + "; else if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else { static bool _in = false; if (_in) return _T{}; _in = true; auto _r = _T::" + dn + "(); _in = false; return _r; } }\n"
-                               "  template <typename _T> requires " + has_st + " operator std::optional<_T>() const { if constexpr (requires { _T::_static_" + dn + "(); }) return _T::_static_" + dn + "(); else if constexpr (requires { _T::_static_" + dn + "; }) return _T::_static_" + dn + "; else if constexpr (!requires { _T::" + dn + "(); }) return _T::" + dn + "; else return _T::" + dn + "(); }\n";
+                               "  template <typename _T> requires " + has_st + " operator _T() const { " + op_t_body + " }\n"
+                               "  template <typename _T> requires " + has_st + " operator std::optional<_T>() const { " + op_opt_body + " }\n";
                         if (dn == "none") {
                             out += "  template <typename _T> requires (!requires { _T::none; } && !requires { _T::none(); }) operator std::optional<_T>() const { return std::nullopt; }\n";
                         } else if (dn == "infinity") {
                             out += "  constexpr double operator-() const { return -std::numeric_limits<double>::infinity(); }\n";
                         }
-                        out += "  template <typename _I> requires (((std::is_integral_v<_I> && !std::is_same_v<_I, bool>) || std::is_enum_v<_I> || std::is_floating_point_v<_I>) && !requires { _I::" + dn + "; }) operator _I() const { ";
+                        out += "  template <typename _I> requires (_DotInt<_I> && !requires { _I::" + dn + "; }) operator _I() const { ";
                         if (dc_expr.empty()) {
                             out += "return static_cast<_I>(0); }\n";
                         } else {
                             out += "if constexpr (std::is_floating_point_v<_I>) return static_cast<_I>(0); else return static_cast<_I>(" + dc_expr + "); }\n";
                         }
-                        out += "  template <typename _L> requires (!requires { typename std::decay_t<_L>::_is_ftlc_dot; }) friend bool operator==(const _L& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l._ftlc_enum_tag; }) return l._ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { l == _L::" + dn + "; }) return l == _L::" + dn + ";";
+                        out += "  template <typename _L> static bool _eq(const _L& l) { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l._ftlc_enum_tag; }) return l._ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { l == _L::" + dn + "; }) return l == _L::" + dn + ";";
                         if (!dc_expr.empty()) {
                             out += " else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l == static_cast<_L>(" + dc_expr + ");";
                         }
-                        out += " else return false; }\n"
-                               "  template <typename _L> requires (!requires { typename std::decay_t<_L>::_is_ftlc_dot; }) friend bool operator!=(const _L& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n"
-                               "  template <typename _L> friend bool operator==(const std::optional<_L>& l, _d_" + dn + ") { if constexpr (requires { _L::_ftlc_tag_" + dn + "; l->_ftlc_enum_tag; }) return l.has_value() && l->_ftlc_enum_tag == _L::_ftlc_tag_" + dn + "; else if constexpr (requires { *l == _L::" + dn + "; }) return l.has_value() && *l == _L::" + dn + ";";
-                        if (!dc_expr.empty()) {
-                            out += " else if constexpr ((std::is_integral_v<_L> || std::is_enum_v<_L>) && !std::is_same_v<_L, bool>) return l.has_value() && *l == static_cast<_L>(" + dc_expr + ");";
-                        }
-                        out += " else return false; }\n"
-                               "  template <typename _L> friend bool operator!=(const std::optional<_L>& l, _d_" + dn + ") { return !(l == _d_" + dn + "{}); }\n";
+                        out += " else return false; }\n";
                         if (called_dots.contains(dn)) {
                             out += "  template <typename... _As> struct _C {\n"
                                    "    using _is_ftlc_dot = void;\n"
-                                   "    std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...> a;\n"
+                                   "    std::tuple<_DA<_As>...> a;\n"
                                    "    explicit operator bool() const { return true; }\n"
                                    + (dn == "init"
                                           ? std::string("    template <typename _T> requires (!requires { typename _T::_is_swiftrt_fn; } && !swiftrt::is_optional_v<_T> && (!requires { typename _T::_is_cg_rect; } || sizeof...(_As) != 1) && (requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T{x...}; } || (!std::is_base_of_v<::ftlc_bridge::ObjCObject, _T> && requires(const std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>&... x) { _T(x...); })))\n"
@@ -15009,7 +15139,7 @@ struct Codegen {
                                                                       "    template <typename _T> requires requires(const std::decay_t<_As>&... x) { { _T::" + dn + "(x...) } -> std::same_as<std::optional<_T>>; }\n"
                                                                       "    operator std::optional<_T>() const { return std::apply([](const auto&... x) { return _T::" + dn + "(x...); }, a); }\n"))))
                                    + "  };\n"
-                                   "  template <typename... _As> _C<_As...> operator()(_As&&... xs) const { return _C<_As...>{std::tuple<std::conditional_t<std::is_same_v<std::decay_t<_As>, std::nullopt_t>, swiftrt::NullOptVal, std::decay_t<_As>>...>(std::forward<_As>(xs)...)}; }\n";
+                                   "  template <typename... _As> _C<_As...> operator()(_As&&... xs) const { return _C<_As...>{std::tuple<_DA<_As>...>(std::forward<_As>(xs)...)}; }\n";
                         }
                         out += "};\n";
                     }
@@ -15514,6 +15644,13 @@ struct Codegen {
             out += "struct " + name + ";\n";
         }
         if (!ordered.empty()) out += "\n";
+        out += "template <typename _T> concept _SwIdT = std::is_same_v<std::decay_t<_T>, ::ftlc_objc::id>;\n"
+               "template <typename _T> concept _SwAnyT = std::is_same_v<std::decay_t<_T>, swiftrt::Any> || std::is_same_v<std::decay_t<_T>, std::optional<swiftrt::Any>>;\n";
+        if (types.contains("NSObject")) {
+            out += "template <typename _T> concept _SwBaseT = std::is_same_v<std::decay_t<_T>, ::ftlc_bridge::ObjCObject> || std::is_same_v<std::decay_t<_T>, NSObject>;\n\n";
+        } else {
+            out += "template <typename _T> concept _SwBaseT = std::is_same_v<std::decay_t<_T>, ::ftlc_bridge::ObjCObject>;\n\n";
+        }
 
         // Emit simple top-level typealiases before types, defer qualified `A::B` aliases until after types
         std::vector<std::pair<std::string, std::string>> late_aliases;
@@ -15722,7 +15859,7 @@ struct Codegen {
                 out += "    " + cname + "(::ftlc_objc::id r) : " + base + "(r) {}\n";
                 out += "    " + cname + "(std::nullptr_t) : " + base + "(nullptr) {}\n";
                 out += "    " + cname + "(std::nullopt_t) : " + base + "(nullptr) {}\n";
-                out += "    template <typename _SwAny> requires (std::is_same_v<std::decay_t<_SwAny>, swiftrt::Any> || std::is_same_v<std::decay_t<_SwAny>, std::optional<swiftrt::Any>>) " + cname + "(const _SwAny&) : " + base + "(nullptr) {}\n";
+                out += "    template <_SwAnyT _SwAny> " + cname + "(const _SwAny&) : " + base + "(nullptr) {}\n";
             }
             std::unordered_set<std::string> fwd_names = base_members;
             for (const auto& pn : protos) {
@@ -15764,11 +15901,68 @@ struct Codegen {
             out += "};\n}  // namespace _ftlc_comp\n\n";
         };
         ensure_field_name_indexes();
-        for (const auto& name : ordered) {
-            emit_type(types[name]);
+        if (_cg_tm) std::fprintf(stderr, "  [cg] pre-types: %.3fs\n", _cg_s());
+        // Partition ordered types: emit Obj-C proxies, protocols, base classes & alias/comp deps serially,
+        // then emit all remaining independent leaf Swift types in parallel via 4 CoW fork workers in exact `ordered` order.
+        std::unordered_set<std::string> serial_type_names;
+        for (const auto& [sub, sup] : class_super) serial_type_names.insert(sup);
+        for (const auto& [cname, cinfo] : comp_type_defs) {
+            serial_type_names.insert(cinfo.first);
+            for (const auto& pn : cinfo.second) {
+                serial_type_names.insert(pn);
+                if (auto oit = objc_iface_map.find(pn); oit != objc_iface_map.end() && oit->second) {
+                    for (const auto& pp : oit->second->protocols) serial_type_names.insert(pp);
+                }
+            }
+        }
+        for (const auto& la : late_aliases) {
+            if (auto cc = la.second.find("::"); cc != std::string::npos) serial_type_names.insert(la.second.substr(0, cc));
+        }
+        for (const auto& [tn, mt] : types) {
+            if (mt.is_objc_proxy || mt.kind == Decl::Kind::Protocol) continue;
+            std::unordered_set<std::string> seen_fn;
+            for (const Decl* m : mt.members) {
+                if (m->kind == Decl::Kind::Protocol) {
+                    for (const auto& pm : m->members) {
+                        if (pm && pm->kind == Decl::Kind::Var) {
+                            for (const auto& b : pm->bindings) {
+                                if (!b.name.empty()) all_computed_prop_names.insert(b.name);
+                            }
+                        }
+                    }
+                }
+                if (m->kind == Decl::Kind::Func && !seen_fn.insert(m->name).second) {
+                    serial_type_names.insert(tn);
+                    break;
+                }
+            }
+        }
+        std::vector<std::string> type_slots(ordered.size());
+        std::vector<std::size_t> par_indices;
+        par_indices.reserve(ordered.size());
+        double _t_proxy = 0, _t_swift = 0;
+        for (std::size_t oi = 0; oi < ordered.size(); ++oi) {
+            const std::string& name = ordered[oi];
+            const auto& mt = types[name];
+            const bool is_ser = !split_units || mt.is_objc_proxy || mt.kind == Decl::Kind::Protocol ||
+                                name == "NSArray" || name == "CInterop" || serial_type_names.contains(name);
+            if (!is_ser) {
+                par_indices.push_back(oi);
+                emitted_types.insert(name);
+                continue;
+            }
+            const auto _ta = _cg_tm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool _is_p = mt.is_objc_proxy;
+            std::string saved_out;
+            saved_out.swap(out);
+            out.clear();
+            emit_type(mt);
+            if (_cg_tm) {
+                double _dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - _ta).count();
+                if (_is_p) _t_proxy += _dt; else _t_swift += _dt;
+            }
             emitted_types.insert(name);
-            // Swift ClangImporter renames Obj-C `@protocol X` to `XProtocol` when `@interface X` also exists.
-            if (types[name].is_objc_proxy && !defined_types.contains(name + "Protocol") && !objc_proxy_types.contains(name + "Protocol") && name != "NSObject") {
+            if (mt.is_objc_proxy && !defined_types.contains(name + "Protocol") && !objc_proxy_types.contains(name + "Protocol") && name != "NSObject") {
                 out += "using " + name + "Protocol = " + name + ";\n";
             }
             for (const auto& [cname, cinfo] : comp_type_defs) {
@@ -15840,8 +16034,228 @@ struct Codegen {
                 }
                 out += "\n";
             }
+            type_slots[oi] = std::move(out);
+            out.swap(saved_out);
+        }
+        if (!par_indices.empty()) {
+            const auto _tp0 = _cg_tm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            constexpr int kPW = 4;
+            if (par_indices.size() < 64 || std::getenv("SW_NO_PAR")) {
+                emitted_types.clear();
+                std::size_t emitted_up_to = 0;
+                for (std::size_t oi : par_indices) {
+                    while (emitted_up_to < oi) emitted_types.insert(ordered[emitted_up_to++]);
+                    std::string saved_out;
+                    saved_out.swap(out);
+                    out.clear();
+                    emit_type(types[ordered[oi]]);
+                    emitted_types.insert(ordered[oi]);
+                    emitted_up_to = oi + 1;
+                    type_slots[oi] = std::move(out);
+                    out.swap(saved_out);
+                }
+                while (emitted_up_to < ordered.size()) emitted_types.insert(ordered[emitted_up_to++]);
+            } else {
+                int pfds[kPW][2];
+                pid_t pids[kPW];
+                std::fflush(nullptr);
+                bool fork_ok = true;
+                for (int w = 0; w < kPW; ++w) {
+                    if (::pipe(pfds[w]) != 0) { fork_ok = false; break; }
+                    pid_t pid = ::fork();
+                    if (pid < 0) { fork_ok = false; break; }
+                    if (pid == 0) {
+                        for (int j = 0; j <= w; ++j) ::close(pfds[j][0]);
+                        for (int j = 0; j < w; ++j) ::close(pfds[j][1]);
+                        defer_unit_bodies_mode = false;
+                        sreg_seq = static_cast<std::size_t>(w + 1) * 100000;
+                        emitted_types.clear();
+                        std::size_t emitted_up_to = 0;
+                        mem_get_helpers.clear();
+                        mem_get_ext_helpers.clear();
+                        mem_set_helpers.clear();
+                        mem_set0_helpers.clear();
+                        mem_call_helpers.clear();
+                        mem_mcall_helpers.clear();
+                        mem_get2_helpers.clear();
+                        mem_ce_helpers.clear();
+                        mem_sp_helpers.clear();
+                        mem_oc_helpers.clear();
+                        deferred_out_of_line.clear();
+                        for (auto& ub : unit_bodies) ub.clear();
+                        std::string payload;
+                        payload.reserve(10 * 1024 * 1024);
+                        auto put_u32 = [&](std::uint32_t v) { payload.append(reinterpret_cast<const char*>(&v), 4); };
+                        auto put_str = [&](const std::string& s) {
+                            put_u32(static_cast<std::uint32_t>(s.size()));
+                            payload.append(s.data(), s.size());
+                        };
+                        std::vector<std::pair<std::uint32_t, std::string>> decl_items;
+                        decl_items.reserve(par_indices.size() / kPW + 16);
+                        for (std::size_t j = static_cast<std::size_t>(w); j < par_indices.size(); j += kPW) {
+                            const std::size_t oi = par_indices[j];
+                            while (emitted_up_to < oi) emitted_types.insert(ordered[emitted_up_to++]);
+                            out.clear();
+                            const auto& mt_p = types[ordered[oi]];
+                            emit_type(mt_p);
+                            if (mt_p.is_objc_proxy && !defined_types.contains(ordered[oi] + "Protocol") && !objc_proxy_types.contains(ordered[oi] + "Protocol") && ordered[oi] != "NSObject") {
+                                out += "using " + ordered[oi] + "Protocol = " + ordered[oi] + ";\n";
+                            }
+                            emitted_types.insert(ordered[oi]);
+                            emitted_up_to = oi + 1;
+                            decl_items.emplace_back(static_cast<std::uint32_t>(oi), std::move(out));
+                        }
+                        put_u32(static_cast<std::uint32_t>(decl_items.size()));
+                        for (const auto& [oi, s] : decl_items) { put_u32(oi); put_str(s); }
+                        std::uint32_t nub = 0;
+                        for (const auto& ub : unit_bodies) if (!ub.empty()) ++nub;
+                        put_u32(nub);
+                        for (std::size_t fi = 0; fi < unit_bodies.size(); ++fi) {
+                            if (!unit_bodies[fi].empty()) { put_u32(static_cast<std::uint32_t>(fi)); put_str(unit_bodies[fi]); }
+                        }
+                        put_u32(static_cast<std::uint32_t>(deferred_out_of_line.size()));
+                        for (const auto& s : deferred_out_of_line) put_str(s);
+                        put_u32(static_cast<std::uint32_t>(mem_get_helpers.size()));
+                        for (const auto& [k, v] : mem_get_helpers) { put_str(k); put_str(v.first); put_str(v.second); }
+                        put_u32(static_cast<std::uint32_t>(mem_get_ext_helpers.size()));
+                        for (const auto& [k, v] : mem_get_ext_helpers) { put_str(k); put_str(v.first); put_str(v.second); }
+                        put_u32(static_cast<std::uint32_t>(mem_set_helpers.size()));
+                        for (const auto& k : mem_set_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_set0_helpers.size()));
+                        for (const auto& k : mem_set0_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_call_helpers.size()));
+                        for (const auto& [k, v] : mem_call_helpers) { put_str(k); put_str(v); }
+                        put_u32(static_cast<std::uint32_t>(mem_mcall_helpers.size()));
+                        for (const auto& k : mem_mcall_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_get2_helpers.size()));
+                        for (const auto& [k, v] : mem_get2_helpers) { put_str(k); put_str(v); }
+                        put_u32(static_cast<std::uint32_t>(mem_ce_helpers.size()));
+                        for (const auto& k : mem_ce_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_sp_helpers.size()));
+                        for (const auto& k : mem_sp_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_oc_helpers.size()));
+                        for (const auto& k : mem_oc_helpers) put_str(k);
+                        std::size_t off = 0;
+                        while (off < payload.size()) {
+                            ssize_t n = ::write(pfds[w][1], payload.data() + off, payload.size() - off);
+                            if (n <= 0) { if (errno == EINTR) continue; break; }
+                            off += static_cast<std::size_t>(n);
+                        }
+                        ::close(pfds[w][1]);
+                        ::_exit(0);
+                    }
+                    ::close(pfds[w][1]);
+                    pids[w] = pid;
+                }
+                if (fork_ok) {
+                    std::vector<std::string> bufs(kPW);
+                    std::vector<std::thread> readers;
+                    readers.reserve(kPW);
+                    for (int w = 0; w < kPW; ++w) {
+                        readers.emplace_back([&, w]() {
+                            bufs[w].reserve(10 * 1024 * 1024);
+                            char tmp[65536];
+                            for (;;) {
+                                ssize_t n = ::read(pfds[w][0], tmp, sizeof(tmp));
+                                if (n > 0) bufs[w].append(tmp, static_cast<std::size_t>(n));
+                                else if (n == 0) break;
+                                else if (errno != EINTR) break;
+                            }
+                            ::close(pfds[w][0]);
+                        });
+                    }
+                    for (auto& th : readers) th.join();
+                    for (int w = 0; w < kPW; ++w) {
+                        int st = 0;
+                        while (::waitpid(pids[w], &st, 0) < 0 && errno == EINTR) {}
+                    }
+                    struct PReader {
+                        const std::string& b;
+                        std::size_t p = 0;
+                        std::uint32_t get_u32() {
+                            std::uint32_t v = 0;
+                            if (p + 4 <= b.size()) { std::memcpy(&v, b.data() + p, 4); p += 4; }
+                            return v;
+                        }
+                        std::string get_str() {
+                            std::uint32_t n = get_u32();
+                            std::string s;
+                            if (p + n <= b.size()) { s.assign(b.data() + p, n); p += n; }
+                            return s;
+                        }
+                    };
+                    for (int w = 0; w < kPW; ++w) {
+                        PReader rd{bufs[w]};
+                        std::uint32_t nd = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nd; ++j) {
+                            std::uint32_t oi = rd.get_u32();
+                            if (oi < type_slots.size()) type_slots[oi] = rd.get_str();
+                        }
+                        std::uint32_t nub = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nub; ++j) {
+                            std::uint32_t fi = rd.get_u32();
+                            std::string s = rd.get_str();
+                            if (fi < unit_bodies.size()) unit_bodies[fi] += s;
+                        }
+                        std::uint32_t nos = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nos; ++j) deferred_out_of_line.push_back(rd.get_str());
+                        std::uint32_t ng = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ng; ++j) {
+                            std::string k = rd.get_str(), a = rd.get_str(), b = rd.get_str();
+                            mem_get_helpers.try_emplace(std::move(k), std::make_pair(std::move(a), std::move(b)));
+                        }
+                        std::uint32_t nge = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nge; ++j) {
+                            std::string k = rd.get_str(), a = rd.get_str(), b = rd.get_str();
+                            mem_get_ext_helpers.try_emplace(std::move(k), std::make_pair(std::move(a), std::move(b)));
+                        }
+                        std::uint32_t ns = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ns; ++j) mem_set_helpers.insert(rd.get_str());
+                        std::uint32_t ns0 = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ns0; ++j) mem_set0_helpers.insert(rd.get_str());
+                        std::uint32_t nc = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nc; ++j) {
+                            std::string k = rd.get_str(), v = rd.get_str();
+                            mem_call_helpers.try_emplace(std::move(k), std::move(v));
+                        }
+                        std::uint32_t nmc = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nmc; ++j) mem_mcall_helpers.insert(rd.get_str());
+                        std::uint32_t ng2 = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ng2; ++j) {
+                            std::string k = rd.get_str(), v = rd.get_str();
+                            mem_get2_helpers.try_emplace(std::move(k), std::move(v));
+                        }
+                        std::uint32_t nce = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nce; ++j) mem_ce_helpers.insert(rd.get_str());
+                        std::uint32_t nsp = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nsp; ++j) mem_sp_helpers.insert(rd.get_str());
+                        std::uint32_t noc = rd.get_u32();
+                        for (std::uint32_t j = 0; j < noc; ++j) mem_oc_helpers.insert(rd.get_str());
+                    }
+                    for (std::size_t oi : par_indices) emitted_types.insert(ordered[oi]);
+                } else {
+                    for (std::size_t oi : par_indices) {
+                        std::string saved_out;
+                        saved_out.swap(out);
+                        out.clear();
+                        emit_type(types[ordered[oi]]);
+                        emitted_types.insert(ordered[oi]);
+                        type_slots[oi] = std::move(out);
+                        out.swap(saved_out);
+                    }
+                }
+            }
+            if (_cg_tm) std::fprintf(stderr, "  [cg] parallel_leaf_types(%zu): %.3fs\n", par_indices.size(),
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - _tp0).count());
+        }
+        {
+            std::size_t add_sz = 0;
+            for (const auto& ts : type_slots) add_sz += ts.size();
+            out.reserve(out.size() + add_sz);
+            for (const auto& ts : type_slots) out += ts;
         }
 
+        if (_cg_tm) std::fprintf(stderr, "  [cg] emit_types: %.3fs (proxy=%.3fs swift=%.3fs)\n", _cg_s(), _t_proxy, _t_swift);
         // Emit any remaining deferred qualified top-level typealiases and composition wrappers after all structs are complete
         for (const auto& [cname, cinfo] : comp_type_defs) {
             if (!comp_emitted.contains(cname)) {
@@ -16822,54 +17236,310 @@ struct Codegen {
             }
         }
 
+        // Lower all deferred unit method/init/prop bodies (in parallel via CoW fork when >= 64)
+        if (!deferred_unit_bodies.empty()) {
+            const auto _td0 = _cg_tm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            auto run_one_deferred = [&](const DeferredUnitBody& db, std::string& dst) {
+                std::string saved_out;
+                saved_out.swap(out);
+                out.clear();
+                out.reserve(512);
+                indent_level = 1;
+                current_type = db.current_type;
+                current_super = db.current_super;
+                current_ret_type = db.current_ret_type;
+                current_type_stack = db.current_type_stack;
+                super_type_stack = db.super_type_stack;
+                current_generic_params.clear();
+                local_var_types = db.local_var_types;
+                current_param_names = db.current_param_names;
+                local_ref_vars = db.local_ref_vars;
+                if (db.shared_ptr_fields) shared_ptr_field_names = *db.shared_ptr_fields;
+                else shared_ptr_field_names.clear();
+                in_static_member = db.is_static;
+                in_init_body = db.is_init;
+                in_unit_body = true;
+                out += db.header;
+                emit_stmt_list(*db.body, db.implicit_ret);
+                out += "}\n\n";
+                dst += out;
+                in_unit_body = false;
+                in_init_body = false;
+                in_static_member = false;
+                out.swap(saved_out);
+            };
+            if (deferred_unit_bodies.size() < 64) {
+                for (const auto& db : deferred_unit_bodies) run_one_deferred(db, unit_bodies[db.file_idx]);
+            } else {
+                constexpr int kW = 4;
+                int pfds[kW][2];
+                pid_t pids[kW];
+                std::fflush(nullptr);
+                bool fork_ok = true;
+                for (int w = 0; w < kW; ++w) {
+                    if (::pipe(pfds[w]) != 0) { fork_ok = false; break; }
+                    pid_t pid = ::fork();
+                    if (pid < 0) { fork_ok = false; break; }
+                    if (pid == 0) {
+                        for (int j = 0; j <= w; ++j) ::close(pfds[j][0]);
+                        for (int j = 0; j < w; ++j) ::close(pfds[j][1]);
+                        mem_get_helpers.clear();
+                        mem_get_ext_helpers.clear();
+                        mem_set_helpers.clear();
+                        mem_set0_helpers.clear();
+                        mem_call_helpers.clear();
+                        mem_mcall_helpers.clear();
+                        mem_get2_helpers.clear();
+                        mem_ce_helpers.clear();
+                        mem_sp_helpers.clear();
+                        mem_oc_helpers.clear();
+                        std::string payload;
+                        payload.reserve(8 * 1024 * 1024);
+                        auto put_u32 = [&](std::uint32_t v) {
+                            payload.append(reinterpret_cast<const char*>(&v), 4);
+                        };
+                        auto put_str = [&](const std::string& s) {
+                            put_u32(static_cast<std::uint32_t>(s.size()));
+                            payload.append(s.data(), s.size());
+                        };
+                        std::vector<std::pair<std::uint32_t, std::string>> items;
+                        items.reserve(deferred_unit_bodies.size() / kW + 16);
+                        for (std::size_t i = static_cast<std::size_t>(w); i < deferred_unit_bodies.size(); i += kW) {
+                            std::string s;
+                            run_one_deferred(deferred_unit_bodies[i], s);
+                            items.emplace_back(static_cast<std::uint32_t>(deferred_unit_bodies[i].file_idx), std::move(s));
+                        }
+                        put_u32(static_cast<std::uint32_t>(items.size()));
+                        for (const auto& [fi, s] : items) { put_u32(fi); put_str(s); }
+                        put_u32(static_cast<std::uint32_t>(mem_get_helpers.size()));
+                        for (const auto& [k, v] : mem_get_helpers) { put_str(k); put_str(v.first); put_str(v.second); }
+                        put_u32(static_cast<std::uint32_t>(mem_get_ext_helpers.size()));
+                        for (const auto& [k, v] : mem_get_ext_helpers) { put_str(k); put_str(v.first); put_str(v.second); }
+                        put_u32(static_cast<std::uint32_t>(mem_set_helpers.size()));
+                        for (const auto& k : mem_set_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_set0_helpers.size()));
+                        for (const auto& k : mem_set0_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_call_helpers.size()));
+                        for (const auto& [k, v] : mem_call_helpers) { put_str(k); put_str(v); }
+                        put_u32(static_cast<std::uint32_t>(mem_mcall_helpers.size()));
+                        for (const auto& k : mem_mcall_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_get2_helpers.size()));
+                        for (const auto& [k, v] : mem_get2_helpers) { put_str(k); put_str(v); }
+                        put_u32(static_cast<std::uint32_t>(mem_ce_helpers.size()));
+                        for (const auto& k : mem_ce_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_sp_helpers.size()));
+                        for (const auto& k : mem_sp_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(mem_oc_helpers.size()));
+                        for (const auto& k : mem_oc_helpers) put_str(k);
+                        std::size_t off = 0;
+                        while (off < payload.size()) {
+                            ssize_t n = ::write(pfds[w][1], payload.data() + off, payload.size() - off);
+                            if (n <= 0) { if (errno == EINTR) continue; break; }
+                            off += static_cast<std::size_t>(n);
+                        }
+                        ::close(pfds[w][1]);
+                        ::_exit(0);
+                    }
+                    ::close(pfds[w][1]);
+                    pids[w] = pid;
+                }
+                if (fork_ok) {
+                    std::vector<std::string> bufs(kW);
+                    std::vector<std::thread> readers;
+                    readers.reserve(kW);
+                    for (int w = 0; w < kW; ++w) {
+                        readers.emplace_back([&, w]() {
+                            bufs[w].reserve(8 * 1024 * 1024);
+                            char tmp[65536];
+                            for (;;) {
+                                ssize_t n = ::read(pfds[w][0], tmp, sizeof(tmp));
+                                if (n > 0) bufs[w].append(tmp, static_cast<std::size_t>(n));
+                                else if (n == 0) break;
+                                else if (errno != EINTR) break;
+                            }
+                            ::close(pfds[w][0]);
+                        });
+                    }
+                    for (auto& th : readers) th.join();
+                    for (int w = 0; w < kW; ++w) {
+                        int st = 0;
+                        while (::waitpid(pids[w], &st, 0) < 0 && errno == EINTR) {}
+                    }
+                    struct Reader {
+                        const std::string& b;
+                        std::size_t p = 0;
+                        std::uint32_t get_u32() {
+                            std::uint32_t v = 0;
+                            if (p + 4 <= b.size()) { std::memcpy(&v, b.data() + p, 4); p += 4; }
+                            return v;
+                        }
+                        std::string get_str() {
+                            std::uint32_t n = get_u32();
+                            std::string s;
+                            if (p + n <= b.size()) { s.assign(b.data() + p, n); p += n; }
+                            return s;
+                        }
+                    };
+                    std::vector<std::vector<std::pair<std::uint32_t, std::string>>> w_items(kW);
+                    for (int w = 0; w < kW; ++w) {
+                        Reader rd{bufs[w]};
+                        std::uint32_t ni = rd.get_u32();
+                        w_items[w].reserve(ni);
+                        for (std::uint32_t j = 0; j < ni; ++j) {
+                            std::uint32_t fi = rd.get_u32();
+                            w_items[w].emplace_back(fi, rd.get_str());
+                        }
+                        std::uint32_t ng = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ng; ++j) {
+                            std::string k = rd.get_str(), a = rd.get_str(), b = rd.get_str();
+                            mem_get_helpers.try_emplace(std::move(k), std::make_pair(std::move(a), std::move(b)));
+                        }
+                        std::uint32_t nge = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nge; ++j) {
+                            std::string k = rd.get_str(), a = rd.get_str(), b = rd.get_str();
+                            mem_get_ext_helpers.try_emplace(std::move(k), std::make_pair(std::move(a), std::move(b)));
+                        }
+                        std::uint32_t ns = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ns; ++j) mem_set_helpers.insert(rd.get_str());
+                        std::uint32_t ns0 = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ns0; ++j) mem_set0_helpers.insert(rd.get_str());
+                        std::uint32_t nc = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nc; ++j) {
+                            std::string k = rd.get_str(), v = rd.get_str();
+                            mem_call_helpers.try_emplace(std::move(k), std::move(v));
+                        }
+                        std::uint32_t nmc = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nmc; ++j) mem_mcall_helpers.insert(rd.get_str());
+                        std::uint32_t ng2 = rd.get_u32();
+                        for (std::uint32_t j = 0; j < ng2; ++j) {
+                            std::string k = rd.get_str(), v = rd.get_str();
+                            mem_get2_helpers.try_emplace(std::move(k), std::move(v));
+                        }
+                        std::uint32_t nce = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nce; ++j) mem_ce_helpers.insert(rd.get_str());
+                        std::uint32_t nsp = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nsp; ++j) mem_sp_helpers.insert(rd.get_str());
+                        std::uint32_t noc = rd.get_u32();
+                        for (std::uint32_t j = 0; j < noc; ++j) mem_oc_helpers.insert(rd.get_str());
+                    }
+                    std::size_t max_len = 0;
+                    for (int w = 0; w < kW; ++w) if (w_items[w].size() > max_len) max_len = w_items[w].size();
+                    for (std::size_t j = 0; j < max_len; ++j) {
+                        for (int w = 0; w < kW; ++w) {
+                            if (j < w_items[w].size()) unit_bodies[w_items[w][j].first] += w_items[w][j].second;
+                        }
+                    }
+                } else {
+                    for (const auto& db : deferred_unit_bodies) run_one_deferred(db, unit_bodies[db.file_idx]);
+                }
+            }
+            if (_cg_tm) std::fprintf(stderr, "  [cg] parallel_bodies(%zu): %.3fs\n", deferred_unit_bodies.size(),
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - _td0).count());
+        }
+
         if (!mem_get_helpers.empty() || !mem_get_ext_helpers.empty() ||
-            !mem_set_helpers.empty() || !mem_set0_helpers.empty() || !mem_call_helpers.empty()) {
+            !mem_set_helpers.empty() || !mem_set0_helpers.empty() || !mem_call_helpers.empty() ||
+            !mem_mcall_helpers.empty() || !mem_get2_helpers.empty() || !mem_ce_helpers.empty() || !mem_sp_helpers.empty() || !mem_oc_helpers.empty()) {
             out += "\nnamespace _ftlc_mem {\n";
             for (const auto& [sm, br] : mem_get_helpers) {
-                out += "template <typename _R> [[gnu::always_inline]] inline decltype(auto) _g_" + sm + "(_R&& _r) { "
-                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*> || requires { typename std::decay_t<_R>::_is_ftlc_dot; }) { return swiftrt::Any(); } "
+                out += "template <typename _R> inline decltype(auto) _g_" + sm + "(_R&& _r) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any> || std::is_same_v<_D, void*> || requires { typename _D::_is_ftlc_dot; }) { return swiftrt::Any(); } "
+                       "else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { "
+                       "if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); } "
+                       "else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); } "
+                       "else { return swiftrt::Any(); } } "
                        "else if constexpr (requires { _r._fld_" + sm + "; }) { return (_r._fld_" + sm + "); } "
                        "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
-                       "else if constexpr (requires { _r." + sm + "(); }) { return _r." + sm + "(); } "
-                       "else if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
-                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); }" + br.first +
+                       "else if constexpr (requires { _r." + sm + "(); }) { return _r." + sm + "(); }" + br.first +
                        " else if constexpr (requires { _r." + sm + "; }) { if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } }" + br.second +
                        " else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); }"
                        " else { return auto(_r." + sm + "); } }\n";
             }
             for (const auto& [sm, br] : mem_get_ext_helpers) {
-                out += "template <typename _R> [[gnu::always_inline]] inline decltype(auto) _ge_" + sm + "(_R&& _r) { "
-                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*> || requires { typename std::decay_t<_R>::_is_ftlc_dot; }) { return swiftrt::Any(); } "
+                out += "template <typename _R> inline decltype(auto) _ge_" + sm + "(_R&& _r) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any> || std::is_same_v<_D, void*> || requires { typename _D::_is_ftlc_dot; }) { return swiftrt::Any(); } "
+                       "else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { "
+                       "if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); } "
+                       "else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); } "
+                       "else { return swiftrt::Any(); } } "
                        "else if constexpr (requires { _r._fld_" + sm + "; }) { return (_r._fld_" + sm + "); } "
                        "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
                        "else if constexpr (requires { _r." + sm + "(); }) { return _r." + sm + "(); } "
-                       "else if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
-                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); } "
                        "else if constexpr (requires { _r." + sm + "; }) { if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } else { return auto(_r." + sm + "); } }" + br.first + br.second +
                        " else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); } else { return swiftrt::Any(); } }\n";
             }
             for (const auto& sm : mem_set_helpers) {
-                out += "template <typename _R, typename _V> [[gnu::always_inline]] inline void _s_" + sm + "(_R&& _r, _V&& _v) { "
-                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*>) {} "
+                out += "template <typename _R, typename _V> inline void _s_" + sm + "(_R&& _r, _V&& _v) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any> || std::is_same_v<_D, void*>) {} "
+                       "else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { if constexpr (requires { _r->" + sm + " = _v; }) { if (_r) _r->" + sm + " = _v; } else if constexpr (requires { _r->set_" + sm + "(_v); }) { if (_r) _r->set_" + sm + "(_v); } } "
                        "else if constexpr (requires { _r.set_" + sm + "(_v); }) _r.set_" + sm + "(_v); "
                        "else if constexpr (requires { _r._fld_" + sm + " = _v; }) _r._fld_" + sm + " = _v; "
-                       "else if constexpr (requires { _r." + sm + " = _v; }) _r." + sm + " = _v; "
-                       "else if constexpr (requires { _r->" + sm + " = _v; }) { if (_r) _r->" + sm + " = _v; } }\n";
+                       "else if constexpr (requires { _r." + sm + " = _v; }) _r." + sm + " = _v; }\n";
             }
             for (const auto& sm : mem_set0_helpers) {
-                out += "template <typename _R> [[gnu::always_inline]] inline void _s0_" + sm + "(_R&& _r) { "
-                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any> || std::is_same_v<std::decay_t<_R>, void*>) {} "
+                out += "template <typename _R> inline void _s0_" + sm + "(_R&& _r) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any> || std::is_same_v<_D, void*>) {} "
                        "else if constexpr (requires { _r.set_" + sm + "(swiftrt::Any{}); }) _r.set_" + sm + "(swiftrt::Any{}); "
                        "else if constexpr (requires { _r._fld_" + sm + " = {}; }) _r._fld_" + sm + " = {}; "
                        "else if constexpr (requires { _r." + sm + " = {}; }) _r." + sm + " = {}; }\n";
             }
             for (const auto& [alt, sm] : mem_call_helpers) {
-                out += "template <typename _R, typename... _As> [[gnu::always_inline]] inline decltype(auto) _c_" + alt + "(_R&& _r, _As&&... _a) { "
-                       "if constexpr (std::is_same_v<std::decay_t<_R>, swiftrt::Any>) { return swiftrt::Any(); } "
+                out += "template <typename _R, typename... _As> inline decltype(auto) _c_" + alt + "(_R&& _r, _As&&... _a) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any>) { return swiftrt::Any(); } "
+                       "else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { if constexpr (requires { _r->" + sm + "(_a...); }) { return _r->" + sm + "(_a...); } else { return swiftrt::Any(); } } "
                        "else if constexpr (requires { _r." + alt + "(_a...); }) { return _r." + alt + "(_a...); } "
                        "else if constexpr (requires { _r." + sm + "(_a...); }) { return _r." + sm + "(_a...); } "
-                       "else if constexpr (requires { _r->" + sm + "(_a...); }) { return _r->" + sm + "(_a...); } "
                        "else { return swiftrt::Any(); } }\n";
+            }
+            for (const auto& m : mem_mcall_helpers) {
+                out += "template <typename _R, typename... _As> inline decltype(auto) _mc_" + m + "(_R&& _r, _As&&... _a) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any> || std::is_same_v<_D, void*> || std::is_same_v<_D, ::ftlc_bridge::ObjCObject>) { return swiftrt::Any{}; } "
+                       "else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { return _r->" + m + "(std::forward<_As>(_a)...); } "
+                       "else { return _r." + m + "(std::forward<_As>(_a)...); } }\n";
+            }
+            for (const auto& [sm, mref] : mem_get2_helpers) {
+                out += "template <typename _R> inline decltype(auto) _g2_" + sm + "(_R&& _r) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any> || std::is_same_v<_D, void*>) { return swiftrt::Any{}; } "
+                       "else if constexpr (requires { _r." + sm + "._is_swiftrt_fn; }) { return (_r." + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "(); }) { return _r." + sm + "(); } "
+                       "else if constexpr (requires { _r.has_value(); _r->" + sm + "(); }) { return _r.has_value() ? std::optional(_r->" + sm + "()) : std::nullopt; } "
+                       "else if constexpr (requires { _r.has_value(); _r->" + sm + "; }) { return _r.has_value() ? std::optional(_r->" + sm + ") : std::nullopt; } "
+                       "else if constexpr (requires { _r->" + sm + "(); }) { return _r->" + sm + "(); } "
+                       "else if constexpr (requires { _r->" + sm + "; }) { return (_r->" + sm + "); } "
+                       "else if constexpr (requires { &_r." + sm + "; }) { return (_r." + sm + "); } "
+                       "else if constexpr (requires { _r." + sm + "; }) { return auto(_r." + sm + "); } "
+                       "else if constexpr (requires { _ftlc_ext::" + sm + "(_r); }) { return _ftlc_ext::" + sm + "(_r); }" +
+                       mref + " else { return auto(_r." + sm + "); } }\n";
+            }
+            for (const auto& sm : mem_ce_helpers) {
+                out += "template <typename _R, typename... _As> inline decltype(auto) _ce_" + sm + "(_R&& _r, _As&&... _a) { "
+                       "using _D = std::decay_t<_R>; "
+                       "if constexpr (std::is_same_v<_D, swiftrt::Any>) { return swiftrt::Any(); } "
+                       "else if constexpr (std::is_pointer_v<_D> || swiftrt::is_ref_v<_D>) { if constexpr (requires { _r->" + sm + "(_a...); }) { return _r->" + sm + "(_a...); } else if constexpr (requires { _ftlc_ext::" + sm + "(_r, _a...); }) { return _ftlc_ext::" + sm + "(_r, _a...); } else { return swiftrt::Any(); } } "
+                       "else if constexpr (requires { _r." + sm + "(_a...); }) { return _r." + sm + "(_a...); } "
+                       "else if constexpr (requires { _ftlc_ext::" + sm + "(_r, _a...); }) { return _ftlc_ext::" + sm + "(_r, _a...); } "
+                       "else if constexpr (requires { _ftlc_ext::" + sm + "(const_cast<_D&>(_r), _a...); }) { return _ftlc_ext::" + sm + "(const_cast<_D&>(_r), _a...); } "
+                       "else { return swiftrt::Any(); } }\n";
+            }
+            for (const auto& sm : mem_sp_helpers) {
+                out += "template <typename _T> inline decltype(auto) _sp_" + sm + "() { "
+                       "if constexpr (requires { _T::" + sm + "(); }) return _T::" + sm + "(); else return (_T::" + sm + "); }\n";
+            }
+            for (const auto& sm : mem_oc_helpers) {
+                out += "template <typename _B> inline decltype(auto) _oc_" + sm + "(_B&& _b) { "
+                       "return swiftrt::opt_chain(std::forward<_B>(_b), [](const auto& _v) { "
+                       "if constexpr (requires { _v." + sm + "(); }) return _v." + sm + "(); "
+                       "else if constexpr (requires { _v." + sm + "; }) return _v." + sm + "; "
+                       "else return swiftrt::Any{}; }); }\n";
             }
             out += "}  // namespace _ftlc_mem\n";
         }

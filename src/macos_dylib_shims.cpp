@@ -1,14 +1,12 @@
 // General-purpose macOS system dylib runtime shims for ftlc whole-program linking.
 // Resolves macOS-only libSystem.B / CoreGraphics / Security / libicucore SPIs via dlopen/dlsym.
 #define FTLC_MACHO_SHARD_IMPL 1
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
-#include <regex>
-#include <sstream>
+#include <cstring>
+#include <dirent.h>
 #include <string>
 #include <sys/types.h>
 #include "ftlc_objc.hpp"
@@ -59,17 +57,21 @@ static __attribute__((noinline)) int preload_macos_frameworks() {
         char buf[4096];
         std::uint32_t sz = sizeof(buf);
         if (get_exe(buf, &sz) == 0) {
-            std::error_code ec;
-            auto fw_dir = std::filesystem::path(buf).parent_path().parent_path() / "Frameworks";
-            if (std::filesystem::is_directory(fw_dir, ec)) {
-                for (const auto& entry : std::filesystem::directory_iterator(fw_dir, ec)) {
-                    auto p = entry.path();
-                    if (p.extension() == ".framework") {
-                        auto bin = p / p.stem();
-                        if (std::filesystem::exists(bin, ec)) {
+            std::string ep(buf);
+            auto s1 = ep.rfind('/');
+            auto s2 = (s1 != std::string::npos && s1 > 0) ? ep.rfind('/', s1 - 1) : std::string::npos;
+            if (s2 != std::string::npos) {
+                std::string fw_dir = ep.substr(0, s2) + "/Frameworks";
+                if (DIR* d = ::opendir(fw_dir.c_str())) {
+                    while (struct dirent* ent = ::readdir(d)) {
+                        std::string nm(ent->d_name);
+                        if (nm.size() > 10 && nm.ends_with(".framework")) {
+                            std::string stem = nm.substr(0, nm.size() - 10);
+                            std::string bin = fw_dir + "/" + nm + "/" + stem;
                             ::ftlc_objc::dlopen(bin.c_str(), 1);
                         }
                     }
+                    ::closedir(d);
                 }
             }
         }

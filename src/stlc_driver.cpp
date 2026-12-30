@@ -13,6 +13,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -54,7 +55,7 @@ std::string extract_id_prefix(const std::string& line) {
     return id;
 }
 
-int run_cmd(const std::vector<std::string>& args, std::string* captured = nullptr, int close_in_parent_fd = -1) {
+int run_cmd(const std::vector<std::string>& args, std::string* captured = nullptr, int close_in_parent_fd = -1, bool low_prio = false) {
     static std::mutex fork_mu;
     int pipefd[2] = {-1, -1};
     pid_t pid = -1;
@@ -77,8 +78,17 @@ int run_cmd(const std::vector<std::string>& args, std::string* captured = nullpt
                 close(pipefd[1]);
             }
             setenv("FTLC_CACHE", "1", 0);
+            if (low_prio) setpriority(PRIO_PROCESS, 0, 15);
             std::vector<char*> cargs;
-            cargs.reserve(args.size() + 1);
+            cargs.reserve(args.size() + 4);
+            static char tp_bin[] = "taskpolicy";
+            static char tp_flag[] = "-c";
+            static char tp_cls[] = "utility";
+            if (low_prio && !std::getenv("STLC_NO_QOS")) {
+                cargs.push_back(tp_bin);
+                cargs.push_back(tp_flag);
+                cargs.push_back(tp_cls);
+            }
             for (const auto& s : args) cargs.push_back(const_cast<char*>(s.data()));
             cargs.push_back(nullptr);
             execvp(cargs[0], cargs.data());
@@ -95,6 +105,8 @@ int run_cmd(const std::vector<std::string>& args, std::string* captured = nullpt
         if (captured) close(pipefd[0]);
         return 1;
     }
+    const auto t0_cmd = std::chrono::steady_clock::now();
+    static const auto t_proc_base = std::chrono::steady_clock::now();
     if (captured) {
         char buf[8192];
         ssize_t r;
@@ -104,7 +116,24 @@ int run_cmd(const std::vector<std::string>& args, std::string* captured = nullpt
         close(pipefd[0]);
     }
     int status = 0;
-    waitpid(pid, &status, 0);
+    struct rusage ru{};
+    wait4(pid, &status, 0, &ru);
+    if (std::getenv("STLC_CPU_TRACE")) {
+        const auto t1_cmd = std::chrono::steady_clock::now();
+        double s0 = std::chrono::duration<double>(t0_cmd - t_proc_base).count();
+        double s1 = std::chrono::duration<double>(t1_cmd - t_proc_base).count();
+        double u = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1e-6;
+        double sy = ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1e-6;
+        std::string tag = fs::path(args[0]).filename().string();
+        for (std::size_t ai = 1; ai < args.size(); ++ai) {
+            if (args[ai] == "-o" && ai + 1 < args.size()) { tag += ":" + fs::path(args[ai + 1]).filename().string(); break; }
+            if (args[ai] == "--batch-manifest") { tag += ":batch"; break; }
+            if (args[ai] == "--swift-c-decls") { tag += ":c-decls"; break; }
+            if (args[ai] == "--emit-shards") { tag += ":shards"; break; }
+        }
+        std::fprintf(stderr, "[trace] %5.2f->%5.2f (wall %4.2fs | user %5.2fs | sys %4.2fs | rss %4.0fMB) %s\n",
+                     s0, s1, s1 - s0, u, sy, ru.ru_maxrss / (1024.0 * 1024.0), tag.c_str());
+    }
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }
 
@@ -792,8 +821,7 @@ int main(int argc, char** argv) {
         if (!rtasks.empty()) {
             const std::string ibtool_bin = resolve_xcode_usr_tool("ibtool");
             const std::string actool_bin = resolve_xcode_usr_tool("actool");
-            unsigned rnt = std::thread::hardware_concurrency();
-            if (rnt == 0) rnt = 8;
+            unsigned rnt = 3;
             if (rnt > rtasks.size()) rnt = static_cast<unsigned>(rtasks.size());
             auto next_rt = std::make_shared<std::atomic<std::size_t>>(0);
             auto rtasks_sp = std::make_shared<std::vector<ResTask>>(std::move(rtasks));
@@ -809,19 +837,19 @@ int main(int argc, char** argv) {
                             std::string ext = p.extension().string();
                             fs::path out_nib = res_dir / (p.stem().string() + (ext == ".storyboard" ? ".storyboardc" : ".nib"));
                             std::string log;
-                            run_cmd({ibtool_bin, "--compile", out_nib.string(), xib}, &log);
+                            run_cmd({ibtool_bin, "--compile", out_nib.string(), xib}, &log, -1, true);
                         } else if (rt.kind == 1) {
                             std::string log;
                             std::vector<std::string> ac = {actool_bin, "--compile", res_dir.string(), "--platform", "macosx", "--minimum-deployment-target", "13.0"};
                             for (const auto& a : mf.xcassets_dirs) ac.push_back(a);
-                            run_cmd(ac, &log);
+                            run_cmd(ac, &log, -1, true);
                         } else if (rt.kind == 2) {
                             const fs::path& fw = mf.embedded_frameworks[rt.idx];
                             const fs::path dst = fw_dir / fw.filename();
                             std::error_code ec;
                             if (fs::exists(dst, ec)) fs::remove_all(dst, ec);
                             std::string cplog;
-                            if (run_cmd({"/bin/cp", "-cR", fw.string(), dst.string()}, &cplog) != 0) {
+                            if (run_cmd({"/bin/cp", "-cR", fw.string(), dst.string()}, &cplog, -1, true) != 0) {
                                 fs::copy(fw, dst,
                                          fs::copy_options::recursive | fs::copy_options::overwrite_existing | fs::copy_options::copy_symlinks, ec);
                             }
@@ -862,18 +890,30 @@ int main(int argc, char** argv) {
     const auto t_trans = std::chrono::steady_clock::now();
     const fs::path bridging_c_decls = sdk_dir / "bridging_c_decls.hpp";
     bool objc_shards_overlapped = false;
+    bool swift_shards_overlapped = false;
     std::vector<std::string> overlapped_shard_objs;
     std::vector<std::string> overlapped_shard_logs;
     std::vector<std::string> overlapped_objc_main;
+    std::vector<fs::path> overlapped_swift_objs;
+    std::vector<std::string> overlapped_swift_logs;
+    std::atomic<int> overlapped_swift_fail{0};
     std::unordered_set<std::string> overlapped_c_sources;
     std::atomic<int> overlapped_shard_fail{0};
     std::vector<std::thread> overlapped_sh_pool;
+    std::vector<std::thread> overlapped_sw_pool;
     auto t_osh_start = std::chrono::steady_clock::now();
+    auto t_swsh_start = std::chrono::steady_clock::now();
     auto join_overlapped_objc_shards = [&]() {
         for (auto& th : overlapped_sh_pool) {
             if (th.joinable()) th.join();
         }
         overlapped_sh_pool.clear();
+    };
+    auto join_overlapped_swift_shards = [&]() {
+        for (auto& th : overlapped_sw_pool) {
+            if (th.joinable()) th.join();
+        }
+        overlapped_sw_pool.clear();
     };
     if (!mf.swift_files.empty()) {
         // Pre-write secondary *-Swift.h forwarders in parallel while bridging header transpiles
@@ -899,18 +939,21 @@ int main(int argc, char** argv) {
             }
         });
         if (!mf.bridging_header.empty() && fs::exists(mf.bridging_header)) {
+            const auto t_br = std::chrono::steady_clock::now();
             std::string log;
             if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--swift-c-decls",
                          "--sdk-dir", sdk_dir.string(),
                          "--inc-dirs-file", inc_dirs_file.string(),
                          "-o", bridging_c_decls.string(),
                          mf.bridging_header}, &log) != 0) {
-                fwd_th.join();
+                if (fwd_th.joinable()) fwd_th.join();
                 std::fprintf(stderr, "stlc: bridging header transpilation failed:\n%s\n", log.c_str());
                 return 1;
             }
+            if (std::getenv("STLC_TIME")) {
+                std::fprintf(stderr, "  [stlc] bridging_c_decls: %.2fs\n", elapsed_s(t_br));
+            }
         }
-        fwd_th.join();
 
         int ready_pipe[2] = {-1, -1};
         const bool overlap_objc = !mf.objc_files.empty() && (::pipe(ready_pipe) == 0);
@@ -918,6 +961,9 @@ int main(int argc, char** argv) {
             fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
         }
 
+        const int esh_swift = std::max(1, std::min(8, std::atoi(std::getenv("STLC_SW_SHARDS") ? std::getenv("STLC_SW_SHARDS") : "4")));
+        const bool direct_swift_shards = !no_link && mf.swift_files.size() >= 64 && !std::getenv("STLC_NO_SHARD_SWIFT");
+        const bool use_fork_shards = direct_swift_shards && !std::getenv("STLC_NO_FORK_SHARDS");
         std::vector<std::string> sw_args = {
             (stlc_bin_dir / "swift2ftlc").string(),
             "--sdk-dir", sdk_dir.string(),
@@ -926,6 +972,15 @@ int main(int argc, char** argv) {
             "--emit-units", gen_swift_dir.string(),
             "--manifest", swift_manifest_file.string()
         };
+        if (direct_swift_shards) {
+            sw_args.push_back("--emit-shards");
+            sw_args.push_back(std::to_string(esh_swift));
+            if (use_fork_shards) sw_args.push_back("--emit-fork-bundle");
+            for (const auto& h : extra_headers) {
+                sw_args.push_back("--extra-header");
+                sw_args.push_back(fs::weakly_canonical(h).string());
+            }
+        }
         if (overlap_objc) {
             sw_args.push_back("--objc-header-ready-fd");
             sw_args.push_back(std::to_string(ready_pipe[1]));
@@ -946,10 +1001,181 @@ int main(int argc, char** argv) {
             int sw_rc = 1;
             std::thread sw_th([&]() {
                 sw_rc = run_cmd(sw_args, &sw_log, ready_pipe[1]);
+                if (std::getenv("STLC_SW_TIME") && !sw_log.empty()) {
+                    std::fprintf(stderr, "%s", sw_log.c_str());
+                }
+                if (sw_rc == 0 && !no_link && !std::getenv("STLC_NO_SHARD_SWIFT")) {
+                    const std::string sw_j = std::getenv("STLC_SW_J") ? std::getenv("STLC_SW_J") : "1";
+                    if (use_fork_shards && fs::exists(gen_swift_dir / "swift_fork_bundle.cpp")) {
+                        t_swsh_start = std::chrono::steady_clock::now();
+                        overlapped_swift_objs.resize(static_cast<std::size_t>(esh_swift));
+                        overlapped_swift_logs.resize(1);
+                        std::string out_list;
+                        for (int s = 0; s < esh_swift; ++s) {
+                            char namebuf[64];
+                            std::snprintf(namebuf, sizeof(namebuf), "swift_shard_%02d.o", s);
+                            fs::path obj = obj_swift_dir / namebuf;
+                            overlapped_swift_objs[static_cast<std::size_t>(s)] = obj;
+                            if (s) out_list.push_back(',');
+                            out_list += obj.string();
+                        }
+                        fs::path bundle_src = gen_swift_dir / "swift_fork_bundle.cpp";
+                        overlapped_sw_pool.emplace_back([&, bundle_src, out_list, sw_j]() {
+                            std::vector<std::string> cmd = {
+                                "ftlc", "-std=c++23", opt_flag, "-w", "-j", sw_j, "--fork-shards", out_list, "-DFTLC_MACHO_SHARD",
+                                "-include", (inc_root / "darwin_compat.h").string(),
+                                "-I" + (inc_root / "darwin").string(),
+                                "-I" + inc_root.string(),
+                                "-I" + sdk_dir.string(),
+                                "-I" + gen_swift_dir.string()
+                            };
+                            if (std::getenv("STLC_FTLC_TIME")) cmd.insert(cmd.begin() + 1, "--time");
+                            if (std::getenv("STLC_PRINT_CMD")) {
+                                std::fprintf(stderr, "[cmd]");
+                                for (const auto& a : cmd) std::fprintf(stderr, " %s", a.c_str());
+                                std::fprintf(stderr, "\n");
+                            }
+                            for (const auto& d : defines) cmd.push_back("-D" + d);
+                            for (const auto& d : mf.inc_dirs) {
+                                cmd.push_back("-I");
+                                cmd.push_back(d);
+                            }
+                            cmd.push_back(bundle_src.string());
+                            const auto tk = std::chrono::steady_clock::now();
+                            if (run_cmd(cmd, &overlapped_swift_logs[0]) != 0) overlapped_swift_fail.store(1);
+                            if (std::getenv("STLC_TIME")) {
+                                std::fprintf(stderr, "  [stlc] swift_fork_shards(%d): %.2fs\n%s", esh_swift, elapsed_s(tk), overlapped_swift_logs[0].c_str());
+                            }
+                        });
+                        swift_shards_overlapped = true;
+                    } else if (direct_swift_shards && fs::exists(gen_swift_dir / "swift_shard_00.cpp")) {
+                        t_swsh_start = std::chrono::steady_clock::now();
+                        overlapped_swift_objs.resize(static_cast<std::size_t>(esh_swift));
+                        overlapped_swift_logs.resize(static_cast<std::size_t>(esh_swift));
+                        overlapped_sw_pool.reserve(static_cast<std::size_t>(esh_swift));
+                        for (int s = 0; s < esh_swift; ++s) {
+                            char namebuf[64];
+                            std::snprintf(namebuf, sizeof(namebuf), "swift_shard_%02d", s);
+                            fs::path src = gen_swift_dir / (std::string(namebuf) + ".cpp");
+                            fs::path obj = obj_swift_dir / (std::string(namebuf) + ".o");
+                            overlapped_swift_objs[static_cast<std::size_t>(s)] = obj;
+                            overlapped_sw_pool.emplace_back([&, s, src, obj, sw_j]() {
+                                std::vector<std::string> cmd = {
+                                    "ftlc", "-std=c++23", opt_flag, "-w", "-j", sw_j, "--macho-obj", "-DFTLC_MACHO_SHARD",
+                                    "-include", (inc_root / "darwin_compat.h").string(),
+                                    "-I" + (inc_root / "darwin").string(),
+                                    "-I" + inc_root.string(),
+                                    "-I" + sdk_dir.string(),
+                                    "-I" + gen_swift_dir.string()
+                                };
+                                for (const auto& d : defines) cmd.push_back("-D" + d);
+                                for (const auto& d : mf.inc_dirs) {
+                                    cmd.push_back("-I");
+                                    cmd.push_back(d);
+                                }
+                                cmd.push_back(src.string());
+                                cmd.push_back("-o");
+                                cmd.push_back(obj.string());
+                                const auto tk = std::chrono::steady_clock::now();
+                                if (run_cmd(cmd, &overlapped_swift_logs[static_cast<std::size_t>(s)]) != 0) overlapped_swift_fail.store(1);
+                                if (std::getenv("STLC_TIME")) {
+                                    std::fprintf(stderr, "  [stlc] swift_shard_%02d: %.2fs\n", s, elapsed_s(tk));
+                                }
+                            });
+                        }
+                        swift_shards_overlapped = true;
+                    } else {
+                    std::vector<fs::path> ufiles;
+                    for (const auto& ent : fs::directory_iterator(gen_swift_dir)) {
+                        if (ent.is_regular_file() && ent.path().extension() == ".cpp") ufiles.push_back(ent.path());
+                    }
+                    std::sort(ufiles.begin(), ufiles.end());
+                    if (ufiles.size() >= 64) {
+                        t_swsh_start = std::chrono::steady_clock::now();
+                        std::string extra_inc_pfx;
+                        for (const auto& h : extra_headers) {
+                            extra_inc_pfx += "#include \"" + fs::weakly_canonical(h).string() + "\"\n";
+                        }
+                        const int esh = std::max(1, std::min(8, std::atoi(std::getenv("STLC_SW_SHARDS") ? std::getenv("STLC_SW_SHARDS") : "3")));
+                        const fs::path shard_dir = obj_swift_dir / "_shards";
+                        fs::create_directories(shard_dir);
+                        std::vector<std::pair<std::uintmax_t, std::size_t>> sized;
+                        for (std::size_t i = 0; i < ufiles.size(); ++i) {
+                            std::error_code ec;
+                            std::uintmax_t sz = fs::file_size(ufiles[i], ec);
+                            if (ufiles[i].filename() == "zzzz_swift_objc_exports.cpp") sz /= 2;
+                            sized.emplace_back(sz, i);
+                        }
+                        std::sort(sized.rbegin(), sized.rend());
+                        std::vector<std::uintmax_t> load(static_cast<std::size_t>(esh), 0);
+                        std::vector<std::vector<std::size_t>> bins(static_cast<std::size_t>(esh));
+                        for (const auto& [sz, idx] : sized) {
+                            std::size_t best = 0;
+                            for (std::size_t b = 1; b < load.size(); ++b) if (load[b] < load[best]) best = b;
+                            bins[best].push_back(idx);
+                            load[best] += sz + 64;
+                        }
+                        overlapped_swift_objs.resize(static_cast<std::size_t>(esh));
+                        overlapped_swift_logs.resize(static_cast<std::size_t>(esh));
+                        overlapped_sw_pool.reserve(static_cast<std::size_t>(esh));
+                        for (int s = 0; s < esh; ++s) {
+                            auto& bin = bins[static_cast<std::size_t>(s)];
+                            std::sort(bin.begin(), bin.end());
+                            std::string body = extra_inc_pfx + "#include \"swift_decls.hpp\"\n";
+                            body.reserve(load[static_cast<std::size_t>(s)] + 256);
+                            for (std::size_t idx : bin) {
+                                std::string fname = ufiles[idx].filename().string();
+                                std::string content = read_all(ufiles[idx]);
+                                std::size_t start = 0;
+                                if (content.starts_with("#include \"swift_decls.hpp\"")) {
+                                    auto nl = content.find('\n');
+                                    start = (nl == std::string::npos) ? content.size() : nl + 1;
+                                }
+                                if (start < content.size()) {
+                                    body += "#line 2 \"" + fname + "\"\n";
+                                    body.append(content, start, content.size() - start);
+                                    if (body.back() != '\n') body.push_back('\n');
+                                }
+                            }
+                            char namebuf[64];
+                            std::snprintf(namebuf, sizeof(namebuf), "swift_shard_%02d", s);
+                            fs::path src = shard_dir / (std::string(namebuf) + ".cpp");
+                            fs::path obj = obj_swift_dir / (std::string(namebuf) + ".o");
+                            write_if_changed(src, body);
+                            overlapped_swift_objs[static_cast<std::size_t>(s)] = obj;
+                            overlapped_sw_pool.emplace_back([&, s, src, obj]() {
+                                std::vector<std::string> cmd = {
+                                    "ftlc", "-std=c++23", opt_flag, "-w", "-j", "2", "--macho-obj", "-DFTLC_MACHO_SHARD",
+                                    "-include", (inc_root / "darwin_compat.h").string(),
+                                    "-I" + (inc_root / "darwin").string(),
+                                    "-I" + inc_root.string(),
+                                    "-I" + sdk_dir.string(),
+                                    "-I" + gen_swift_dir.string()
+                                };
+                                for (const auto& d : defines) cmd.push_back("-D" + d);
+                                for (const auto& d : mf.inc_dirs) {
+                                    cmd.push_back("-I");
+                                    cmd.push_back(d);
+                                }
+                                cmd.push_back(src.string());
+                                cmd.push_back("-o");
+                                cmd.push_back(obj.string());
+                                const auto tk = std::chrono::steady_clock::now();
+                                if (run_cmd(cmd, &overlapped_swift_logs[static_cast<std::size_t>(s)]) != 0) overlapped_swift_fail.store(1);
+                                if (std::getenv("STLC_TIME")) {
+                                    std::fprintf(stderr, "  [stlc] swift_shard_%02d: %.2fs\n", s, elapsed_s(tk));
+                                }
+                            });
+                        }
+                        swift_shards_overlapped = true;
+                    }
+                    }
+                }
             });
             char ready_byte = 0;
             const ssize_t got = ::read(ready_pipe[0], &ready_byte, 1);
             ::close(ready_pipe[0]);
+            if (fwd_th.joinable()) fwd_th.join();
 
             int oc_rc = 0;
             std::string oc_log;
@@ -966,8 +1192,13 @@ int main(int argc, char** argv) {
                     oc_args.push_back("--prefix-header");
                     oc_args.push_back(mf.prefix_header);
                 }
-                oc_rc = run_cmd(oc_args, &oc_log);
+                const auto t_oc = std::chrono::steady_clock::now();
+                oc_rc = run_cmd(oc_args, &oc_log, -1, false);
+                if (std::getenv("STLC_TIME")) {
+                    std::fprintf(stderr, "  [stlc] objc2ftlc: %.2fs\n", elapsed_s(t_oc));
+                }
                 if (oc_rc == 0 && !no_link && !std::getenv("STLC_NO_SHARD_OBJC")) {
+                    const auto t_prep = std::chrono::steady_clock::now();
                     // Launch parallel Obj-C --macho-obj shards immediately while swift2ftlc finishes
                     std::vector<fs::path> gen_objc_files;
                     for (const auto& ent : fs::directory_iterator(gen_objc_dir)) {
@@ -1042,8 +1273,9 @@ int main(int argc, char** argv) {
                         };
                         for (std::size_t i = 0; i < non_cat_p.size(); ++i) visit(visit, i);
                         for (const auto& p : cat_p) push_p(p);
-                        // Also transpile any non-extern-"C" .c files into _c_tmp and include them in the shards
+                        // Also transpile any non-extern-"C" .c files into _c_tmp in parallel and include them in the shards
                         fs::path c_tmp_dir = obj_objc_dir / "_c_tmp";
+                        std::vector<std::size_t> c_ov_idx;
                         for (std::size_t ci = 0; ci < mf.c_files.size(); ++ci) {
                             fs::path cf(mf.c_files[ci]);
                             if (cf.extension() != ".c") continue;
@@ -1054,46 +1286,98 @@ int main(int argc, char** argv) {
                                 std::string htxt = read_all(hdr);
                                 if (!htxt.contains("extern \"C\"") && !htxt.contains("__BEGIN_DECLS")) native_c = false;
                             }
-                            if (native_c) continue;
+                            if (!native_c) c_ov_idx.push_back(ci);
+                        }
+                        if (!c_ov_idx.empty()) {
                             fs::create_directories(c_tmp_dir);
-                            fs::path tmp_cpp = c_tmp_dir / ("c_cpp_ov_" + std::to_string(ci) + ".cpp");
-                            std::string tlog;
-                            if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--sdk-dir", sdk_dir.string(),
-                                         "--inc-dirs-file", inc_dirs_file.string(), "-I", sdk_dir.string(),
-                                         "-o", tmp_cpp.string(), cf.string()}, &tlog) == 0) {
-                                ordered_oc.push_back(tmp_cpp.string());
-                                overlapped_c_sources.insert(mf.c_files[ci]);
+                            std::vector<std::string> c_ov_out(c_ov_idx.size());
+                            std::vector<std::thread> c_pool;
+                            c_pool.reserve(c_ov_idx.size());
+                            for (std::size_t k = 0; k < c_ov_idx.size(); ++k) {
+                                c_pool.emplace_back([&, k]() {
+                                    const std::size_t ci = c_ov_idx[k];
+                                    fs::path tmp_cpp = c_tmp_dir / ("c_cpp_ov_" + std::to_string(ci) + ".cpp");
+                                    std::string tlog;
+                                    if (run_cmd({(stlc_bin_dir / "objc2ftlc").string(), "--sdk-dir", sdk_dir.string(),
+                                                 "--inc-dirs-file", inc_dirs_file.string(), "-I", sdk_dir.string(),
+                                                 "-o", tmp_cpp.string(), mf.c_files[ci]}, &tlog) == 0) {
+                                        c_ov_out[k] = tmp_cpp.string();
+                                    }
+                                });
+                            }
+                            for (auto& th : c_pool) th.join();
+                            for (std::size_t k = 0; k < c_ov_idx.size(); ++k) {
+                                if (!c_ov_out[k].empty()) {
+                                    ordered_oc.push_back(std::move(c_ov_out[k]));
+                                    overlapped_c_sources.insert(mf.c_files[c_ov_idx[k]]);
+                                }
                             }
                         }
 
-                        const std::size_t n_sh = std::min<std::size_t>(4, std::max<std::size_t>(2, snt));
+                        if (std::getenv("STLC_TIME")) {
+                            std::fprintf(stderr, "  [stlc] objc_prep(apool+c_pool): %.2fs\n", elapsed_s(t_prep));
+                        }
+                        const std::size_t oc_sh_cap = static_cast<std::size_t>(std::max(1, std::min(8, std::atoi(std::getenv("STLC_OC_SHARDS") ? std::getenv("STLC_OC_SHARDS") : "4"))));
+                        const std::size_t n_sh = std::min<std::size_t>(oc_sh_cap, std::max<std::size_t>(2, snt));
+                        const std::size_t oc_max_conc = static_cast<std::size_t>(std::max(1, std::min<int>(static_cast<int>(n_sh), std::atoi(std::getenv("STLC_OC_MAX_CONC") ? std::getenv("STLC_OC_MAX_CONC") : "4"))));
                         overlapped_shard_objs.resize(n_sh);
                         overlapped_shard_logs.resize(n_sh);
-                        auto ordered_sp = std::make_shared<std::vector<std::string>>(std::move(ordered_oc));
-                        overlapped_sh_pool.reserve(n_sh);
-                        for (std::size_t k = 0; k < n_sh; ++k) {
-                            const std::size_t b = (k * ordered_sp->size()) / n_sh;
-                            const std::size_t e = ((k + 1) * ordered_sp->size()) / n_sh;
-                            if (b >= e) continue;
-                            overlapped_shard_objs[k] = (obj_objc_dir / ("objc_shard_" + std::to_string(k) + ".o")).string();
-                            overlapped_sh_pool.emplace_back([&, ordered_sp, k, b, e]() {
-                                std::vector<std::string> cmd = {
-                                    "ftlc", "-std=c++23", opt_flag, "-w", "-j", "2", "--macho-obj", "-DFTLC_MACHO_SHARD",
-                                    "-include", (inc_root / "darwin_compat.h").string(),
-                                    "-I" + (inc_root / "darwin").string(),
-                                    "-I" + inc_root.string(),
-                                    "-I" + sdk_dir.string(),
-                                    "-I" + gen_swift_dir.string()
-                                };
-                                for (const auto& d : defines) cmd.push_back("-D" + d);
-                                for (const auto& d : mf.inc_dirs) {
-                                    cmd.push_back("-I");
-                                    cmd.push_back(d);
+                        // Partition Obj-C .cpp files into contiguous byte-balanced slices (preserves exact include order)
+                        auto oc_bins_sp = std::make_shared<std::vector<std::vector<std::string>>>(n_sh);
+                        {
+                            std::vector<std::uintmax_t> fsz(ordered_oc.size(), 0);
+                            std::uintmax_t total_sz = 0;
+                            for (std::size_t i = 0; i < ordered_oc.size(); ++i) {
+                                std::error_code ec;
+                                fsz[i] = fs::file_size(ordered_oc[i], ec) + 4096;
+                                total_sz += fsz[i];
+                            }
+                            std::size_t cur_k = 0;
+                            std::uintmax_t cur_sum = 0;
+                            for (std::size_t i = 0; i < ordered_oc.size(); ++i) {
+                                if (cur_k + 1 < n_sh && cur_sum >= ((cur_k + 1) * total_sz) / n_sh && !(*oc_bins_sp)[cur_k].empty()) {
+                                    ++cur_k;
                                 }
-                                for (std::size_t i = b; i < e; ++i) cmd.push_back((*ordered_sp)[i]);
-                                cmd.push_back("-o");
-                                cmd.push_back(overlapped_shard_objs[k]);
-                                if (run_cmd(cmd, &overlapped_shard_logs[k]) != 0) overlapped_shard_fail.store(1);
+                                (*oc_bins_sp)[cur_k].push_back(ordered_oc[i]);
+                                cur_sum += fsz[i];
+                            }
+                            for (std::size_t k = 0; k < n_sh; ++k) {
+                                if (!(*oc_bins_sp)[k].empty())
+                                    overlapped_shard_objs[k] = (obj_objc_dir / ("objc_shard_" + std::to_string(k) + ".o")).string();
+                            }
+                        }
+                        auto next_sh = std::make_shared<std::atomic<std::size_t>>(0);
+                        overlapped_sh_pool.reserve(oc_max_conc);
+                        for (std::size_t w = 0; w < oc_max_conc; ++w) {
+                            overlapped_sh_pool.emplace_back([&, oc_bins_sp, next_sh, n_sh]() {
+                                const std::string oc_j = std::getenv("STLC_OC_J") ? std::getenv("STLC_OC_J") : "1";
+                                while (true) {
+                                    const std::size_t k = next_sh->fetch_add(1, std::memory_order_relaxed);
+                                    if (k >= n_sh) break;
+                                    const auto& bin = (*oc_bins_sp)[k];
+                                    if (bin.empty()) continue;
+                                    std::vector<std::string> cmd = {
+                                        "ftlc", "-std=c++23", opt_flag, "-w", "-j", oc_j, "--macho-obj", "-DFTLC_MACHO_SHARD",
+                                        "-include", (inc_root / "darwin_compat.h").string(),
+                                        "-I" + (inc_root / "darwin").string(),
+                                        "-I" + inc_root.string(),
+                                        "-I" + sdk_dir.string(),
+                                        "-I" + gen_swift_dir.string()
+                                    };
+                                    for (const auto& d : defines) cmd.push_back("-D" + d);
+                                    for (const auto& d : mf.inc_dirs) {
+                                        cmd.push_back("-I");
+                                        cmd.push_back(d);
+                                    }
+                                    for (const auto& f : bin) cmd.push_back(f);
+                                    cmd.push_back("-o");
+                                    cmd.push_back(overlapped_shard_objs[k]);
+                                    const auto tk = std::chrono::steady_clock::now();
+                                    if (run_cmd(cmd, &overlapped_shard_logs[k]) != 0) overlapped_shard_fail.store(1);
+                                    if (std::getenv("STLC_TIME")) {
+                                        std::fprintf(stderr, "  [stlc] objc_shard_%zu (%zu files): %.2fs\n", k, bin.size(), elapsed_s(tk));
+                                    }
+                                }
                             });
                         }
                         objc_shards_overlapped = true;
@@ -1108,12 +1392,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (got != 1 || oc_rc != 0) {
+                join_overlapped_swift_shards();
                 join_overlapped_objc_shards();
                 join_res_pool();
                 std::fprintf(stderr, "stlc: objc2ftlc failed:\n%s\n", oc_log.c_str());
                 return 1;
             }
         } else {
+            if (fwd_th.joinable()) fwd_th.join();
             std::string log;
             if (run_cmd(sw_args, &log) != 0) {
                 std::fprintf(stderr, "stlc: swift2ftlc failed:\n%s\n", log.c_str());
@@ -1329,7 +1615,19 @@ int main(int argc, char** argv) {
     const auto t_swift = std::chrono::steady_clock::now();
     std::vector<fs::path> swift_objs;
     std::vector<fs::path> swift_srcs;
-    if (!mf.swift_files.empty()) {
+    if (!mf.swift_files.empty() && swift_shards_overlapped) {
+        join_overlapped_swift_shards();
+        if (overlapped_swift_fail.load()) {
+            join_overlapped_objc_shards();
+            join_res_pool();
+            for (std::size_t k = 0; k < overlapped_swift_logs.size(); ++k) {
+                if (!overlapped_swift_logs[k].empty()) std::fprintf(stderr, "stlc: swift shard %zu failed:\n%s\n", k, overlapped_swift_logs[k].c_str());
+            }
+            return 1;
+        }
+        std::printf("[stlc] Swift Shards (%zu x overlapped): %.2fs\n", overlapped_swift_objs.size(), elapsed_s(t_swsh_start));
+        swift_srcs = overlapped_swift_objs;
+    } else if (!mf.swift_files.empty()) {
         std::vector<fs::path> unit_files;
         for (const auto& ent : fs::directory_iterator(gen_swift_dir)) {
             if (ent.is_regular_file() && ent.path().extension() == ".cpp") {
@@ -1481,8 +1779,6 @@ int main(int argc, char** argv) {
             std::printf("[stlc] Done (--no-link) in %.2fs\n", elapsed_s(t_start));
             return 0;
         } else if (shard_swift) {
-            // Wait for overlapped Obj-C shards before launching Swift shards so 12 ftlc processes don't oversubscribe CPU
-            if (objc_shards_overlapped) join_overlapped_objc_shards();
             const auto t_swsh = std::chrono::steady_clock::now();
             std::vector<std::string> sw_logs(sw_jobs.size());
             std::atomic<int> sw_fail{0};
@@ -1491,7 +1787,7 @@ int main(int argc, char** argv) {
             for (std::size_t k = 0; k < sw_jobs.size(); ++k) {
                 sw_pool.emplace_back([&, k]() {
                     std::vector<std::string> cmd = {
-                        "ftlc", "-std=c++23", opt_flag, "-w", "-j", "2", "--macho-obj", "-DFTLC_MACHO_SHARD",
+                        "ftlc", "-std=c++23", opt_flag, "-w", "-j", "1", "--macho-obj", "-DFTLC_MACHO_SHARD",
                         "-include", (inc_root / "darwin_compat.h").string(),
                         "-I" + (inc_root / "darwin").string(),
                         "-I" + inc_root.string(),
@@ -1725,7 +2021,7 @@ int main(int argc, char** argv) {
     // Phase 7: ftlc-bind + join overlapped resource workers + codesign
     const auto t_bind = std::chrono::steady_clock::now();
     std::string bind_log;
-    if (run_cmd({(stlc_bin_dir / "ftlc-bind").string(), bin_path.string()}, &bind_log) != 0) {
+    if (run_cmd({(stlc_bin_dir / "ftlc-bind").string(), bin_path.string(), "--no-sign"}, &bind_log) != 0) {
         join_res_pool();
         std::fprintf(stderr, "stlc: ftlc-bind failed:\n%s\n", bind_log.c_str());
         return 1;
@@ -1733,6 +2029,9 @@ int main(int argc, char** argv) {
     join_res_pool();
 
     std::string sign_log;
+    if (all_fws_signed.load()) {
+        run_cmd({"codesign", "--force", "--sign", "-", bin_path.string()}, &sign_log);
+    }
     std::vector<std::string> sign_cmd = all_fws_signed.load()
         ? std::vector<std::string>{"codesign", "--force", "--sign", "-", app_dir.string()}
         : std::vector<std::string>{"codesign", "--force", "--deep", "--sign", "-", app_dir.string()};

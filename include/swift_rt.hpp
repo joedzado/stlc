@@ -5502,7 +5502,7 @@ inline void append_elem(Array<T>& a, U&& v) { a.append(std::forward<U>(v)); }
 template <typename T, typename U>
 inline void append_elem(const Array<T>& a, U&& v) { const_cast<Array<T>&>(a).append(std::forward<U>(v)); }
 template <typename C, typename U>
-inline auto append_elem(C& c, U&& v) { return c.append(std::forward<U>(v)); }
+inline auto append_elem(C& c, U&& v) { return const_cast<std::remove_const_t<C>&>(c).append(std::forward<U>(v)); }
 inline std::int32_t compare_str(const std::string& a, const std::string& b) {
     int r = a.compare(b);
     return r < 0 ? -1 : (r > 0 ? 1 : 0);

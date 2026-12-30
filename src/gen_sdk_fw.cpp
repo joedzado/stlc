@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -279,7 +280,27 @@ int main(int argc, char** argv) {
     if (nt == 0) nt = 8;
 
     std::vector<std::vector<fs::path>> fw_hdrs(sys_fws.size());
+    std::vector<fs::path> tp_dirs;
     {
+        std::thread proj_th([&]() {
+            if (!project_root.empty() && fs::exists(project_root)) {
+                for (auto it = fs::recursive_directory_iterator(project_root, fs::directory_options::skip_permission_denied);
+                     it != fs::recursive_directory_iterator(); ++it) {
+                    if (!it->is_directory()) continue;
+                    const std::string fn = it->path().filename().string();
+                    if (fn == ".git" || fn == "build" || fn == "DerivedData" || fn == "submodules" || fn == "docs") {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    if (it->path().extension() == ".framework") {
+                        fs::path hdrs = it->path() / "Headers";
+                        if (fs::exists(hdrs)) tp_dirs.push_back(hdrs);
+                        it.disable_recursion_pending();
+                    }
+                }
+                std::sort(tp_dirs.begin(), tp_dirs.end());
+            }
+        });
         std::atomic<std::size_t> fnext{0};
         const unsigned fnt = std::min<unsigned>(nt, static_cast<unsigned>(sys_fws.size()));
         std::vector<std::thread> fpool;
@@ -304,6 +325,7 @@ int main(int argc, char** argv) {
             });
         }
         for (auto& th : fpool) th.join();
+        proj_th.join();
     }
 
     std::vector<std::pair<fs::path, bool>> header_files;
@@ -312,25 +334,6 @@ int main(int argc, char** argv) {
         for (auto& hp : fw_hdrs[fi]) {
             header_files.emplace_back(std::move(hp), is_core);
         }
-    }
-    // Also auto-discover embedded *.framework/Headers directories under project_root
-    std::vector<fs::path> tp_dirs;
-    if (!project_root.empty() && fs::exists(project_root)) {
-        for (auto it = fs::recursive_directory_iterator(project_root, fs::directory_options::skip_permission_denied);
-             it != fs::recursive_directory_iterator(); ++it) {
-            if (!it->is_directory()) continue;
-            const std::string fn = it->path().filename().string();
-            if (fn == ".git" || fn == "build" || fn == "DerivedData" || fn == "submodules" || fn == "docs") {
-                it.disable_recursion_pending();
-                continue;
-            }
-            if (it->path().extension() == ".framework") {
-                fs::path hdrs = it->path() / "Headers";
-                if (fs::exists(hdrs)) tp_dirs.push_back(hdrs);
-                it.disable_recursion_pending();
-            }
-        }
-        std::sort(tp_dirs.begin(), tp_dirs.end());
     }
     for (const auto& d : tp_dirs) {
         for (auto it = fs::recursive_directory_iterator(d, fs::directory_options::skip_permission_denied);
@@ -1603,5 +1606,6 @@ int main(int argc, char** argv) {
                 "  extern id syms:  %zu\n",
                 header_files.size(), classes.size(), protocols.size(), selectors.size(),
                 enum_types.size(), enum_consts.size(), string_typedefs.size(), extern_id_consts.size());
-    return 0;
+    std::fflush(nullptr);
+    ::_exit(0);
 }

@@ -15,6 +15,7 @@
 #include <map>
 #include <string>
 #include <sys/stat.h>
+#include <chrono>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
@@ -126,12 +127,17 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    const auto _sw_t0 = std::chrono::steady_clock::now();
+    auto _sw_s = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - _sw_t0).count(); };
     bool parse_only = false;
     bool debug_build = false;
     const char* out_path = nullptr;
     const char* batch_dir = nullptr;
     const char* out_dir = nullptr;
     const char* emit_units_dir = nullptr;
+    int emit_shards = 0;
+    bool emit_fork_bundle = false;
+    std::vector<std::string> shard_extra_headers;
     const char* sdk_dir = nullptr;
     const char* swift_c_decls = nullptr;
     const char* emit_objc_header = nullptr;
@@ -155,6 +161,12 @@ int main(int argc, char** argv) {
             out_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--emit-units") == 0 && i + 1 < argc) {
             emit_units_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--emit-shards") == 0 && i + 1 < argc) {
+            emit_shards = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--emit-fork-bundle") == 0) {
+            emit_fork_bundle = true;
+        } else if (std::strcmp(argv[i], "--extra-header") == 0 && i + 1 < argc) {
+            shard_extra_headers.emplace_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--sdk-dir") == 0 && i + 1 < argc) {
             sdk_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--swift-c-decls") == 0 && i + 1 < argc) {
@@ -707,6 +719,7 @@ int main(int argc, char** argv) {
             extra_reexport_decls += ex + "\n";
         }
     }
+    if (std::getenv("STLC_SW_TIME")) std::fprintf(stderr, "[sw_t] parsed+bridging: %.3fs\n", _sw_s());
     const bool is_units_mode = (emit_units_dir != nullptr);
     const std::string swift_ns_pfx = (is_units_mode && !opts.swift_c_decls_include.empty())
                                          ? std::string("::ftlc_swift::")
@@ -2094,14 +2107,132 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (std::getenv("STLC_SW_TIME")) std::fprintf(stderr, "[sw_t] objc_hdr+sdk_scrape: %.3fs\n", _sw_s());
         std::filesystem::create_directories(emit_units_dir);
         auto units = swift2ftlc::lower_to_cpp23_units(parsed_files, opts);
+        if (std::getenv("STLC_SW_TIME")) std::fprintf(stderr, "[sw_t] lower_to_cpp23_units: %.3fs\n", _sw_s());
         const std::string decls_path = std::string(emit_units_dir) + "/swift_decls.hpp";
-        if (!write_file_if_changed(decls_path.c_str(), units.decls_hpp)) {
-            std::fprintf(stderr, "swift2ftlc: cannot write %s\n", decls_path.c_str());
-            return 1;
-        }
+        std::atomic<bool> decls_ok{true};
+        std::thread decls_writer([&]() {
+            if (!write_file_if_changed(decls_path.c_str(), units.decls_hpp)) decls_ok.store(false);
+        });
+        struct JoinGuard { std::thread& t; ~JoinGuard() { if (t.joinable()) t.join(); } } decls_guard{decls_writer};
+        auto join_decls = [&]() -> bool {
+            if (decls_writer.joinable()) decls_writer.join();
+            if (!decls_ok.load()) {
+                std::fprintf(stderr, "swift2ftlc: cannot write %s\n", decls_path.c_str());
+                return false;
+            }
+            return true;
+        };
         std::unordered_set<std::string> keep_names;
+        if (emit_shards > 0 && units.unit_cpps.size() >= 64) {
+            if (objc_exports.has_exports && !objc_exports.cpp_registration.empty()) {
+                units.unit_cpps.emplace_back("zzzz_swift_objc_exports.cpp", std::move(objc_exports.cpp_registration));
+            }
+            const int esh = std::max(1, std::min(8, emit_shards));
+            std::string extra_inc_pfx;
+            for (const auto& h : shard_extra_headers) {
+                extra_inc_pfx += "#include \"" + h + "\"\n";
+            }
+            std::vector<std::pair<std::size_t, std::size_t>> sized;
+            sized.reserve(units.unit_cpps.size());
+            for (std::size_t i = 0; i < units.unit_cpps.size(); ++i) {
+                const std::string& content = units.unit_cpps[i].second;
+                std::size_t sz = content.size();
+                if (units.unit_cpps[i].first == "zzzz_swift_objc_exports.cpp") {
+                    sz /= 3;
+                } else {
+                    std::size_t tmpl_cnt = 0;
+                    for (std::size_t p = 0; (p = content.find("_ftlc_", p)) != std::string::npos; p += 6) ++tmpl_cnt;
+                    sz += tmpl_cnt * 250;
+                }
+                sized.emplace_back(sz, i);
+            }
+            std::sort(sized.rbegin(), sized.rend());
+            std::vector<std::size_t> load(static_cast<std::size_t>(esh), 0);
+            std::vector<std::size_t> byte_load(static_cast<std::size_t>(esh), 0);
+            std::vector<std::vector<std::size_t>> bins(static_cast<std::size_t>(esh));
+            for (const auto& [sz, idx] : sized) {
+                std::size_t best = 0;
+                for (std::size_t b = 1; b < load.size(); ++b) if (load[b] < load[best]) best = b;
+                bins[best].push_back(idx);
+                load[best] += sz + 64;
+                byte_load[best] += units.unit_cpps[idx].second.size() + 64;
+            }
+            if (emit_fork_bundle) {
+                std::size_t total_sz = extra_inc_pfx.size() + 1024;
+                for (int s = 0; s < esh; ++s) total_sz += byte_load[static_cast<std::size_t>(s)] + 64;
+                std::string bundle;
+                bundle.reserve(total_sz);
+                bundle += extra_inc_pfx;
+                bundle += "#include \"swift_decls.hpp\"\n";
+                for (int s = 0; s < esh; ++s) {
+                    bundle += "__ftlc_shard_mark_" + std::to_string(s) + "__;\n";
+                    auto& bin = bins[static_cast<std::size_t>(s)];
+                    std::sort(bin.begin(), bin.end());
+                    for (std::size_t idx : bin) {
+                        const std::string& fname = units.unit_cpps[idx].first;
+                        const std::string& content = units.unit_cpps[idx].second;
+                        std::size_t start = 0;
+                        if (content.starts_with("#include \"swift_decls.hpp\"")) {
+                            auto nl = content.find('\n');
+                            start = (nl == std::string::npos) ? content.size() : nl + 1;
+                        }
+                        if (start < content.size()) {
+                            bundle += "#line 2 \"" + fname + "\"\n";
+                            bundle.append(content, start, content.size() - start);
+                            if (bundle.back() != '\n') bundle.push_back('\n');
+                        }
+                    }
+                }
+                const std::string bpath = std::string(emit_units_dir) + "/swift_fork_bundle.cpp";
+                if (!write_file_if_changed(bpath.c_str(), bundle)) { join_decls(); return 1; }
+                if (!join_decls()) return 1;
+                std::printf("swift2ftlc fork-bundle: 1 decls header + %d shards (%zu units) emitted to %s\n",
+                            esh, units.unit_cpps.size(), emit_units_dir);
+                std::fflush(nullptr);
+                ::_exit(0);
+            }
+            std::atomic<bool> sfail{false};
+            std::vector<std::thread> spool;
+            spool.reserve(static_cast<std::size_t>(esh));
+            for (int s = 0; s < esh; ++s) {
+                char namebuf[64];
+                std::snprintf(namebuf, sizeof(namebuf), "swift_shard_%02d.cpp", s);
+                std::string sname(namebuf);
+                keep_names.insert(sname);
+                spool.emplace_back([&, s, sname = std::move(sname)]() {
+                    auto& bin = bins[static_cast<std::size_t>(s)];
+                    std::sort(bin.begin(), bin.end());
+                    std::string body;
+                    body.reserve(load[static_cast<std::size_t>(s)] + extra_inc_pfx.size() + 256);
+                    body += extra_inc_pfx;
+                    body += "#include \"swift_decls.hpp\"\n";
+                    for (std::size_t idx : bin) {
+                        const std::string& fname = units.unit_cpps[idx].first;
+                        const std::string& content = units.unit_cpps[idx].second;
+                        std::size_t start = 0;
+                        if (content.starts_with("#include \"swift_decls.hpp\"")) {
+                            auto nl = content.find('\n');
+                            start = (nl == std::string::npos) ? content.size() : nl + 1;
+                        }
+                        if (start < content.size()) {
+                            body += "#line 2 \"" + fname + "\"\n";
+                            body.append(content, start, content.size() - start);
+                            if (body.back() != '\n') body.push_back('\n');
+                        }
+                    }
+                    const std::string spath = std::string(emit_units_dir) + "/" + sname;
+                    if (!write_file_if_changed(spath.c_str(), body)) sfail.store(true, std::memory_order_relaxed);
+                });
+            }
+            for (auto& th : spool) th.join();
+            if (sfail.load()) return 1;
+            std::printf("swift2ftlc shards: 1 decls header + %d shards (%zu units) emitted to %s\n",
+                        esh, units.unit_cpps.size(), emit_units_dir);
+            return 0;
+        }
         keep_names.reserve(units.unit_cpps.size() + 2);
         for (const auto& [fname, _] : units.unit_cpps) keep_names.insert(fname);
         if (units.unit_cpps.size() < 16) {
