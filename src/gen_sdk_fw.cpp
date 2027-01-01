@@ -265,15 +265,23 @@ int main(int argc, char** argv) {
     fs::create_directories(out_dir);
 
     const std::vector<std::string> sys_fws = {
-        "Foundation", "AppKit", "CoreFoundation", "CoreGraphics", "CoreText",
-        "QuartzCore", "Metal", "MetalKit", "WebKit", "CoreData", "Security",
-        "UniformTypeIdentifiers", "UserNotifications", "OpenDirectory",
+        "Foundation", "AppKit", "UIKit", "CoreFoundation", "CoreGraphics", "CoreText",
+        "QuartzCore", "Metal", "MetalKit", "MetalPerformanceShaders", "WebKit", "CoreData",
+        "Security", "UniformTypeIdentifiers", "UserNotifications", "OpenDirectory",
         "SystemConfiguration", "IOKit", "ImageIO", "CoreVideo", "CoreImage",
-        "NaturalLanguage", "ScriptingBridge", "AVFoundation", "AudioToolbox",
+        "NaturalLanguage", "ScriptingBridge", "AVFoundation", "AVFAudio", "AudioToolbox",
+        "GLKit", "OpenGLES", "SceneKit", "SpriteKit", "ARKit", "VisionKit", "OSLog",
+        "EventKit", "EventKitUI", "CloudKit", "CoreBluetooth", "CoreNFC", "PushToTalk", "ActivityKit",
         "Carbon", "Quartz", "CoreServices", "ApplicationServices",
-        "Contacts", "CoreLocation", "ScreenCaptureKit", "LocalAuthentication",
-        "QuickLookUI", "AVKit", "VideoToolbox", "CoreMedia", "JavaScriptCore",
-        "ColorSync"
+        "Contacts", "ContactsUI", "CoreLocation", "ScreenCaptureKit", "LocalAuthentication",
+        "QuickLookUI", "QuickLook", "AVKit", "VideoToolbox", "CoreMedia", "JavaScriptCore",
+        "ColorSync", "CallKit", "CoreTelephony", "MessageUI", "PassKit", "Photos",
+        "PhotosUI", "PushKit", "SafariServices", "StoreKit", "CoreMotion", "CoreHaptics",
+        "CoreSpotlight", "Intents", "LinkPresentation", "MapKit", "MediaPlayer",
+        "MobileCoreServices", "MultipeerConnectivity", "Network", "ReplayKit", "Speech",
+        "Vision", "WatchConnectivity", "WidgetKit", "SwiftUI", "Combine", "Accelerate",
+        "CoreAudio", "CoreML", "AuthenticationServices", "BackgroundTasks", "CryptoKit",
+        "DeviceCheck", "FileProvider", "GameController", "MetricKit", "PDFKit", "PencilKit"
     };
 
     unsigned nt = std::thread::hardware_concurrency();
@@ -314,7 +322,7 @@ int main(int argc, char** argv) {
                     std::error_code ec;
                     if (!fs::exists(base, ec)) continue;
                     auto& dst = fw_hdrs[fi];
-                    for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied, ec);
+                    for (auto it = fs::recursive_directory_iterator(base, fs::directory_options::skip_permission_denied | fs::directory_options::follow_directory_symlink, ec);
                          !ec && it != fs::recursive_directory_iterator(); ++it) {
                         if (it->is_regular_file(ec) && it->path().extension() == ".h") {
                             dst.push_back(it->path());
@@ -331,8 +339,8 @@ int main(int argc, char** argv) {
     std::vector<std::pair<fs::path, bool>> header_files;
     for (std::size_t fi = 0; fi < sys_fws.size(); ++fi) {
         const bool is_core = (fi < 2);  // Foundation, AppKit take priority for global selector return types
-        for (auto& hp : fw_hdrs[fi]) {
-            header_files.emplace_back(std::move(hp), is_core);
+        for (const auto& hp : fw_hdrs[fi]) {
+            header_files.emplace_back(hp, is_core);
         }
     }
     for (const auto& d : tp_dirs) {
@@ -1256,7 +1264,7 @@ int main(int argc, char** argv) {
                     const std::string dn = it->path().filename().string();
                     if (dn == ".git" || dn == "build" || dn == ".build" || dn == ".perf" ||
                         dn == "ModernTests" || dn == "PerformanceTests" || dn == "tests" || dn == "Tests" ||
-                        dn == "docs" || dn == "submodules" || dn.ends_with(".xcassets") || dn.ends_with(".app")) {
+                        dn == "docs" || dn.ends_with(".xcassets") || dn.ends_with(".app")) {
                         it.disable_recursion_pending();
                     }
                     continue;
@@ -1593,6 +1601,38 @@ int main(int argc, char** argv) {
         write_all(out_dir / "sdk_ret_class.txt", retc_buf);
         write_all(out_dir / "sdk_members.txt", mem_buf);
         write_all(out_dir / "sdk_enums.txt", enum_buf);
+
+        // Emit forwarding umbrella headers (<Fw>/<Fw>.h and <Fw>/<SubHdr>.h) so plain C/C++ headers
+        // that #include <CoreVideo/CoreVideo.h>, <UIKit/UIKit.h>, etc. resolve cleanly under ftlc.
+        const std::string fw_shim = "#pragma once\n#include \"fw/Cocoa.hpp\"\n";
+        for (std::size_t fi = 0; fi < sys_fws.size(); ++fi) {
+            fs::path fdir = out_dir / sys_fws[fi];
+            fs::create_directories(fdir);
+            write_all(fdir / (sys_fws[fi] + ".h"), fw_shim);
+            for (const auto& hp : fw_hdrs[fi]) {
+                std::string hs = hp.string();
+                const bool is_real_c_gles = (sys_fws[fi] == "OpenGLES") &&
+                    (hs.contains("/ES2/") || hs.contains("/ES3/") || hs.ends_with("/gltypes.h") || hs.ends_with("/OpenGLESAvailability.h"));
+                const std::string body = is_real_c_gles
+                    ? ("#pragma once\n#include \"" + hs + "\"\n")
+                    : fw_shim;
+                write_all(fdir / hp.filename(), body);
+                if (auto pos = hs.find("/Headers/"); pos != std::string::npos) {
+                    fs::path rel = hs.substr(pos + 9);
+                    if (rel.has_parent_path()) {
+                        fs::create_directories(fdir / rel.parent_path());
+                        write_all(fdir / rel, body);
+                    }
+                }
+            }
+        }
+        {
+            fs::path cc_dir = out_dir / "CommonCrypto";
+            fs::create_directories(cc_dir);
+            for (const char* ch : {"CommonCrypto.h", "CommonDigest.h", "CommonHMAC.h", "CommonCryptor.h", "CommonKeyDerivation.h", "CommonRandom.h"}) {
+                write_all(cc_dir / ch, fw_shim);
+            }
+        }
     }
 
     std::printf("gen_sdk_fw complete:\n"

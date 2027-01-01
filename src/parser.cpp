@@ -133,7 +133,9 @@ struct Parser {
                 a.name += ".";
                 a.name += parse_ident_name();
             }
-            if (peek().kind == TokenKind::LParen && !peek().space_before) {
+            if (peek().kind == TokenKind::LParen && !peek().space_before &&
+                a.name != "escaping" && a.name != "Sendable" && a.name != "autoclosure" &&
+                a.name != "MainActor" && a.name != "noescape" && a.name != "unchecked") {
                 std::size_t start = pos;
                 skip_balanced(TokenKind::LParen, TokenKind::RParen);
                 for (std::size_t i = start; i < pos; ++i) a.raw_args += toks[i].text;
@@ -379,7 +381,7 @@ struct Parser {
             auto named = std::make_unique<TypeRef>();
             named->kind = TypeRef::Kind::Named;
             named->name = advance().text;
-            if (peek().kind == TokenKind::LAngle && !peek().space_before) {
+            if (peek().kind == TokenKind::LAngle && !peek().newline_before) {
                 parse_generic_arg_list(named->args);
             }
             while (peek().kind == TokenKind::Dot &&
@@ -491,6 +493,9 @@ struct Parser {
 
         const std::uint32_t start_line = peek().line;
         auto attrs = parse_attributes();
+        if (!attrs.empty() && (peek().is_pound("#endif") || peek().is_pound("#else") || peek().is_pound("#elseif"))) {
+            return nullptr;
+        }
         auto mods = parse_modifiers();
 
         if (peek().is_kw("import")) return parse_import_decl(std::move(attrs), std::move(mods));
@@ -572,7 +577,15 @@ struct Parser {
         if (match(TokenKind::Colon)) {
             while (!at_end() && peek().kind != TokenKind::LBrace && !peek().is_kw("where")) {
                 auto inh = parse_type();
-                if (inh) d->inheritance.push_back(std::move(inh));
+                if (inh) {
+                    if (inh->kind == TypeRef::Kind::Composition) {
+                        for (auto& part : inh->args) {
+                            if (part) d->inheritance.push_back(std::move(part));
+                        }
+                    } else {
+                        d->inheritance.push_back(std::move(inh));
+                    }
+                }
                 if (!match(TokenKind::Comma)) break;
             }
         }
@@ -616,6 +629,7 @@ struct Parser {
         advance();  // 'func'
 
         // Function name can be identifier or operator
+        bool opened_generic = false;
         if (peek().kind == TokenKind::Ident || peek().kind == TokenKind::BacktickIdent) {
             d->name = advance().text;
         } else if (peek().kind == TokenKind::Operator || peek().kind == TokenKind::Equal ||
@@ -632,9 +646,22 @@ struct Parser {
                 if (peek().kind == TokenKind::LAngle && peek(1).kind == TokenKind::Ident) break;
                 d->name += advance().text;
             }
+            if (d->name.size() > 1 && d->name.back() == '<' && peek().kind == TokenKind::Ident && !peek().space_before) {
+                d->name.pop_back();
+                opened_generic = true;
+            }
         }
 
-        if (peek().kind == TokenKind::LAngle) {
+        if (opened_generic) {
+            while (!at_end() && peek().kind != TokenKind::RAngle) {
+                GenericParam gp;
+                gp.name = parse_ident_name();
+                if (match(TokenKind::Colon)) gp.constraint = parse_type();
+                if (!gp.name.empty()) d->generic_params.push_back(std::move(gp));
+                if (!match(TokenKind::Comma)) break;
+            }
+            expect(TokenKind::RAngle, "expected '>'");
+        } else if (peek().kind == TokenKind::LAngle) {
             d->generic_params = parse_generic_params();
         }
         d->params = parse_param_list();
@@ -818,11 +845,11 @@ struct Parser {
             while (!at_end() && peek().kind != TokenKind::RParen) {
                 const std::size_t before = pos;
                 if (peek().is_kw("let") || peek().is_kw("var")) advance();
-                s += parse_pattern_name();
+                std::string elem = parse_pattern_name();
                 if (match(TokenKind::Colon)) {
-                    s += ": ";
-                    s += parse_pattern_name();
+                    elem = parse_pattern_name();
                 }
+                s += elem;
                 if (match(TokenKind::Comma)) s += ", ";
                 else if (pos == before) advance();
             }
@@ -1123,13 +1150,16 @@ struct Parser {
                                 item.case_bindings.push_back("_");
                             }
                             next_is_bind = false;
-                        } else if (next_is_bind || (outer_bind && paren_depth > 0)) {
+                        } else if (next_is_bind || (outer_bind && paren_depth > 0) ||
+                                   (outer_bind && paren_depth == 0 && peek(1).kind == TokenKind::Equal)) {
                             // Skip parameter label if followed by ':'
                             if (peek(1).kind != TokenKind::Colon) {
+                                std::string bstr = std::string(tk.text);
+                                if (peek(1).kind == TokenKind::Question) bstr += "?";
                                 if (paren_depth >= 2 && !inner_case.empty()) {
-                                    item.case_bindings.push_back("@" + inner_case + "@" + std::to_string(inner_arg_idx) + "@" + std::string(tk.text));
+                                    item.case_bindings.push_back("@" + inner_case + "@" + std::to_string(inner_arg_idx) + "@" + bstr);
                                 } else {
-                                    item.case_bindings.push_back(std::string(tk.text));
+                                    item.case_bindings.push_back(bstr);
                                 }
                             }
                             next_is_bind = false;
@@ -1254,6 +1284,11 @@ struct Parser {
             return s;
         }
 
+        if (peek().kind == TokenKind::At) {
+            parse_attributes();
+            if (peek().is_pound("#endif") || peek().is_pound("#else") || peek().is_pound("#elseif")) return nullptr;
+        }
+
         // Expression statement
         auto e = parse_expr(true);
         if (!e) return nullptr;
@@ -1339,11 +1374,29 @@ struct Parser {
         match_kw("case");
         if (peek().is_kw("let") || peek().is_kw("var")) advance();
         // Pattern up to 'in'
-        if (peek().kind == TokenKind::LParen) {
+        if (peek().kind == TokenKind::Dot) {
+            advance(); // '.'
+            if (peek().kind == TokenKind::Ident || peek().kind == TokenKind::BacktickIdent) {
+                s->for_case_name = advance().text; // case name
+            }
+            if (peek().kind == TokenKind::LParen) {
+                std::string p = parse_pattern_name();
+                if (p.size() >= 2 && p.front() == '(' && p.back() == ')' && !p.contains(',')) {
+                    p = p.substr(1, p.size() - 2);
+                    if (p.starts_with("let ")) p = p.substr(4);
+                    else if (p.starts_with("var ")) p = p.substr(4);
+                }
+                s->label = std::move(p);
+            }
+        } else if (peek().kind == TokenKind::LParen) {
             s->label = parse_pattern_name();
         } else if (peek().kind == TokenKind::Ident || peek().kind == TokenKind::Underscore ||
                    peek().kind == TokenKind::BacktickIdent) {
             s->label = advance().text;
+        }
+        if (peek().kind == TokenKind::Question && !peek().space_before) {
+            advance();
+            s->is_for_optional = true;
         }
         if (match_kw("as")) {
             s->cast_type = parse_type();
@@ -1622,7 +1675,8 @@ struct Parser {
         // Newline terminates binary op EXCEPT if the operator itself is on the new line?
         // Actually in Swift, binary operators CAN start a continuation line (e.g. `\n ?? default` or `\n + b`)
         // UNLESS it's a prefix unary operator on a new line that begins a new statement (handled by checking space_after).
-        if (t.kind == TokenKind::Question && peek(1).kind == TokenKind::Question && !peek(1).space_before) {
+        if (t.kind == TokenKind::Question && peek(1).kind == TokenKind::Question && !peek(1).space_before &&
+            !(!t.space_before && peek(2).kind == TokenKind::Dot && !peek(2).space_before)) {
             return {"??", 2};
         }
         if (t.kind == TokenKind::Question) {
@@ -1808,7 +1862,7 @@ struct Parser {
         return after.kind == TokenKind::LParen || after.kind == TokenKind::Dot ||
                after.kind == TokenKind::LBracket || after.kind == TokenKind::LBrace ||
                after.kind == TokenKind::Comma || after.kind == TokenKind::RParen ||
-               after.kind == TokenKind::RBracket;
+               after.kind == TokenKind::RBracket || after.kind == TokenKind::Question;
     }
 
     ExprPtr parse_postfix_expr(bool allow_trailing_closure) {
@@ -1818,9 +1872,10 @@ struct Parser {
         while (!at_end()) {
             // Optional chaining / optional type / optional pattern `?` (when immediately attached)
             if (peek().kind == TokenKind::Question && !peek().space_before &&
-                peek(1).kind != TokenKind::Question) {
+                (peek(1).kind != TokenKind::Question ||
+                 (!peek(1).space_before && peek(2).kind == TokenKind::Dot && !peek(2).space_before))) {
                 const TokenKind nk = peek(1).kind;
-                if (nk == TokenKind::Dot || nk == TokenKind::LBracket || nk == TokenKind::LParen ||
+                if (nk == TokenKind::Question || nk == TokenKind::Dot || nk == TokenKind::LBracket || nk == TokenKind::LParen ||
                     nk == TokenKind::RBracket || nk == TokenKind::RParen || nk == TokenKind::Colon ||
                     nk == TokenKind::Comma || nk == TokenKind::Equal) {
                     auto oc = std::make_unique<Expr>();
@@ -1859,11 +1914,13 @@ struct Parser {
                 continue;
             }
 
-            // Postfix optional pattern `?` before `where`, `,`, `:`, `)`, `]`, `}`
+            // Postfix optional pattern `?` before `where`, `,`, `:`, `)`, `]`, `}`, `.`, `{`
             if (peek().kind == TokenKind::Question && !peek().space_before &&
                 (peek(1).is_kw("where") || peek(1).kind == TokenKind::Comma ||
                  peek(1).kind == TokenKind::Colon || peek(1).kind == TokenKind::RParen ||
-                 peek(1).kind == TokenKind::RBracket || peek(1).kind == TokenKind::RBrace)) {
+                 peek(1).kind == TokenKind::RBracket || peek(1).kind == TokenKind::RBrace ||
+                 peek(1).kind == TokenKind::Dot ||
+                 (allow_trailing_closure && peek(1).kind == TokenKind::LBrace))) {
                 auto opt = std::make_unique<Expr>();
                 opt->kind = Expr::Kind::OptionalChain;
                 opt->line = peek().line;
@@ -1877,6 +1934,24 @@ struct Parser {
             if (peek().kind == TokenKind::Dot) {
                 const std::uint32_t ln = peek().line;
                 advance();
+                if (peek().kind == TokenKind::FloatLit) {
+                    std::string fl(advance().text);
+                    auto dp = fl.find('.');
+                    if (dp != std::string::npos) {
+                        auto m1 = std::make_unique<Expr>();
+                        m1->kind = Expr::Kind::Member;
+                        m1->line = ln;
+                        m1->lhs = std::move(expr);
+                        m1->text = fl.substr(0, dp);
+                        auto m2 = std::make_unique<Expr>();
+                        m2->kind = Expr::Kind::Member;
+                        m2->line = ln;
+                        m2->lhs = std::move(m1);
+                        m2->text = fl.substr(dp + 1);
+                        expr = std::move(m2);
+                        continue;
+                    }
+                }
                 auto m = std::make_unique<Expr>();
                 m->kind = Expr::Kind::Member;
                 m->line = ln;
@@ -2093,6 +2168,9 @@ struct Parser {
                     const std::size_t before = pos;
                     ClosureParam cp;
                     cp.name = parse_ident_name();
+                    if (cp.name == "_" && (peek().kind == TokenKind::Ident || peek().kind == TokenKind::BacktickIdent)) {
+                        cp.name = parse_ident_name();
+                    }
                     if (match(TokenKind::Colon)) cp.type = parse_type();
                     c->closure_params.push_back(std::move(cp));
                     if (!match(TokenKind::Comma)) {
@@ -2354,6 +2432,16 @@ struct Parser {
         if (t.kind == TokenKind::LParen) {
             const std::uint32_t ln = t.line;
             advance();
+            if (peek().kind == TokenKind::At) {
+                auto ty = parse_type();
+                expect(TokenKind::RParen, "')'");
+                auto e = std::make_unique<Expr>();
+                e->kind = Expr::Kind::Ident;
+                e->line = ln;
+                e->text = "Any";
+                e->type_ref = std::move(ty);
+                return e;
+            }
             if (match(TokenKind::RParen)) {
                 if (peek().kind == TokenKind::Arrow ||
                     ((peek().is_kw("async") || peek().is_kw("throws")) &&

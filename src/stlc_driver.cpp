@@ -21,6 +21,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "bazel_graph.hpp"
+
 namespace fs = std::filesystem;
 
 namespace {
@@ -151,6 +153,15 @@ std::string detect_macos_sdk() {
     return "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
 }
 
+std::string detect_ios_sim_sdk() {
+    std::string out;
+    if (run_cmd({"xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"}, &out) == 0) {
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+        if (!out.empty() && fs::exists(out)) return out;
+    }
+    return "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk";
+}
+
 std::string resolve_xcode_usr_tool(const char* name) {
     for (const char* dir : {
              "/Applications/Xcode.app/Contents/Developer/usr/bin/",
@@ -173,6 +184,7 @@ struct PbxManifest {
     std::vector<std::string> xib_files;
     std::vector<std::string> xcassets_dirs;
     std::vector<std::string> inc_dirs;
+    std::vector<std::string> objc_public_headers;
     std::vector<fs::path> embedded_frameworks;
 };
 
@@ -652,8 +664,11 @@ bool extract_pbxproj(const fs::path& pbx_path, const fs::path& root,
 
 void print_usage() {
     std::fprintf(stderr,
-        "Usage: stlc build --xcodeproj <App.xcodeproj> [options]\n"
+        "Usage: stlc build (--xcodeproj <App.xcodeproj> | --bazel <workspace> --bazel-target <//pkg:target>) [options]\n"
         "  --targets <A,B,C>        Comma-separated PBXNativeTarget names (default: primary app target)\n"
+        "  --bazel <dir>            Bazel workspace root directory\n"
+        "  --bazel-target <labels>  Comma-separated Bazel target labels (e.g. //Telegram:Telegram)\n"
+        "  --sdk <name>             Target SDK: macosx (default) or iphonesimulator\n"
         "  --product <Name>         Override output .app / binary product name\n"
         "  --out <dir>              Build output directory (default: build/stlc_out)\n"
         "  --bridging-header <file> Override Swift-ObjC bridging header\n"
@@ -677,6 +692,9 @@ int main(int argc, char** argv) {
     }
 
     fs::path xcodeproj;
+    fs::path bazel_root;
+    std::vector<std::string> bazel_targets;
+    std::string sdk_name = "macosx";
     fs::path out_dir = "build/stlc_out";
     std::unordered_set<std::string> wanted_targets;
     std::string product_override;
@@ -694,6 +712,12 @@ int main(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         std::string_view a = argv[i];
         if (a == "--xcodeproj" && i + 1 < argc) xcodeproj = argv[++i];
+        else if (a == "--bazel" && i + 1 < argc) bazel_root = argv[++i];
+        else if (a == "--bazel-target" && i + 1 < argc) {
+            std::istringstream ss(argv[++i]);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) if (!tok.empty()) bazel_targets.push_back(tok);
+        } else if (a == "--sdk" && i + 1 < argc) sdk_name = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
         else if (a == "--product" && i + 1 < argc) product_override = argv[++i];
         else if (a == "--bridging-header" && i + 1 < argc) bridging_override = argv[++i];
@@ -718,15 +742,32 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (xcodeproj.empty()) {
-        std::fprintf(stderr, "stlc: --xcodeproj is required\n");
+    if (xcodeproj.empty() && bazel_root.empty()) {
+        std::fprintf(stderr, "stlc: --xcodeproj or --bazel is required\n");
         print_usage();
         return 2;
     }
-    xcodeproj = fs::weakly_canonical(xcodeproj);
-
-    const fs::path pbx_path = fs::is_directory(xcodeproj) ? (xcodeproj / "project.pbxproj") : xcodeproj;
-    const fs::path repo_root = fs::is_directory(xcodeproj) ? xcodeproj.parent_path() : xcodeproj.parent_path().parent_path();
+    const bool is_ios_sim = (sdk_name == "iphonesimulator");
+    if (is_ios_sim) {
+        defines.emplace_back("TARGET_OS_IPHONE=1");
+        defines.emplace_back("TARGET_OS_IOS=1");
+        defines.emplace_back("TARGET_OS_SIMULATOR=1");
+        defines.emplace_back("TARGET_OS_OSX=0");
+    }
+    fs::path pbx_path;
+    fs::path repo_root;
+    if (!bazel_root.empty()) {
+        bazel_root = fs::weakly_canonical(bazel_root);
+        repo_root = bazel_root;
+        if (bazel_targets.empty()) {
+            std::fprintf(stderr, "stlc: --bazel-target is required with --bazel\n");
+            return 2;
+        }
+    } else {
+        xcodeproj = fs::weakly_canonical(xcodeproj);
+        pbx_path = fs::is_directory(xcodeproj) ? (xcodeproj / "project.pbxproj") : xcodeproj;
+        repo_root = fs::is_directory(xcodeproj) ? xcodeproj.parent_path() : xcodeproj.parent_path().parent_path();
+    }
     const fs::path stlc_bin_dir = fs::weakly_canonical(argv[0]).parent_path();
     const fs::path stlc_root = stlc_bin_dir.parent_path();
     const fs::path inc_root = stlc_root / "include";
@@ -739,7 +780,12 @@ int main(int argc, char** argv) {
 
     fs::create_directories(out_dir);
     PbxManifest mf;
-    if (!extract_pbxproj(pbx_path, repo_root, wanted_targets, mf)) {
+    if (!bazel_root.empty()) {
+        if (!stlc_bazel::extract_bazel_graph(bazel_root, bazel_targets, mf, defines, read_all, out_dir / "bazel_gen")) {
+            std::fprintf(stderr, "stlc: failed to extract Bazel targets from %s\n", bazel_root.c_str());
+            return 1;
+        }
+    } else if (!extract_pbxproj(pbx_path, repo_root, wanted_targets, mf)) {
         std::fprintf(stderr, "stlc: failed to read %s\n", pbx_path.c_str());
         return 1;
     }
@@ -775,12 +821,13 @@ int main(int argc, char** argv) {
     const fs::path swift_manifest_file = out_dir / "manifest_swift.txt";
     write_lines(inc_dirs_file, mf.inc_dirs);
     write_lines(objc_manifest_file, mf.objc_files);
+    write_lines(out_dir / "manifest_c.txt", mf.c_files);
     write_lines(swift_manifest_file, mf.swift_files);
 
     const fs::path app_dir = out_dir / (mf.product_name + ".app");
-    const fs::path macos_dir = app_dir / "Contents/MacOS";
-    const fs::path res_dir = app_dir / "Contents/Resources";
-    const fs::path fw_dir = app_dir / "Contents/Frameworks";
+    const fs::path macos_dir = is_ios_sim ? app_dir : (app_dir / "Contents/MacOS");
+    const fs::path res_dir = is_ios_sim ? app_dir : (app_dir / "Contents/Resources");
+    const fs::path fw_dir = is_ios_sim ? (app_dir / "Frameworks") : (app_dir / "Contents/Frameworks");
     if (!no_link) {
         fs::create_directories(macos_dir);
         fs::create_directories(res_dir);
@@ -877,9 +924,9 @@ int main(int argc, char** argv) {
     // Phase 1: SDK tables (cached)
     const auto t_sdk = std::chrono::steady_clock::now();
     if (!fs::exists(sdk_dir / "sdk_classes.txt") || !fs::exists(sdk_dir / "AppleSDK_c_types.hpp")) {
-        const std::string mac_sdk = detect_macos_sdk();
+        const std::string target_sdk = is_ios_sim ? detect_ios_sim_sdk() : detect_macos_sdk();
         std::string out_log;
-        if (run_cmd({(stlc_bin_dir / "gen_sdk_fw").string(), mac_sdk, repo_root.string(), sdk_dir.string()}, &out_log) != 0) {
+        if (run_cmd({(stlc_bin_dir / "gen_sdk_fw").string(), target_sdk, repo_root.string(), sdk_dir.string()}, &out_log) != 0) {
             std::fprintf(stderr, "stlc: gen_sdk_fw failed:\n%s\n", out_log.c_str());
             return 1;
         }
@@ -938,6 +985,16 @@ int main(int argc, char** argv) {
                 }
             }
         });
+        if (mf.bridging_header.empty() && !mf.objc_public_headers.empty()) {
+            std::string bh = "#pragma once\n";
+            for (const auto& h : mf.objc_public_headers) {
+                if (h.ends_with("/sqlite3ext.h") || h == "sqlite3ext.h") continue;
+                bh += "#import \"" + h + "\"\n";
+            }
+            const fs::path synth_bh = sdk_dir / "bazel_bridging.h";
+            write_if_changed(synth_bh, bh);
+            mf.bridging_header = synth_bh.string();
+        }
         if (!mf.bridging_header.empty() && fs::exists(mf.bridging_header)) {
             const auto t_br = std::chrono::steady_clock::now();
             std::string log;
@@ -985,16 +1042,33 @@ int main(int argc, char** argv) {
             sw_args.push_back("--objc-header-ready-fd");
             sw_args.push_back(std::to_string(ready_pipe[1]));
         }
+        if (mf.bridging_header.empty() && !mf.objc_public_headers.empty()) {
+            std::string bh = "#pragma once\n";
+            for (const auto& h : mf.objc_public_headers) {
+                if (h.ends_with("/sqlite3ext.h") || h == "sqlite3ext.h") continue;
+                bh += "#import \"" + h + "\"\n";
+            }
+            const fs::path synth_bh = sdk_dir / "bazel_bridging.h";
+            write_if_changed(synth_bh, bh);
+            mf.bridging_header = synth_bh.string();
+        }
         if (!mf.bridging_header.empty() && fs::exists(mf.bridging_header)) {
             sw_args.push_back("--bridging-header");
             sw_args.push_back(mf.bridging_header);
             sw_args.push_back("--objc-reexport-header");
             sw_args.push_back(mf.bridging_header);
         }
-        if (fs::exists(bridging_c_decls)) {
-            sw_args.push_back("--swift-c-decls");
-            sw_args.push_back(bridging_c_decls.filename().string());
+        if (!fs::exists(bridging_c_decls)) {
+            write_if_changed(bridging_c_decls, "#pragma once\n");
         }
+        if (is_ios_sim) {
+            sw_args.push_back("--ios");
+        }
+        if (!bazel_root.empty()) {
+            sw_args.push_back("--allow-external-types");
+        }
+        sw_args.push_back("--swift-c-decls");
+        sw_args.push_back(bridging_c_decls.filename().string());
 
         if (overlap_objc) {
             std::string sw_log;
@@ -1853,6 +1927,7 @@ int main(int argc, char** argv) {
         "-I" + sdk_dir.string(),
         "-I" + gen_swift_dir.string()
     };
+    if (is_ios_sim) link_args.push_back("--ios-sim");
     if (std::getenv("STLC_TIME")) link_args.push_back("--time");
     for (const auto& d : defines) link_args.push_back("-D" + d);
     for (const auto& d : mf.inc_dirs) {

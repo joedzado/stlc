@@ -214,6 +214,8 @@ struct Stmt {
     TypeRefPtr cast_type;             // ForIn `for case let x as T in ...`
     ExprPtr where_expr;               // ForIn where
     std::string label;                // Break, Continue, Labeled, ForIn var name
+    std::string for_case_name;        // ForIn `for case let .Case(...) in ...`
+    bool is_for_optional = false;     // ForIn `for case let x? in ...`
     std::vector<ConditionItem> conditions; // If, Guard, While
     std::vector<SwitchCase> cases;    // Switch
     std::vector<CatchClause> catches; // DoCatch

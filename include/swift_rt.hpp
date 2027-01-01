@@ -67,6 +67,9 @@ using fsid_t = swiftrt_fsid;
 namespace swiftrt {
 
 struct Any;
+struct _DotTag {};
+struct _FnTag {};
+struct _RefTag {};
 
 struct AnyError : std::runtime_error {
     std::string localizedDescription;
@@ -81,6 +84,7 @@ struct AnyError : std::runtime_error {
               !requires(const std::decay_t<E>& _m) { _m.entries; } &&
               !requires(const std::decay_t<E>& _m) { _m.items; })
     AnyError(const E&) : std::runtime_error("Swift error"), localizedDescription("Swift error") {}
+    template <typename E> AnyError(const std::optional<E>&) : std::runtime_error("Swift error"), localizedDescription("Swift error") {}
     bool operator==(const AnyError&) const { return true; }
     bool operator!=(const AnyError&) const { return false; }
 };
@@ -105,6 +109,9 @@ struct Defer {
     Defer& operator=(const Defer&) = delete;
 };
 
+struct EmptyInit;
+struct Any;
+
 struct IndicesProp {
     std::size_t n = 0;
     std::size_t start = 0;
@@ -113,6 +120,7 @@ struct IndicesProp {
         std::size_t operator*() const { return i; }
         Iter& operator++() { ++i; return *this; }
         bool operator!=(const Iter& o) const { return i != o.i; }
+        bool operator==(const Iter& o) const { return i == o.i; }
     };
     Iter begin() const { return Iter{start}; }
     Iter end() const { return Iter{n}; }
@@ -122,11 +130,14 @@ struct IndicesProp {
     }
     bool contains(std::int64_t i) const { return i >= static_cast<std::int64_t>(start) && static_cast<std::size_t>(i) < n; }
     template <typename Pred>
-    requires (!std::is_integral_v<std::decay_t<Pred>>)
+    requires (!std::is_integral_v<std::decay_t<Pred>> && std::is_invocable_v<Pred, std::size_t>)
     bool contains(Pred&& pred) const {
         for (std::size_t i = start; i < n; ++i) if (pred(i)) return true;
         return false;
     }
+    template <typename X>
+    requires (!std::is_integral_v<std::decay_t<X>> && !std::is_invocable_v<X, std::size_t>)
+    bool contains(const X&) const { return false; }
     template <typename F>
     void forEach(F&& f) const {
         for (std::size_t i = start; i < n; ++i) f(i);
@@ -162,17 +173,20 @@ template <typename T> struct Ref;
 template <typename> struct _is_ref : std::false_type {};
 template <typename _T> struct _is_ref<Ref<_T>> : std::true_type {};
 template <typename T> using tag_t = T;
-template <typename T> inline constexpr bool is_ref_v = _is_ref<std::decay_t<T>>::value;
+template <typename T> inline constexpr bool is_ref_v = __is_base_of(_RefTag, __remove_cvref(T));
+template <typename T> inline constexpr bool is_shared_ptr_v = false;
+template <typename T> inline constexpr bool is_shared_ptr_v<std::shared_ptr<T>> = true;
 
 struct NullOptVal {
     constexpr NullOptVal() noexcept = default;
     constexpr NullOptVal(std::nullopt_t) noexcept {}
     constexpr operator std::nullopt_t() const noexcept { return std::nullopt; }
-    template <typename T> constexpr operator std::optional<T>() const noexcept { return std::nullopt; }
+    template <typename T> requires (!__is_base_of(_FnTag, T)) constexpr operator std::optional<T>() const noexcept { return std::nullopt; }
 };
 
 template <typename T>
 struct Array {
+    using __ftl_lazy_members = void;
     using value_type = T;
     using Index = std::size_t;
     std::vector<T> items;
@@ -206,13 +220,41 @@ struct Array {
     }
     template <typename F>
     void forEach(F&& f) const {
-        for (const auto& x : items) f(x);
+        for (const auto& x : items) {
+            if constexpr (requires { x.first; x.second; }) {
+                if constexpr (std::is_invocable_v<F, decltype(x.first), decltype(x.second)>) f(x.first, x.second);
+                else if constexpr (std::is_invocable_v<F, decltype(x)>) f(x);
+            } else if constexpr (std::is_invocable_v<F, decltype(x)>) {
+                f(x);
+            }
+        }
     }
-    std::optional<T> popLast() {
+    using OptT = std::conditional_t<std::is_same_v<std::remove_cv_t<T>, std::nullopt_t> || std::is_reference_v<T> || std::is_void_v<T>, Any, std::remove_cv_t<T>>;
+    std::optional<OptT> popLast() {
         if (items.empty()) return std::nullopt;
         T v = std::move(items.back());
         items.pop_back();
-        return std::optional<T>(std::move(v));
+        return std::optional<OptT>(std::move(v));
+    }
+    std::optional<OptT> randomElement() const {
+        if (items.empty()) return std::nullopt;
+        return std::optional<OptT>(items[0]);
+    }
+    Array<T> shuffled() const { return *this; }
+    template <typename _O, typename _P>
+    bool elementsEqual(const _O& other, _P&& pred) const {
+        std::size_t n = items.size();
+        if constexpr (requires { other.items; }) {
+            if (n != other.items.size()) return false;
+            for (std::size_t i = 0; i < n; ++i) if (!pred(items[i], other.items[i])) return false;
+            return true;
+        }
+        return false;
+    }
+    template <typename _O>
+    bool elementsEqual(const _O& other) const {
+        if constexpr (requires { other.items; }) return items == other.items;
+        return false;
     }
     template <typename Pred>
     void removeAll(Pred&& pred) {
@@ -251,7 +293,7 @@ struct Array {
         requires (std::is_same_v<U, T> && std::is_trivially_copyable_v<U> && !std::is_same_v<U, char> && !requires(const U& _x) { _x.raw; })
     operator U*() { return items.data(); }
     template <typename U = T>
-        requires (std::is_same_v<U, Any> || std::is_integral_v<U> || std::is_enum_v<U> || requires { typename U::_is_ftlc_dot; })
+        requires (std::is_same_v<U, Any> || std::is_integral_v<U> || std::is_enum_v<U> || __is_base_of(_DotTag, U))
     operator unsigned long() const {
         unsigned long acc = 0;
         if constexpr (std::is_integral_v<U> || std::is_enum_v<U>) {
@@ -260,7 +302,7 @@ struct Array {
         return acc;
     }
     template <typename U = T>
-        requires (std::is_same_v<U, Any> || std::is_integral_v<U> || std::is_enum_v<U> || requires { typename U::_is_ftlc_dot; })
+        requires (std::is_same_v<U, Any> || std::is_integral_v<U> || std::is_enum_v<U> || __is_base_of(_DotTag, U))
     operator long() const {
         return static_cast<long>(static_cast<unsigned long>(*this));
     }
@@ -272,6 +314,16 @@ struct Array {
         return true;
     }
     bool operator!=(const Array& o) const { return !(*this == o); }
+    template <typename U> requires (!std::is_same_v<U, T>)
+    bool operator==(const Array<U>& o) const {
+        if (items.size() != o.items.size()) return false;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (!field_eq(items[i], o.items[i])) return false;
+        }
+        return true;
+    }
+    template <typename U> requires (!std::is_same_v<U, T>)
+    bool operator!=(const Array<U>& o) const { return !(*this == o); }
     template <typename U>
     bool contains(U&& v) const {
         if constexpr (std::is_convertible_v<std::decay_t<U>, T> || requires(const T& x) { x == v; }) {
@@ -286,20 +338,22 @@ struct Array {
     }
     IndicesProp indices() const { return IndicesProp{items.size()}; }
     struct Iterator {
+        using __ftl_lazy_members = void;
         const Array* arr;
         std::size_t idx = 0;
-        std::optional<T> next() {
+        std::optional<OptT> next() {
             if (!arr || idx >= arr->items.size()) return std::nullopt;
-            return arr->items[idx++];
+            return std::optional<OptT>(arr->items[idx++]);
         }
     };
     Iterator makeIterator() const { return Iterator{this, 0}; }
     struct FirstProp {
+        using __ftl_lazy_members = void;
         using first_prop_value_type = T;
         const Array* arr;
-        operator std::optional<T>() const {
+        operator std::optional<OptT>() const {
             if (!arr || arr->items.empty()) return std::nullopt;
-            return arr->items.front();
+            return std::optional<OptT>(arr->items.front());
         }
         bool operator==(const T& v) const {
             return arr && !arr->items.empty() && arr->items.front() == v;
@@ -310,30 +364,37 @@ struct Array {
         bool starts_with(const std::string& pfx) const requires std::is_same_v<T, std::string> {
             return arr && !arr->items.empty() && arr->items.front().rfind(pfx, 0) == 0;
         }
-        std::optional<T> operator()() const { return static_cast<std::optional<T>>(*this); }
+        std::optional<OptT> operator()() const { return static_cast<std::optional<OptT>>(*this); }
         template <typename Pred>
-        std::optional<T> operator()(Pred&& p) const {
+        std::optional<OptT> operator()(Pred&& p) const {
             if (!arr) return std::nullopt;
-            for (const auto& x : arr->items) if (p(x)) return std::optional<T>(x);
+            if constexpr (std::is_invocable_v<Pred, const T&>) {
+                for (const auto& x : arr->items) if (p(x)) return std::optional<OptT>(x);
+            }
             return std::nullopt;
+        }
+        template <typename A0, typename A1, typename... Rest>
+        std::optional<OptT> operator()(A0&&, A1&&, Rest&&...) const {
+            return static_cast<std::optional<OptT>>(*this);
         }
     };
     FirstProp first{this};
     struct LastProp {
+        using __ftl_lazy_members = void;
         using first_prop_value_type = T;
         const Array* arr;
-        operator std::optional<T>() const {
+        operator std::optional<OptT>() const {
             if (!arr || arr->items.empty()) return std::nullopt;
-            return arr->items.back();
+            return std::optional<OptT>(arr->items.back());
         }
         T operator*() const { return arr->items.back(); }
         operator T() const { return (arr && !arr->items.empty()) ? arr->items.back() : T{}; }
-        std::optional<T> operator()() const { return static_cast<std::optional<T>>(*this); }
+        std::optional<OptT> operator()() const { return static_cast<std::optional<OptT>>(*this); }
         template <typename Pred>
-        std::optional<T> operator()(Pred&& p) const {
+        std::optional<OptT> operator()(Pred&& p) const {
             if (!arr) return std::nullopt;
             for (std::size_t i = arr->items.size(); i > 0; --i) {
-                if (p(arr->items[i - 1])) return arr->items[i - 1];
+                if (p(arr->items[i - 1])) return std::optional<OptT>(arr->items[i - 1]);
             }
             return std::nullopt;
         }
@@ -377,19 +438,32 @@ struct Array {
             for (const auto& x : a.items) items.push_back(static_cast<T>(x));
         }
     }
+    template <typename R>
+    Array(const R& r) requires (requires { r->items; } && !std::is_same_v<std::decay_t<R>, Array>) {
+        if (r) {
+            if constexpr (requires { static_cast<T>(r->items[0]); }) {
+                items.reserve(r->items.size());
+                for (const auto& x : r->items) items.push_back(static_cast<T>(x));
+            }
+        }
+    }
     template <typename U>
     explicit Array(const U* p) requires std::is_same_v<U, char> {
         if constexpr (std::is_constructible_v<T, char>) {
             if (p) for (const char* q = p; *q; ++q) items.push_back(T(*q));
         }
     }
+    template <typename _F> requires (!std::is_same_v<std::decay_t<_F>, T> && !std::is_arithmetic_v<std::decay_t<_F>>)
+    Array(std::size_t, _F&&) {}
     explicit Array(const void*) {}
+    template <typename _U = T> requires (!std::is_same_v<_U, Any>) Array(const Array<Any>&) {}
+    template <typename _Id> requires std::is_same_v<std::decay_t<_Id>, void*> Array(_Id) {}
     template <typename P>
     explicit Array(const P& p) requires requires { p.ptr; } {}
     template <typename S>
     Array(const S& s) requires requires { s.base.items; } : items(s.base.items.begin(), s.base.items.end()) {}
     template <typename S>
-    Array(const S& s) requires (requires { s.items; } && !requires { s.base.items; }) {
+    Array(const S& s) requires requires { typename std::decay_t<S>::_is_swiftrt_set; } {
         if constexpr (std::is_constructible_v<T, decltype(*s.items.begin())>) {
             items.assign(s.items.begin(), s.items.end());
         }
@@ -437,10 +511,19 @@ struct Array {
     Array operator[](const R&) const { return *this; }
     Array reversed() const {
         Array r = *this;
-        std::reverse(r.items.begin(), r.items.end());
+        for (std::size_t i = 0, n = r.items.size(); i < n / 2; ++i) {
+            T tmp = std::move(r.items[i]);
+            r.items[i] = std::move(r.items[n - 1 - i]);
+            r.items[n - 1 - i] = std::move(tmp);
+        }
         return r;
     }
     void append(const T& v) { items.push_back(v); }
+    void append(std::nullopt_t) {}
+    template <typename U>
+        requires (!std::is_same_v<std::decay_t<U>, T> && !std::is_convertible_v<U, T> &&
+                  std::is_constructible_v<T, U> && !requires(const U& s) { s.begin(); s.end(); })
+    void append(U&& v) { items.push_back(T(std::forward<U>(v))); }
     template <typename Seq>
         requires (requires(const Seq& s) { s.begin(); s.end(); } &&
                   !std::is_same_v<std::decay_t<Seq>, T> && !std::is_convertible_v<Seq, T>)
@@ -466,49 +549,49 @@ struct Array {
         for (const auto& x : items) if (p(x)) return true;
         return false;
     }
-    std::optional<T> max() const {
+    std::optional<OptT> max() const {
         if (items.empty()) return std::nullopt;
         if constexpr (requires(const T& a, const T& b) { a < b; }) {
             const T* best = &items[0];
             for (std::size_t i = 1; i < items.size(); ++i) if (*best < items[i]) best = &items[i];
-            return *best;
+            return std::optional<OptT>(*best);
         } else {
-            return items[0];
+            return std::optional<OptT>(items[0]);
         }
     }
     template <typename Pred>
-    std::optional<T> max(Pred&& p) const {
+    std::optional<OptT> max(Pred&& p) const {
         if (items.empty()) return std::nullopt;
         const T* best = &items[0];
         for (std::size_t i = 1; i < items.size(); ++i) if (p(*best, items[i])) best = &items[i];
-        return *best;
+        return std::optional<OptT>(*best);
     }
-    std::optional<T> min() const {
+    std::optional<OptT> min() const {
         if (items.empty()) return std::nullopt;
         if constexpr (requires(const T& a, const T& b) { a < b; }) {
             const T* best = &items[0];
             for (std::size_t i = 1; i < items.size(); ++i) if (items[i] < *best) best = &items[i];
-            return *best;
+            return std::optional<OptT>(*best);
         } else {
-            return items[0];
+            return std::optional<OptT>(items[0]);
         }
     }
     template <typename Pred>
-    std::optional<T> min(Pred&& p) const {
+    std::optional<OptT> min(Pred&& p) const {
         if (items.empty()) return std::nullopt;
         const T* best = &items[0];
         for (std::size_t i = 1; i < items.size(); ++i) if (p(items[i], *best)) best = &items[i];
-        return *best;
+        return std::optional<OptT>(*best);
     }
     Array dropFirst(std::size_t k = 1) const {
         if (k >= items.size()) return Array{};
         return Array(std::vector<T>(items.begin() + static_cast<std::ptrdiff_t>(k), items.end()));
     }
-    std::optional<T> popFirst() {
+    std::optional<OptT> popFirst() {
         if (items.empty()) return std::nullopt;
         T v = std::move(items.front());
         items.erase(items.begin());
-        return v;
+        return std::optional<OptT>(std::move(v));
     }
     T removeFirst() {
         if (items.empty()) return T{};
@@ -529,18 +612,23 @@ struct Array {
         return std::nullopt;
     }
     T remove(std::int64_t idx) {
-        if (idx >= 0 && static_cast<std::size_t>(idx) < items.size()) {
-            T val = std::move(items[static_cast<std::size_t>(idx)]);
-            items.erase(items.begin() + idx);
-            return val;
+        if constexpr (!std::is_void_v<T>) {
+            if (idx >= 0 && static_cast<std::size_t>(idx) < items.size()) {
+                T val = std::move(items[static_cast<std::size_t>(idx)]);
+                items.erase(items.begin() + idx);
+                return val;
+            }
+            return T{};
         }
-        return T{};
     }
     void removeAll(bool = false) { items.clear(); }
     template <typename F>
     void forEach(F&& f) const {
         for (const auto& x : items) {
-            if constexpr (std::is_invocable_v<F, const T&>) f(x);
+            if constexpr (requires { x.first; x.second; }) {
+                if constexpr (std::is_invocable_v<F, decltype(x.first), decltype(x.second)>) f(x.first, x.second);
+                else if constexpr (std::is_invocable_v<F, const T&>) f(x);
+            } else if constexpr (std::is_invocable_v<F, const T&>) f(x);
             else if constexpr (requires { std::tuple_size<T>::value; }) std::apply(f, x);
         }
     }
@@ -552,6 +640,7 @@ struct Array {
         if (idx > items.size()) idx = items.size();
         items.insert(items.begin() + static_cast<std::ptrdiff_t>(idx), v);
     }
+    void insert(const EmptyInit&, std::size_t idx) { insert(T{}, idx); }
     void insert(const Array<T>& elems, std::size_t idx) {
         if (idx > items.size()) idx = items.size();
         items.insert(items.begin() + static_cast<std::ptrdiff_t>(idx), elems.items.begin(), elems.items.end());
@@ -570,7 +659,7 @@ struct Array {
             }
         }
     }
-    operator unsigned int() const requires requires { typename T::_is_ftlc_dot; } { return 0U; }
+    operator unsigned int() const requires __is_base_of(_DotTag, T) { return 0U; }
     template <typename U>
     void removeObject(const U&) {}
     template <typename Pred>
@@ -586,29 +675,41 @@ struct Array {
     Array sorted(Pred&& p) const {
         Array r = *this;
         if constexpr (requires(const T& a, const T& b) { { p(a, b) } -> std::convertible_to<bool>; }) {
-            std::sort(r.items.begin(), r.items.end(), std::forward<Pred>(p));
+            for (std::size_t i = 1; i < r.items.size(); ++i) {
+                T key = std::move(r.items[i]);
+                std::size_t j = i;
+                while (j > 0 && p(key, r.items[j - 1])) { r.items[j] = std::move(r.items[j - 1]); --j; }
+                r.items[j] = std::move(key);
+            }
         }
         return r;
     }
     void sort() {
-        std::sort(items.begin(), items.end());
+        if constexpr (requires(const T& a, const T& b) { { a < b } -> std::convertible_to<bool>; }) {
+            for (std::size_t i = 1; i < items.size(); ++i) {
+                T key = std::move(items[i]);
+                std::size_t j = i;
+                while (j > 0 && key < items[j - 1]) { items[j] = std::move(items[j - 1]); --j; }
+                items[j] = std::move(key);
+            }
+        }
     }
     template <typename Pred>
     void sort(Pred&& p) {
-        std::sort(items.begin(), items.end(), std::forward<Pred>(p));
+        if constexpr (requires(const T& a, const T& b) { { p(a, b) } -> std::convertible_to<bool>; }) {
+            for (std::size_t i = 1; i < items.size(); ++i) {
+                T key = std::move(items[i]);
+                std::size_t j = i;
+                while (j > 0 && p(key, items[j - 1])) { items[j] = std::move(items[j - 1]); --j; }
+                items[j] = std::move(key);
+            }
+        }
     }
     T* baseAddress() { return items.data(); }
     const T* baseAddress() const { return items.data(); }
     template <typename Fn>
     auto withUnsafeBufferPointer(Fn&& fn) const {
-        struct _Buf {
-            const T* baseAddress;
-            std::int64_t count;
-            const T* begin() const { return baseAddress; }
-            const T* end() const { return baseAddress ? baseAddress + count : nullptr; }
-            const T& operator[](std::size_t i) const { return baseAddress[i]; }
-        };
-        return fn(_Buf{items.data(), static_cast<std::int64_t>(items.size())});
+        return fn(UnsafeBufferPointer<T>{items.data(), static_cast<std::int64_t>(items.size())});
     }
     template <typename Fn>
     auto withUnsafeMutableBufferPointer(Fn&& fn) {
@@ -788,8 +889,8 @@ struct Array {
     Array operator+(const _A&) const { return *this; }
     template <typename _A> requires std::is_same_v<std::decay_t<_A>, Any>
     friend Array operator+(const _A&, const Array& o) { return o; }
-    std::optional<T> lookup(std::size_t i) const {
-        return i < items.size() ? std::optional<T>(items[i]) : std::nullopt;
+    std::optional<OptT> lookup(std::size_t i) const {
+        return i < items.size() ? std::optional<OptT>(items[i]) : std::nullopt;
     }
     template <typename S>
     Array split(const S&) const { return *this; }
@@ -801,10 +902,19 @@ struct Array {
         }
         return out;
     }
-    void reverse() { std::reverse(items.begin(), items.end()); }
+    void reverse() {
+        for (std::size_t i = 0, n = items.size(); i < n / 2; ++i) {
+            T tmp = std::move(items[i]);
+            items[i] = std::move(items[n - 1 - i]);
+            items[n - 1 - i] = std::move(tmp);
+        }
+    }
     void shuffle() {
         for (std::size_t i = items.size(); i > 1; --i) {
-            std::swap(items[i - 1], items[static_cast<std::size_t>(std::rand()) % i]);
+            std::size_t j = static_cast<std::size_t>(std::rand()) % i;
+            T tmp = std::move(items[i - 1]);
+            items[i - 1] = std::move(items[j]);
+            items[j] = std::move(tmp);
         }
     }
     template <typename Pred>
@@ -824,7 +934,13 @@ struct Array {
         return std::nullopt;
     }
     Array<T> difference(const Array<T>&) const { return {}; }
+    template <typename _U = T> requires std::is_same_v<_U, Any>
+    bool operator==(const std::string&) const { return false; }
+    template <typename _U = T> requires std::is_same_v<_U, Any>
+    bool operator!=(const std::string&) const { return true; }
 };
+template <typename _N, typename _F> requires (std::is_integral_v<_N> && !std::is_arithmetic_v<std::decay_t<_F>>)
+Array(_N, _F&&) -> Array<Any>;
 
 template <typename K>
 struct DictLess {
@@ -841,11 +957,14 @@ struct DictLess {
 
 template <typename K, typename V>
 struct Dict {
+    using __ftl_lazy_members = void;
     using Key = K;
     using Value = V;
     std::map<K, V, DictLess<K>> items;
 
     Dict() = default;
+    Dict(const EmptyInit&) {}
+    Dict(const void*) {}
     Dict(std::initializer_list<std::pair<const K, V>> init) : items(init) {}
     template <typename K2, typename V2>
     Dict(const Dict<K2, V2>&) {}
@@ -977,9 +1096,10 @@ struct Dict {
         return std::optional<V>(it->second);
     }
     template <typename _K>
-    std::optional<V> value(const _K& key) const {
+    auto value(const _K& key) const {
         if constexpr (std::is_convertible_v<_K, K>) return lookup(static_cast<K>(key));
-        else return std::nullopt;
+        else if constexpr (std::is_same_v<V, Any>) return Any{};
+        else return std::optional<V>(std::nullopt);
     }
     std::optional<V> removeValue(const K& key) {
         auto it = items.find(key);
@@ -987,6 +1107,44 @@ struct Dict {
         V val = std::move(it->second);
         items.erase(it);
         return std::optional<V>(std::move(val));
+    }
+    template <typename _K> requires (!std::is_same_v<std::decay_t<_K>, K>)
+    std::optional<V> removeValue(const _K& key) {
+        if constexpr (std::is_convertible_v<_K, K>) return removeValue(static_cast<K>(key));
+        else if constexpr (std::is_constructible_v<K, _K>) return removeValue(K(key));
+        else return std::nullopt;
+    }
+    std::optional<V> updateValue(const V& val, const K& key) {
+        auto it = items.find(key);
+        if (it != items.end()) {
+            V old = std::move(it->second);
+            it->second = val;
+            return std::optional<V>(std::move(old));
+        }
+        items.emplace(key, val);
+        return std::nullopt;
+    }
+    template <typename _V, typename _K>
+    std::optional<V> updateValue(const _V& val, const _K& key) {
+        if constexpr (std::is_convertible_v<_V, V> && std::is_convertible_v<_K, K>) {
+            return updateValue(static_cast<V>(val), static_cast<K>(key));
+        } else {
+            return std::nullopt;
+        }
+    }
+    struct DictIterator {
+        std::vector<std::pair<K, V>> snap;
+        std::size_t idx = 0;
+        std::optional<std::pair<K, V>> next() {
+            if (idx >= snap.size()) return std::nullopt;
+            return snap[idx++];
+        }
+    };
+    DictIterator makeIterator() const {
+        DictIterator it;
+        it.snap.reserve(items.size());
+        for (const auto& [k, v] : items) it.snap.emplace_back(k, v);
+        return it;
     }
 
     struct Entry {
@@ -997,14 +1155,20 @@ struct Dict {
     Array<Entry> sorted(Pred&& p) const {
         Array<Entry> r;
         for (const auto& [k, v] : items) r.items.push_back(Entry{k, v});
-        std::sort(r.items.begin(), r.items.end(), std::forward<Pred>(p));
+        if constexpr (std::is_invocable_v<Pred, const Entry&, const Entry&>) {
+            if constexpr (std::is_convertible_v<std::invoke_result_t<Pred, const Entry&, const Entry&>, bool>) {
+                std::sort(r.items.begin(), r.items.end(), std::forward<Pred>(p));
+            }
+        }
         return r;
     }
 
     struct ValuesProp {
+        using __ftl_lazy_members = void;
         using value_type = V;
         const Dict* d;
         struct Iter {
+            using __ftl_lazy_members = void;
             typename std::map<K, V, DictLess<K>>::const_iterator it;
             const V& operator*() const { return it->second; }
             Iter& operator++() { ++it; return *this; }
@@ -1084,9 +1248,11 @@ struct Dict {
     };
     ValuesProp values{this};
     struct KeysProp {
+        using __ftl_lazy_members = void;
         using value_type = K;
         const Dict* d;
         struct Iter {
+            using __ftl_lazy_members = void;
             typename std::map<K, V, DictLess<K>>::const_iterator it;
             const K& operator*() const { return it->first; }
             Iter& operator++() { ++it; return *this; }
@@ -1095,6 +1261,14 @@ struct Dict {
         Iter begin() const { return Iter{d->items.begin()}; }
         Iter end() const { return Iter{d->items.end()}; }
         bool contains(const K& k) const { return d && d->items.find(k) != d->items.end(); }
+        bool operator==(const KeysProp& o) const {
+            if (!d || !o.d) return d == o.d;
+            if (d->items.size() != o.d->items.size()) return false;
+            auto it1 = d->items.begin(), it2 = o.d->items.begin();
+            for (; it1 != d->items.end(); ++it1, ++it2) if (!(it1->first == it2->first)) return false;
+            return true;
+        }
+        bool operator!=(const KeysProp& o) const { return !(*this == o); }
         std::size_t size() const { return d ? d->items.size() : 0; }
         bool empty() const { return !d || d->items.empty(); }
         template <typename Pred>
@@ -1159,7 +1333,22 @@ struct Dict {
     KeysProp keys{this};
 
     template <typename F>
-    Dict compactMapValues(F&&) const { return *this; }
+    auto compactMapValues(F&& f) const {
+        using OptR = std::decay_t<decltype(f(std::declval<const V&>()))>;
+        if constexpr (is_optional_v<OptR>) {
+            using R = typename OptR::value_type;
+            Dict<K, R> out;
+            for (const auto& [k, v] : items) {
+                auto r = f(v);
+                if (r.has_value()) out.items[k] = std::move(*r);
+            }
+            return out;
+        } else {
+            Dict<K, OptR> out;
+            for (const auto& [k, v] : items) out.items[k] = f(v);
+            return out;
+        }
+    }
     template <typename F>
     auto mapValues(F&& f) const {
         using R = std::decay_t<decltype(f(std::declval<const V&>()))>;
@@ -1256,6 +1445,7 @@ Array<T> make_array(std::initializer_list<T> init) {
     return Array<T>(init);
 }
 Array(const std::string&) -> Array<char>;
+Array() -> Array<Any>;
 
 template <typename Ret = void, typename F>
 inline auto static_eval(F&& f) {
@@ -1272,7 +1462,8 @@ inline auto static_eval(F&& f) {
         return Ret{};
     } else {
         try {
-            return static_cast<Ret>(f());
+            if constexpr (requires { static_cast<Ret>(f()); }) return static_cast<Ret>(f());
+            else { (void)f(); return Ret{}; }
         } catch (...) {
             return Ret{};
         }
@@ -1292,8 +1483,28 @@ inline std::string to_string(const T& v) {
     else if constexpr (std::is_convertible_v<D, std::string>) return static_cast<std::string>(v);
     else return "";
 }
-inline const char* cstr(const std::string& s) { return s.c_str(); }
-inline const char* cstr(const char* s) { return s ? s : ""; }
+struct _CStr {
+    const char* p;
+    operator const char*() const { return p; }
+    operator const unsigned char*() const { return reinterpret_cast<const unsigned char*>(p); }
+    operator const signed char*() const { return reinterpret_cast<const signed char*>(p); }
+    operator const void*() const { return p; }
+};
+inline _CStr cstr(const std::string& s) { return _CStr{s.c_str()}; }
+inline _CStr cstr(const char* s) { return _CStr{s ? s : ""}; }
+template <typename T>
+inline decltype(auto) c_arg(T&& v) {
+    if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return v.c_str();
+    else if constexpr (std::is_same_v<std::decay_t<T>, signed char*> || std::is_same_v<std::decay_t<T>, const signed char*>) return reinterpret_cast<const char*>(v);
+    else if constexpr (std::is_same_v<std::decay_t<T>, Any>) return "";
+    else if constexpr (is_optional_v<std::decay_t<T>>) {
+        if constexpr (std::is_pointer_v<typename std::decay_t<T>::value_type>) return v.value_or(nullptr);
+        else if constexpr (requires(const typename std::decay_t<T>::value_type& x) { x.raw; }) return v ? v->raw : nullptr;
+        else if constexpr (requires(const typename std::decay_t<T>::value_type& x) { x.ptr; }) return v ? v->ptr : nullptr;
+        else return std::forward<T>(v);
+    }
+    else return std::forward<T>(v);
+}
 inline std::string uppercased(std::string s) {
     for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     return s;
@@ -1319,21 +1530,22 @@ inline void write_string(const std::string& s, const U& dest, _A&&...) {
     }
 }
 template <typename D, typename U, typename... _A>
-requires requires(const D& d) { d.bytes; }
+requires (!__is_same(__remove_cvref(D), std::string))
 inline void write_string(const D& d, const U& dest, _A&&...) {
-    std::string p;
-    if constexpr (std::is_same_v<std::decay_t<U>, std::string>) p = dest;
-    else if constexpr (requires { dest.path.s; }) p = dest.path.s;
-    if (!p.empty()) {
-        if (FILE* f = std::fopen(p.c_str(), "wb")) {
-            if (!d.bytes.empty()) std::fwrite(d.bytes.data(), 1, d.bytes.size(), f);
-            std::fclose(f);
+    if constexpr (requires { d.bytes; }) {
+        std::string p;
+        if constexpr (__is_same(__remove_cvref(U), std::string)) p = dest;
+        else if constexpr (requires { dest.path.s; }) p = dest.path.s;
+        if (!p.empty()) {
+            if (FILE* f = std::fopen(p.c_str(), "wb")) {
+                if (!d.bytes.empty()) std::fwrite(d.bytes.data(), 1, d.bytes.size(), f);
+                std::fclose(f);
+            }
         }
+    } else if constexpr (requires { d.write(dest); }) {
+        d.write(dest);
     }
 }
-template <typename D, typename U, typename... _A>
-requires (!requires(const D& d) { d.bytes; } && requires(const D& d) { d.raw; })
-inline void write_string(const D&, const U&, _A&&...) {}
 template <typename F>
 inline std::string drop_while(const std::string& s, F&& pred) {
     std::size_t i = 0;
@@ -1364,6 +1576,34 @@ template <typename C> inline std::optional<std::int64_t> char_whole_number_value
 
 inline std::string string_from_cstr(const char* p) {
     return p ? std::string(p) : std::string();
+}
+template <typename _Id>
+inline ::ftlc_objc::id unwrap_id(const _Id& r) {
+    if constexpr (is_optional_v<std::decay_t<_Id>>) return r.value_or(nullptr);
+    else return r;
+}
+template <typename _A> requires std::is_same_v<std::decay_t<_A>, Any>
+inline std::string string_from_cstr(const _A&) { return std::string(); }
+template <typename _E>
+inline std::string string_from_cstr(const Array<_E>& a) {
+    std::string out;
+    for (const auto& c : a.items) { if (c == 0) break; out.push_back(static_cast<char>(c)); }
+    return out;
+}
+template <typename _N> requires std::is_arithmetic_v<std::decay_t<_N>>
+inline std::string string_from_cstr(_N) { return std::string(); }
+template <typename _P>
+    requires (std::is_same_v<std::decay_t<_P>, signed char*> || std::is_same_v<std::decay_t<_P>, const signed char*> ||
+              std::is_same_v<std::decay_t<_P>, unsigned char*> || std::is_same_v<std::decay_t<_P>, const unsigned char*>)
+inline std::string string_from_cstr(_P p) {
+    return p ? std::string(reinterpret_cast<const char*>(p)) : std::string();
+}
+template <typename _P>
+    requires (!std::is_pointer_v<std::decay_t<_P>> && !std::is_same_v<std::decay_t<_P>, std::string> &&
+              (requires(const _P& x) { x.ptr; } || requires(const _P& x) { x.p; }))
+inline std::string string_from_cstr(const _P& x) {
+    if constexpr (requires { x.ptr; }) return x.ptr ? std::string(reinterpret_cast<const char*>(x.ptr)) : std::string();
+    else return x.p ? std::string(reinterpret_cast<const char*>(x.p)) : std::string();
 }
 
 inline std::optional<std::string> opt_from_cstr(const char* p) {
@@ -1456,6 +1696,123 @@ inline std::string trim_ws(const std::string& s) {
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) --b;
     return s.substr(a, b - a);
 }
+template <typename _S> requires std::is_same_v<std::decay_t<_S>, std::optional<std::string>>
+inline std::string trim_ws(const _S& s) {
+    return s ? trim_ws(*s) : std::string{};
+}
+template <typename C, typename E, typename I>
+inline decltype(auto) insert_at(C&& c, E&& elem, I idx) {
+    using D = std::decay_t<C>;
+    if constexpr (std::is_lvalue_reference_v<C>) {
+        if constexpr (std::is_same_v<D, std::string>) {
+            std::size_t pos = static_cast<std::size_t>(idx);
+            if (pos > c.size()) pos = c.size();
+            if constexpr (std::is_same_v<std::decay_t<E>, char>) c.insert(pos, 1, elem);
+            else c.insert(pos, elem);
+        } else if constexpr (requires { c.items; }) {
+            std::size_t pos = static_cast<std::size_t>(idx);
+            if (pos > c.items.size()) pos = c.items.size();
+            if constexpr (requires { elem.items; } && !std::is_same_v<std::decay_t<E>, typename D::value_type>) {
+                for (std::size_t _i = elem.items.size(); _i-- > 0; ) {
+                    if constexpr (std::is_constructible_v<typename D::value_type, decltype(elem.items[_i])>) {
+                        c.items.insert(c.items.begin() + static_cast<std::ptrdiff_t>(pos), static_cast<typename D::value_type>(elem.items[_i]));
+                    }
+                }
+            } else if constexpr (std::is_constructible_v<typename D::value_type, E>) {
+                c.items.insert(c.items.begin() + static_cast<std::ptrdiff_t>(pos), static_cast<typename D::value_type>(std::forward<E>(elem)));
+            }
+        } else if constexpr (requires { c.insert(std::forward<E>(elem), idx); }) {
+            return c.insert(std::forward<E>(elem), idx);
+        }
+    }
+}
+template <typename C, typename I>
+inline auto remove_at(C&& c, I idx) {
+    using D = std::decay_t<C>;
+    if constexpr (std::is_same_v<D, std::string>) {
+        std::size_t pos = static_cast<std::size_t>(idx);
+        char ch = (pos < c.size()) ? c[pos] : '\0';
+        if constexpr (std::is_lvalue_reference_v<C>) { if (pos < c.size()) c.erase(pos, 1); }
+        return ch;
+    } else if constexpr (requires { c.items; c.items.size(); c.items[0]; } && std::is_arithmetic_v<__remove_cvref(I)>) {
+        if constexpr (!std::is_void_v<std::decay_t<decltype(c.items[0])>>) {
+            std::size_t pos = static_cast<std::size_t>(idx);
+            if (pos < c.items.size()) {
+                auto v = c.items[pos];
+                if constexpr (std::is_lvalue_reference_v<C>) { c.items.erase(c.items.begin() + static_cast<std::ptrdiff_t>(pos)); }
+                return v;
+            }
+            if constexpr (std::is_default_constructible_v<typename D::value_type>) return typename D::value_type{};
+            else return c.items.front();
+        } else {
+            return Any{};
+        }
+    } else if constexpr (requires { c.remove(idx); }) {
+        return c.remove(idx);
+    } else {
+        return Any{};
+    }
+}
+template <typename C, typename P>
+inline bool contains_where(const C& c, P&& pred) {
+    using D = std::decay_t<C>;
+    if constexpr (is_optional_v<D>) {
+        if (!c.has_value()) return false;
+        return contains_where(*c, std::forward<P>(pred));
+    } else if constexpr (std::is_same_v<D, std::string>) {
+        for (char ch : c) {
+            if constexpr (std::is_invocable_v<P, char>) { if (pred(ch)) return true; }
+            else if constexpr (std::is_invocable_v<P, UnicodeScalar>) { if (pred(UnicodeScalar(static_cast<std::uint32_t>(static_cast<unsigned char>(ch))))) return true; }
+        }
+        return false;
+    } else if constexpr (requires { c.items; }) {
+        for (const auto& x : c.items) {
+            if constexpr (requires { x.first; x.second; }) {
+                if constexpr (std::is_invocable_v<P, decltype(x.first), decltype(x.second)>) {
+                    if (pred(x.first, x.second)) return true;
+                } else if constexpr (std::is_invocable_v<P, decltype(x)>) {
+                    if (pred(x)) return true;
+                }
+            } else if constexpr (std::is_invocable_v<P, decltype(x)>) {
+                if (pred(x)) return true;
+            }
+        }
+        return false;
+    } else if constexpr (requires { c.contains(pred); }) {
+        return c.contains(std::forward<P>(pred));
+    } else {
+        return false;
+    }
+}
+inline bool parse_bool(bool b) { return b; }
+inline std::optional<char> to_opt_char(const std::optional<char>& c) { return c; }
+inline std::optional<char> to_opt_char(char c) { return c; }
+inline std::optional<char> to_opt_char(std::nullopt_t) { return std::nullopt; }
+inline std::optional<char> to_opt_char(const std::optional<std::string>& s) { return (s && !s->empty()) ? std::optional<char>((*s)[0]) : std::nullopt; }
+inline std::optional<char> to_opt_char(const std::string& s) { return !s.empty() ? std::optional<char>(s[0]) : std::nullopt; }
+template <typename _T> inline std::optional<char> to_opt_char(const _T&) { return std::nullopt; }
+inline std::optional<bool> parse_bool(const std::string& s) {
+    if (s == "true") return true;
+    if (s == "false") return false;
+    return std::nullopt;
+}
+template <typename _T> inline bool parse_bool(const _T& x) { return static_cast<bool>(x); }
+template <typename X>
+inline void toggle(X&& x) {
+    if constexpr (requires { x.toggle(); }) x.toggle();
+    else if constexpr (std::is_same_v<std::decay_t<X>, bool> && std::is_lvalue_reference_v<X>) x = !x;
+}
+template <typename T, typename U>
+inline T unsafeDowncast(const U& x, const std::type_identity<T>& = {}) {
+    if constexpr (std::is_convertible_v<U, T>) return static_cast<T>(x);
+    else if constexpr (requires { x.raw; } && std::is_constructible_v<T, decltype(x.raw)>) return T(x.raw);
+    else return T{};
+}
+template <typename T, typename U, typename _Meta>
+inline T unsafeDowncast(const U& x, const _Meta&) {
+    if constexpr (std::is_convertible_v<U, T>) return static_cast<T>(x);
+    else return T{};
+}
 
 inline std::string lowercased(std::string s) {
     for (char& c : s) {
@@ -1463,26 +1820,67 @@ inline std::string lowercased(std::string s) {
     }
     return s;
 }
+template <typename _S> requires std::is_same_v<std::decay_t<_S>, std::optional<std::string>>
+inline std::string lowercased(const _S& s) {
+    return s ? lowercased(*s) : std::string{};
+}
 inline std::string lowercased(char c) {
     return std::string(1, (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
 }
 
 template <typename C>
-inline std::int64_t count(const C& c) {
-    if constexpr (std::is_same_v<C, std::string>) return static_cast<std::int64_t>(c.size());
-    else if constexpr (std::is_same_v<C, Any>) return 0;
+inline decltype(auto) count(const C& c) {
+    if constexpr (__is_same(C, std::string)) return static_cast<std::int64_t>(c.size());
+    else if constexpr (__is_same(C, Any)) return static_cast<std::int64_t>(0);
     else if constexpr (requires { c.bytes; }) return static_cast<std::int64_t>(c.bytes.size());
-    else if constexpr (requires { c.lowerBound; c.upperBound; }) return c.upperBound > c.lowerBound ? static_cast<std::int64_t>(c.upperBound - c.lowerBound) : 0;
+    else if constexpr (requires { c.lowerBound; c.upperBound; }) return c.upperBound > c.lowerBound ? static_cast<std::int64_t>(c.upperBound - c.lowerBound) : static_cast<std::int64_t>(0);
     else if constexpr (requires { c.size(); }) return static_cast<std::int64_t>(c.size());
     else if constexpr (requires { c.length(); }) return static_cast<std::int64_t>(c.length());
-    else if constexpr (requires { c.count(); }) return static_cast<std::int64_t>(c.count());
-    else if constexpr (requires { c.count; }) return static_cast<std::int64_t>(c.count);
-    else return 0;
+    else if constexpr (requires { c.count(); }) {
+        if constexpr (!std::is_arithmetic_v<__remove_cvref(decltype(c.count()))>) return c.count();
+        else return static_cast<std::int64_t>(c.count());
+    }
+    else if constexpr (requires { c.count; }) {
+        if constexpr (std::is_arithmetic_v<__remove_cvref(decltype(c.count))>) return static_cast<std::int64_t>(c.count);
+        else return (c.count);
+    }
+    else return static_cast<std::int64_t>(0);
+}
+template <typename L, typename R>
+inline void iuo_assign(L& lhs, R&& rhs) {
+    using DR = std::decay_t<R>;
+    if constexpr (is_optional_v<DR>) {
+        if (rhs.has_value()) lhs = static_cast<L>(*rhs);
+        else lhs = L{};
+    } else {
+        lhs = std::forward<R>(rhs);
+    }
+}
+template <typename C, typename F>
+inline auto opt_flat_map(const C& c, F&& f) {
+    if constexpr (is_optional_v<std::decay_t<C>>) {
+        using R = std::decay_t<decltype(f(*c))>;
+        if constexpr (is_optional_v<R>) {
+            return c.has_value() ? f(*c) : R{std::nullopt};
+        } else {
+            return c.has_value() ? std::optional<R>(f(*c)) : std::optional<R>(std::nullopt);
+        }
+    } else if constexpr (std::is_same_v<std::decay_t<C>, Any>) {
+        if constexpr (std::is_invocable_v<F, const Any&>) {
+            using R = std::decay_t<decltype(f(c))>;
+            if constexpr (is_optional_v<R>) return R{std::nullopt};
+            else return std::optional<R>(std::nullopt);
+        } else {
+            return std::optional<Any>(std::nullopt);
+        }
+    } else {
+        return std::optional<Any>(std::nullopt);
+    }
 }
 
 template <typename C>
 inline bool is_empty(const C& c) {
-    if constexpr (std::is_same_v<C, Any>) return true;
+    if constexpr (__is_same(C, Any)) return true;
     else if constexpr (requires { c.empty(); }) return c.empty();
     else if constexpr (requires { c.isEmpty(); }) return c.isEmpty();
     else if constexpr (requires { c.isEmpty; }) return static_cast<bool>(c.isEmpty);
@@ -1500,9 +1898,14 @@ inline Acc reduce(const std::string& s, Acc acc, F&& f) {
 }
 template <typename T, typename Acc, typename F>
 inline auto reduce(const Array<T>& a, Acc acc, F&& f) {
-    using A2 = std::conditional_t<std::is_same_v<Acc, int>, std::int64_t, Acc>;
+    using A2 = std::conditional_t<
+        std::is_same_v<Acc, int>, std::int64_t,
+        std::conditional_t<__is_base_of(_DotTag, Acc) && std::is_convertible_v<Acc, T>, T, Acc>>;
     A2 r = static_cast<A2>(acc);
-    for (const auto& x : a.items) r = f(r, x);
+    for (const auto& x : a.items) {
+        if constexpr (std::is_void_v<decltype(f(r, x))>) f(r, x);
+        else r = f(r, x);
+    }
     return r;
 }
 template <typename C, typename Acc, typename F>
@@ -1510,7 +1913,10 @@ requires (!std::is_same_v<std::decay_t<C>, std::string> && requires(const C& c) 
 inline auto reduce(const C& c, Acc acc, F&& f) {
     using A2 = std::conditional_t<std::is_same_v<Acc, int>, std::int64_t, Acc>;
     A2 r = static_cast<A2>(acc);
-    for (const auto& x : c) r = f(r, x);
+    for (const auto& x : c) {
+        if constexpr (std::is_void_v<decltype(f(r, x))>) f(r, x);
+        else r = f(r, x);
+    }
     return r;
 }
 template <typename C, typename Acc, typename F>
@@ -1553,11 +1959,35 @@ auto map(const std::string& s, F&& fn) {
         return out;
     }
 }
+template <typename R>
+struct _MapAnyResult {
+    static constexpr bool _is_map_any = true;
+    using value_type = R;
+    _MapAnyResult() = default;
+    _MapAnyResult(std::nullopt_t) {}
+    _MapAnyResult(const R&) {}
+    R operator*() const { return R{}; }
+    R operator[](std::size_t) const { return R{}; }
+    operator std::optional<R>() const { return std::nullopt; }
+    operator Array<R>() const { return Array<R>{}; }
+    template <typename U> requires (!std::is_same_v<U, R>) operator Array<U>() const { return Array<U>{}; }
+    template <typename U> requires (!std::is_same_v<U, R>) operator std::optional<U>() const { return std::nullopt; }
+    operator Any() const { return Any{}; }
+    auto begin() const { return static_cast<const R*>(nullptr); }
+    auto end() const { return static_cast<const R*>(nullptr); }
+    bool has_value() const { return false; }
+};
 template <typename F>
 inline auto map(const Any& a, F&& f) {
     if constexpr (std::is_invocable_v<F, const Any&>) {
         using R = std::decay_t<decltype(f(a))>;
-        if constexpr (!std::is_void_v<R> && !std::is_arithmetic_v<R> && !std::is_same_v<R, std::string>) return Array<R>{};
+        if constexpr (!std::is_void_v<R> && !std::is_arithmetic_v<R> && !std::is_same_v<R, std::string>) {
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+            return _MapAnyResult<R>{};
+#else
+            return Array<R>{};
+#endif
+        }
         else return Array<Any>{};
     } else {
         return Array<Any>{};
@@ -1579,6 +2009,11 @@ auto opt_map(const Any& a, F&& fn) {
     using R = std::decay_t<decltype(fn(a))>;
     if constexpr (std::is_void_v<R>) return std::optional<int>(std::nullopt);
     else return std::optional<R>(std::nullopt);
+}
+template <typename C, typename F>
+inline auto map(const Ref<C>& r, F&& f) {
+    if constexpr (requires { r->items; } || requires { r->begin(); r->end(); }) return r ? map(*r, std::forward<F>(f)) : map(C{}, std::forward<F>(f));
+    else return opt_map(r ? std::optional<C>(*r) : std::optional<C>(std::nullopt), std::forward<F>(f));
 }
 template <typename T, typename F>
     requires (!is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, Any>)
@@ -1724,10 +2159,15 @@ auto map(const C& arr, F&& fn) {
         return out;
     } else if constexpr (std::is_invocable_v<F, const El&>) {
         using R = std::decay_t<decltype(fn(std::declval<const El&>()))>;
-        Array<R> out;
-        out.items.reserve(arr.items.size());
-        for (const auto& el : arr.items) out.items.push_back(fn(el));
-        return out;
+        if constexpr (std::is_void_v<R>) {
+            for (const auto& el : arr.items) fn(el);
+            return Array<std::tuple<>>{};
+        } else {
+            Array<R> out;
+            out.items.reserve(arr.items.size());
+            for (const auto& el : arr.items) out.items.push_back(fn(el));
+            return out;
+        }
     } else {
         return Array<int>{};
     }
@@ -1817,133 +2257,320 @@ inline T joined(const Array<T>& arr, const Sep&) {
 
 struct Any;
 
-// Nil coalescing (??) with lazy RHS
+// Nil coalescing (??) with lazy RHS — single unified template
 template <typename T> struct Ref;
 template <typename T, typename F>
-requires (!requires(const T& p) { p.arr; typename T::first_prop_value_type; })
-inline T nil_coalesce(const T& val, F&&) {
-    return val;
-}
-template <typename T, typename F>
-auto nil_coalesce(const Ref<T>& r, F&& rhs_fn) {
-    if (r) return *r;
-    using R = std::decay_t<decltype(rhs_fn())>;
-    if constexpr (std::is_convertible_v<R, T> || std::is_constructible_v<T, R>) {
-        return static_cast<T>(rhs_fn());
-    } else {
-        return T{};
-    }
-}
-template <typename T, typename F>
-auto nil_coalesce(const std::optional<T>& opt, F&& rhs_fn) {
-    using R = std::decay_t<decltype(rhs_fn())>;
-    if constexpr (std::is_void_v<R>) {
-        return opt.has_value() ? *opt : T{};
-    } else if constexpr (std::is_same_v<T, Any> && !std::is_same_v<R, Any> && !std::is_same_v<R, std::nullopt_t> && !requires { typename R::_is_ftlc_dot; }) {
-        if constexpr (std::is_pointer_v<R>) {
-            return opt.has_value() ? static_cast<R>(nullptr) : rhs_fn();
-        } else {
-            if (opt.has_value()) return static_cast<R>(*opt);
-            return rhs_fn();
-        }
-    } else if constexpr (std::is_same_v<R, std::optional<T>>) {
-        if (opt.has_value()) return opt;
+inline auto nil_coalesce(const T& val, F&& rhs_fn) {
+    using D = __remove_cvref(T);
+    if constexpr (requires { D::_is_map_any; }) {
         return rhs_fn();
-    } else if constexpr (std::is_invocable_v<R> && std::is_convertible_v<std::invoke_result_t<R>, T>) {
-        if (opt.has_value()) return *opt;
-        return static_cast<T>(rhs_fn()());
-    } else if constexpr (std::is_convertible_v<R, T> || std::is_constructible_v<T, R>) {
-        if (opt.has_value()) return *opt;
-        return static_cast<T>(rhs_fn());
-    } else {
-        if constexpr (std::is_void_v<R> || std::is_void_v<T>) {
-            if (!opt.has_value()) {
-                if constexpr (std::is_void_v<R>) rhs_fn();
-            }
-            return Any{};
+    } else if constexpr (__is_base_of(_RefTag, D)) {
+        using E = __remove_cvref(decltype(*val));
+        if (val) return *val;
+        using R = __remove_cvref(decltype(rhs_fn()));
+        if constexpr (std::is_convertible_v<R, E> || std::is_constructible_v<E, R>) {
+            return static_cast<E>(rhs_fn());
         } else {
-            if (opt.has_value()) return Any(*opt);
-            return Any(rhs_fn());
+            return E{};
         }
+    } else if constexpr (is_optional_v<D>) {
+        using E = typename D::value_type;
+        using R = __remove_cvref(decltype(rhs_fn()));
+        if constexpr (__is_void(R)) {
+            return val.has_value() ? *val : E{};
+        } else if constexpr (__is_same(E, Any) && !__is_same(R, Any) && !__is_same(R, std::nullopt_t) && !__is_base_of(_DotTag, R)) {
+            if constexpr (__is_pointer(R)) {
+                return val.has_value() ? static_cast<R>(nullptr) : rhs_fn();
+            } else if constexpr (std::is_constructible_v<R, const Any&> || std::is_convertible_v<const Any&, R>) {
+                if (val.has_value()) return static_cast<R>(*val);
+                return rhs_fn();
+            } else {
+                return val.has_value() ? R{} : rhs_fn();
+            }
+        } else if constexpr (__is_same(R, std::optional<E>)) {
+            if (val.has_value()) return val;
+            return rhs_fn();
+        } else if constexpr (std::is_invocable_v<R> && std::is_convertible_v<std::invoke_result_t<R>, E>) {
+            if (val.has_value()) return *val;
+            return static_cast<E>(rhs_fn()());
+        } else if constexpr (std::is_convertible_v<R, E> || std::is_constructible_v<E, R>) {
+            if (val.has_value()) return *val;
+            return static_cast<E>(rhs_fn());
+        } else {
+            if constexpr (__is_void(R) || __is_void(E)) {
+                if (!val.has_value()) {
+                    if constexpr (__is_void(R)) rhs_fn();
+                }
+                return Any{};
+            } else {
+                if (val.has_value()) return Any(*val);
+                return Any(rhs_fn());
+            }
+        }
+    } else if constexpr (requires(const D& p) { p.arr; typename D::first_prop_value_type; }) {
+        using E = typename D::first_prop_value_type;
+        return nil_coalesce(static_cast<std::optional<E>>(val), std::forward<F>(rhs_fn));
+    } else {
+        return val;
     }
 }
-template <typename Prop, typename F>
-requires requires(const Prop& p) { p.arr; typename Prop::first_prop_value_type; }
-inline auto nil_coalesce(const Prop& p, F&& rhs_fn) {
-    using T = typename Prop::first_prop_value_type;
-    return nil_coalesce(static_cast<std::optional<T>>(p), std::forward<F>(rhs_fn));
+template <typename T, typename V>
+inline auto nil_coalesce_val(const T& val, const V& rhs) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_base_of(_RefTag, D)) {
+        using E = __remove_cvref(decltype(*val));
+        if (val) return *val;
+        if constexpr (std::is_convertible_v<V, E> || std::is_constructible_v<E, V>) return static_cast<E>(rhs);
+        else return E{};
+    } else if constexpr (is_optional_v<D>) {
+        using E = typename D::value_type;
+        using R = __remove_cvref(V);
+        if constexpr (__is_same(E, Any) && !__is_same(R, Any) && !__is_same(R, std::nullopt_t) && !__is_base_of(_DotTag, R)) {
+            if constexpr (__is_pointer(R)) return val.has_value() ? static_cast<R>(nullptr) : rhs;
+            else if constexpr (std::is_constructible_v<R, const Any&> || std::is_convertible_v<const Any&, R>) return val.has_value() ? static_cast<R>(*val) : rhs;
+            else return val.has_value() ? R{} : rhs;
+        } else if constexpr (__is_same(R, std::optional<E>)) {
+            return val.has_value() ? val : rhs;
+        } else if constexpr (std::is_convertible_v<R, E> || std::is_constructible_v<E, R>) {
+            return val.has_value() ? *val : static_cast<E>(rhs);
+        } else {
+            return val.has_value() ? Any(*val) : Any(rhs);
+        }
+    } else if constexpr (requires(const D& p) { p.arr; typename D::first_prop_value_type; }) {
+        using E = typename D::first_prop_value_type;
+        return nil_coalesce_val(static_cast<std::optional<E>>(val), rhs);
+    } else {
+        return val;
+    }
 }
 
 template <typename C, typename Pred>
 auto last_where(const C& c, Pred&& pred) -> std::optional<typename C::value_type> {
     for (std::size_t i = c.size(); i > 0; --i) {
-        if (pred(c[i - 1])) return c[i - 1];
+        const auto& el = c[i - 1];
+        if constexpr (requires { get<0>(el); get<1>(el); }) {
+            if constexpr (std::is_invocable_v<Pred, decltype(get<0>(el)), decltype(get<1>(el))>) {
+                if (pred(get<0>(el), get<1>(el))) return el;
+            } else if constexpr (std::is_invocable_v<Pred, decltype(el)>) {
+                if (pred(el)) return el;
+            }
+        } else if constexpr (std::is_invocable_v<Pred, decltype(el)>) {
+            if (pred(el)) return el;
+        }
     }
     return std::nullopt;
 }
 
+template <typename F, typename T> struct _fn_tuple_invocable : std::false_type {};
+template <typename F, typename... Ts> struct _fn_tuple_invocable<F, std::tuple<Ts...>> : std::is_invocable<F, Ts...> {};
+template <typename F, typename... Args> struct _fn_any_tuple_invocable : std::false_type {};
+template <typename F, typename A0> struct _fn_any_tuple_invocable<F, A0> : _fn_tuple_invocable<F, std::decay_t<A0>> {};
+template <typename F>
+struct _fn_any_tuple_invocable<F, Any> : std::bool_constant<
+    std::is_invocable_v<F, Any, Any> || std::is_invocable_v<F, Any, Any, Any> ||
+    std::is_invocable_v<F, Any, Any, Any, Any> || std::is_invocable_v<F, Any, Any, Any, Any, Any> ||
+    std::is_invocable_v<F, Any, Any, Any, Any, Any, Any> || std::is_invocable_v<F, Any, Any, Any, Any, Any, Any, Any>> {};
+template <typename F, typename... Args> struct _fn_empty_arg_invocable : std::false_type {};
+template <typename F, typename A0>
+struct _fn_empty_arg_invocable<F, A0> : std::bool_constant<
+    (std::is_empty_v<std::decay_t<A0>> || requires(const std::decay_t<A0>& x) { x._ftlc_enum_tag; }) &&
+    !std::is_same_v<std::decay_t<A0>, Any> && std::is_invocable_v<F>> {};
+
+struct _FnBase {
+    struct _Box {
+        int rc = 1;
+        void (*del)(_Box*) noexcept = nullptr;
+    };
+    _Box* _box = nullptr;
+    _FnBase() noexcept = default;
+    _FnBase(const _FnBase& o) noexcept : _box(o._box) {
+        if (_box) __atomic_add_fetch(&_box->rc, 1, __ATOMIC_RELAXED);
+    }
+    _FnBase(_FnBase&& o) noexcept : _box(o._box) { o._box = nullptr; }
+    ~_FnBase() noexcept {
+        if (_box && __atomic_sub_fetch(&_box->rc, 1, __ATOMIC_ACQ_REL) == 0) _box->del(_box);
+    }
+    _FnBase& operator=(const _FnBase& o) noexcept {
+        if (this != &o) {
+            if (o._box) __atomic_add_fetch(&o._box->rc, 1, __ATOMIC_RELAXED);
+            if (_box && __atomic_sub_fetch(&_box->rc, 1, __ATOMIC_ACQ_REL) == 0) _box->del(_box);
+            _box = o._box;
+        }
+        return *this;
+    }
+    _FnBase& operator=(_FnBase&& o) noexcept {
+        if (this != &o) {
+            if (_box && __atomic_sub_fetch(&_box->rc, 1, __ATOMIC_ACQ_REL) == 0) _box->del(_box);
+            _box = o._box;
+            o._box = nullptr;
+        }
+        return *this;
+    }
+};
+
+template <typename G, typename Ret, typename... Args>
+struct _FnModel : _FnBase::_Box {
+    G g;
+    template <typename U>
+    explicit _FnModel(U&& x) : _FnBase::_Box{1, &_del}, g(std::forward<U>(x)) {}
+    static void _del(_FnBase::_Box* b) noexcept { delete static_cast<_FnModel*>(b); }
+    static Ret _call(void* p, Args... a) {
+        if constexpr (__is_void(Ret)) static_cast<_FnModel*>(p)->g(std::forward<Args>(a)...);
+        else return static_cast<_FnModel*>(p)->g(std::forward<Args>(a)...);
+    }
+};
+
 template <typename Sig> struct Fn;
 template <typename Ret, typename... Args>
-struct Fn<Ret(Args...)> {
+struct Fn<Ret(Args...)> : _FnTag, _FnBase {
+    using __ftl_lazy_members = void;
     inline static constexpr bool _is_swiftrt_fn = true;
-    std::function<Ret(Args...)> fn{};
-    Fn() = default;
-    Fn(std::nullptr_t) {}
-    Fn(std::nullopt_t) {}
-    Fn(const Any&) {}
+    Ret (*_inv)(void*, Args...) = nullptr;
+    Fn() noexcept = default;
+    Fn(const Fn&) noexcept = default;
+    Fn(Fn&& o) noexcept : _FnBase(std::move(o)), _inv(o._inv) { o._inv = nullptr; }
+    ~Fn() noexcept = default;
+    Fn& operator=(const Fn&) noexcept = default;
+    Fn& operator=(Fn&& o) noexcept {
+        _FnBase::operator=(std::move(o));
+        _inv = o._inv;
+        o._inv = nullptr;
+        return *this;
+    }
+    template <typename G>
+    void _set(G&& g) {
+        using DG = std::decay_t<G>;
+        using M = _FnModel<DG, Ret, Args...>;
+        _box = new M(std::forward<G>(g));
+        _inv = &M::_call;
+    }
+    Fn(std::nullptr_t) noexcept {}
+    Fn(std::nullopt_t) noexcept {}
+    Fn(const Any&) noexcept {}
     template <typename _B> requires requires { typename std::decay_t<_B>::_is_any_block; }
-    Fn(const _B&) {}
+    Fn(const _B&) noexcept {}
     template <typename _B> requires (requires(const _B& b) { b.raw; } && !requires { typename std::decay_t<_B>::_is_any_block; })
-    explicit Fn(const _B&) {}
+    explicit Fn(const _B&) noexcept {}
     template <typename F>
-    requires (!std::is_same_v<std::decay_t<F>, Fn> && !std::is_same_v<std::decay_t<F>, Any> &&
-              !std::is_same_v<std::decay_t<F>, std::nullptr_t> && !std::is_same_v<std::decay_t<F>, std::nullopt_t> &&
-              !requires { typename std::decay_t<F>::_is_ftlc_dot; } &&
-              !requires(const std::decay_t<F>& _b) { _b.raw; } &&
-              (sizeof...(Args) != 1 || std::is_invocable_v<F, Args...> || !std::is_invocable_v<F, const Any&, const Any&>) &&
+    requires (!__is_same(__remove_cvref(F), Fn) && !__is_same(__remove_cvref(F), Any) &&
+              !__is_same(__remove_cvref(F), std::nullptr_t) && !__is_same(__remove_cvref(F), std::nullopt_t) &&
+              ((!__is_void(Ret) && sizeof...(Args) == 0 && std::is_convertible_v<F, Ret>) ||
+               (!__is_arithmetic(__remove_cvref(F)) && !__is_same(__remove_cvref(F), std::string))) &&
+              !__is_base_of(_DotTag, __remove_cvref(F)) &&
+              !requires(const __remove_cvref(F)& _b) { _b.raw; } &&
+              (sizeof...(Args) != 1 || std::is_invocable_v<F, Args...> || _fn_any_tuple_invocable<F, Args...>::value || _fn_empty_arg_invocable<F, Args...>::value || !std::is_invocable_v<F, const Any&, const Any&>) &&
               (sizeof...(Args) != 2 || std::is_invocable_v<F, Args...> || !std::is_invocable_v<F, const Any&>) &&
               (sizeof...(Args) != 2 || std::is_invocable_v<F, Args...> || !std::is_invocable_v<F, const Any&, const Any&, const Any&>) &&
-              (sizeof...(Args) == 0 || std::is_invocable_v<F, Args...> || !std::is_invocable_v<F>) &&
-              (!std::is_invocable_v<F, Args...> || std::is_void_v<Ret> ||
-               std::is_same_v<Ret, std::tuple<>> ||
+              (sizeof...(Args) != 0 || std::is_invocable_v<F> || !std::is_invocable_v<F, const Any&>) &&
+              (sizeof...(Args) == 0 || std::is_invocable_v<F, Args...> || _fn_empty_arg_invocable<F, Args...>::value || !std::is_invocable_v<F>) &&
+              (!std::is_invocable_v<F, Args...> || __is_void(Ret) ||
+               __is_same(Ret, std::tuple<>) ||
                std::is_convertible_v<std::invoke_result_t<F, Args...>, Ret> ||
                std::is_constructible_v<Ret, std::invoke_result_t<F, Args...>> ||
-               (requires { typename Ret::value_type; } && !std::is_same_v<Ret, std::string> &&
+               (requires { typename Ret::value_type; } && !__is_same(Ret, std::string) &&
                 std::is_convertible_v<std::invoke_result_t<F, Args...>, typename Ret::value_type>)))
     Fn(F&& f) {
         if constexpr (std::is_invocable_v<F, Args...>) {
-            fn = [ff = std::forward<F>(f)](Args... a) mutable -> Ret {
-                if constexpr (std::is_void_v<Ret>) {
-                    ff(std::forward<Args>(a)...);
-                } else if constexpr (std::is_convertible_v<std::invoke_result_t<F, Args...>, Ret> ||
-                                     std::is_constructible_v<Ret, std::invoke_result_t<F, Args...>>) {
-                    return static_cast<Ret>(ff(std::forward<Args>(a)...));
-                } else if constexpr (std::is_same_v<Ret, std::tuple<>>) {
-                    ff(std::forward<Args>(a)...);
-                    return std::tuple<>{};
-                } else if constexpr (requires { typename Ret::value_type; } && !std::is_same_v<Ret, std::string> &&
-                                     std::is_convertible_v<std::invoke_result_t<F, Args...>, typename Ret::value_type>) {
-                    Ret r;
-                    r.items.push_back(static_cast<typename Ret::value_type>(ff(std::forward<Args>(a)...)));
-                    return r;
-                } else {
-                    return Ret{};
-                }
-            };
-        } else if constexpr (sizeof...(Args) == 0 && !std::is_void_v<Ret> && std::is_convertible_v<F, Ret>) {
-            fn = [val = static_cast<Ret>(std::forward<F>(f))]() -> Ret { return val; };
+            if constexpr (__is_void(Ret) || __is_same(std::invoke_result_t<F, Args...>, Ret)) {
+                _set(std::forward<F>(f));
+            } else {
+                _set([ff = std::forward<F>(f)](Args... a) mutable -> Ret {
+                    if constexpr (std::is_convertible_v<std::invoke_result_t<F, Args...>, Ret> ||
+                                  std::is_constructible_v<Ret, std::invoke_result_t<F, Args...>>) {
+                        return static_cast<Ret>(ff(std::forward<Args>(a)...));
+                    } else if constexpr (__is_same(Ret, std::tuple<>)) {
+                        ff(std::forward<Args>(a)...);
+                        return std::tuple<>{};
+                    } else if constexpr (requires { typename Ret::value_type; } && !__is_same(Ret, std::string) &&
+                                         std::is_convertible_v<std::invoke_result_t<F, Args...>, typename Ret::value_type>) {
+                        Ret r;
+                        r.items.push_back(static_cast<typename Ret::value_type>(ff(std::forward<Args>(a)...)));
+                        return r;
+                    } else {
+                        return Ret{};
+                    }
+                });
+            }
+        } else if constexpr (_fn_empty_arg_invocable<F, Args...>::value) {
+            _set([ff = std::forward<F>(f)](Args...) mutable -> Ret {
+                if constexpr (__is_void(Ret)) { ff(); }
+                else if constexpr (std::is_convertible_v<std::invoke_result_t<F>, Ret>) { return static_cast<Ret>(ff()); }
+                else { ff(); return Ret{}; }
+            });
+        } else if constexpr (_fn_any_tuple_invocable<F, Args...>::value) {
+            _set([ff = std::forward<F>(f)](Args... a) mutable -> Ret {
+                auto _call_any = [&](auto&& _arg) -> Ret {
+                    using _AD = __remove_cvref(decltype(_arg));
+                    if constexpr (__is_same(_AD, Any)) {
+                        if constexpr (std::is_invocable_v<F, Any, Any>) {
+                            if constexpr (__is_void(Ret)) { ff(Any{}, Any{}); }
+                            else if constexpr (std::is_convertible_v<std::invoke_result_t<F, Any, Any>, Ret>) { return static_cast<Ret>(ff(Any{}, Any{})); }
+                            else { ff(Any{}, Any{}); return Ret{}; }
+                        } else if constexpr (std::is_invocable_v<F, Any, Any, Any>) {
+                            if constexpr (__is_void(Ret)) { ff(Any{}, Any{}, Any{}); }
+                            else { ff(Any{}, Any{}, Any{}); return Ret{}; }
+                        } else if constexpr (std::is_invocable_v<F, Any, Any, Any, Any>) {
+                            if constexpr (__is_void(Ret)) { ff(Any{}, Any{}, Any{}, Any{}); }
+                            else { ff(Any{}, Any{}, Any{}, Any{}); return Ret{}; }
+                        } else if constexpr (std::is_invocable_v<F, Any, Any, Any, Any, Any>) {
+                            if constexpr (__is_void(Ret)) { ff(Any{}, Any{}, Any{}, Any{}, Any{}); }
+                            else { ff(Any{}, Any{}, Any{}, Any{}, Any{}); return Ret{}; }
+                        } else if constexpr (std::is_invocable_v<F, Any, Any, Any, Any, Any, Any>) {
+                            if constexpr (__is_void(Ret)) { ff(Any{}, Any{}, Any{}, Any{}, Any{}, Any{}); }
+                            else { ff(Any{}, Any{}, Any{}, Any{}, Any{}, Any{}); return Ret{}; }
+                        } else if constexpr (std::is_invocable_v<F, Any, Any, Any, Any, Any, Any, Any>) {
+                            if constexpr (__is_void(Ret)) { ff(Any{}, Any{}, Any{}, Any{}, Any{}, Any{}, Any{}); }
+                            else { ff(Any{}, Any{}, Any{}, Any{}, Any{}, Any{}, Any{}); return Ret{}; }
+                        } else {
+                            if constexpr (!__is_void(Ret)) return Ret{};
+                        }
+                    } else {
+                        if constexpr (__is_void(Ret)) {
+                            std::apply(ff, _arg);
+                        } else if constexpr (std::is_convertible_v<decltype(std::apply(ff, _arg)), Ret> ||
+                                             std::is_constructible_v<Ret, decltype(std::apply(ff, _arg))>) {
+                            return static_cast<Ret>(std::apply(ff, _arg));
+                        } else {
+                            std::apply(ff, _arg);
+                            return Ret{};
+                        }
+                    }
+                };
+                return _call_any(std::forward<Args>(a)...);
+            });
+        } else if constexpr (sizeof...(Args) == 0 && !__is_void(Ret) && std::is_convertible_v<F, Ret>) {
+            _set([val = static_cast<Ret>(std::forward<F>(f))]() -> Ret { return val; });
         }
     }
     Ret operator()(Args... a) const {
-        if (fn) return fn(std::forward<Args>(a)...);
-        if constexpr (!std::is_void_v<Ret>) return Ret{};
+        if (_inv) return _inv(_box, std::forward<Args>(a)...);
+        if constexpr (!__is_void(Ret)) return Ret{};
     }
-    explicit operator bool() const { return static_cast<bool>(fn); }
-    operator Any() const { return Any{}; }
-    bool operator==(std::nullptr_t) const { return !fn; }
-    bool operator!=(std::nullptr_t) const { return static_cast<bool>(fn); }
-    bool operator==(std::nullopt_t) const { return !fn; }
-    bool operator!=(std::nullopt_t) const { return static_cast<bool>(fn); }
+    template <typename... UArgs>
+    requires (sizeof...(UArgs) == sizeof...(Args) &&
+              ((__is_same(__remove_cvref(UArgs), std::nullptr_t) || __is_same(__remove_cvref(UArgs), void*) ||
+                __is_same(__remove_cvref(UArgs), std::optional<Any>) || __is_same(__remove_cvref(UArgs), Any) ||
+                (__is_pointer(__remove_cvref(UArgs)) && !__is_same(__remove_cvref(UArgs), const char*) && !__is_same(__remove_cvref(UArgs), char*))) || ...))
+    Ret operator()(UArgs&&... a) const {
+        auto conv = []<typename Target, typename Src>(Src&& s) -> Target {
+            if constexpr (std::is_convertible_v<Src, Target>) return static_cast<Target>(std::forward<Src>(s));
+            else if constexpr (__is_pointer(__remove_cvref(Src)) && !__is_void(std::remove_pointer_t<__remove_cvref(Src)>) &&
+                               std::is_convertible_v<std::remove_pointer_t<__remove_cvref(Src)>, Target>) {
+                return s ? static_cast<Target>(*s) : Target{};
+            }
+            else if constexpr (is_optional_v<__remove_cvref(Target)>) return std::nullopt;
+            else if constexpr (std::is_default_constructible_v<Target>) return Target{};
+            else return *static_cast<Target*>(nullptr);
+        };
+        if (_inv) return _inv(_box, conv.template operator()<Args>(std::forward<UArgs>(a))...);
+        if constexpr (!__is_void(Ret)) return Ret{};
+    }
+    explicit operator bool() const noexcept { return _inv != nullptr; }
+    operator Any() const noexcept { return Any{}; }
+    bool operator==(std::nullptr_t) const noexcept { return _inv == nullptr; }
+    bool operator!=(std::nullptr_t) const noexcept { return _inv != nullptr; }
+    bool operator==(std::nullopt_t) const noexcept { return _inv == nullptr; }
+    bool operator!=(std::nullopt_t) const noexcept { return _inv != nullptr; }
 };
 
 inline std::string make_string() { return ""; }
@@ -1955,7 +2582,7 @@ template <typename T, typename... A>
 inline std::string make_string(const T& first, const A&...) { return to_string(first); }
 
 template <typename T>
-struct Ref : std::shared_ptr<T> {
+struct Ref : std::shared_ptr<T>, _RefTag {
     using _has_any_ctor = void;
     using std::shared_ptr<T>::shared_ptr;
     Ref() = default;
@@ -1972,23 +2599,46 @@ struct Ref : std::shared_ptr<T> {
     }
     Ref& operator=(std::nullopt_t) { this->reset(); return *this; }
     Ref& operator=(std::nullptr_t) { this->reset(); return *this; }
+    Ref& operator|=(const Ref&) { return *this; }
+    Ref& operator&=(const Ref&) { return *this; }
+    Ref operator|(const Ref&) const { return *this; }
+    Ref operator&(const Ref&) const { return *this; }
+    Ref operator~() const { return *this; }
     template <typename... _A>
     decltype(auto) operator()(_A&&... args) const requires requires(const T& fn, _A&&... a) { fn(std::forward<_A>(a)...); } {
         if (*this) return (**this)(std::forward<_A>(args)...);
         using _R = decltype((**this)(std::forward<_A>(args)...));
         if constexpr (!std::is_void_v<_R>) return _R{};
     }
+    template <typename _K>
+    decltype(auto) operator[](_K&& k) const requires requires(const T& o, _K&& kk) { o[std::forward<_K>(kk)]; } {
+        return (**this)[std::forward<_K>(k)];
+    }
+    template <typename... _A> bool enqueue(_A&&...) const { return false; }
+    template <typename _U> requires (std::is_same_v<_U, T> && requires { typename _U::_is_swiftrt_set; })
+    bool operator!=(const _U&) const { return false; }
+    bool operator!=(const T& v) const requires (std::is_arithmetic_v<T> || std::is_enum_v<T>) { return *this ? (**this != v) : true; }
+    auto begin() const requires requires(const T& o) { o.begin(); } {
+        if (*this) return (**this).begin();
+        static T _empty{};
+        return _empty.begin();
+    }
+    auto end() const requires requires(const T& o) { o.end(); } {
+        if (*this) return (**this).end();
+        static T _empty{};
+        return _empty.end();
+    }
     operator T() const { return *this ? **this : T{}; }
     bool operator==(std::nullopt_t) const { return !static_cast<bool>(*this); }
     bool operator!=(std::nullopt_t) const { return static_cast<bool>(*this); }
-    friend bool operator==(const Ref& a, const void* b) {
+    friend bool operator==(const Ref& a, const void* b) requires (!std::is_pointer_v<T>) {
         if (!a) return b == nullptr;
         if constexpr (requires { a->raw; }) return static_cast<const void*>(a->raw) == b;
         else return static_cast<const void*>(a.get()) == b;
     }
-    friend bool operator!=(const Ref& a, const void* b) { return !(a == b); }
-    friend bool operator==(const void* b, const Ref& a) { return a == b; }
-    friend bool operator!=(const void* b, const Ref& a) { return !(a == b); }
+    friend bool operator!=(const Ref& a, const void* b) requires (!std::is_pointer_v<T>) { return !(a == b); }
+    friend bool operator==(const void* b, const Ref& a) requires (!std::is_pointer_v<T>) { return a == b; }
+    friend bool operator!=(const void* b, const Ref& a) requires (!std::is_pointer_v<T>) { return !(a == b); }
     template <typename U>
     requires requires(const U& u) { u.raw; }
     friend bool operator==(const Ref& a, const U& b) { return a == static_cast<const void*>(b.raw); }
@@ -2013,7 +2663,7 @@ template <typename Elem, typename... Ts>
 inline Array<Elem> make_array_typed(Ts&&... xs) {
     Array<Elem> a;
     a.reserveCapacity(sizeof...(Ts));
-    (a.append(static_cast<Elem>(std::forward<Ts>(xs))), ...);
+    (a.append(construct_or_default<Elem>(std::forward<Ts>(xs))), ...);
     return a;
 }
 
@@ -2057,7 +2707,7 @@ inline bool set_contains(const C& c, const V& v) {
         else if constexpr (std::is_convertible_v<V, char>) return c.find(static_cast<char>(v)) != std::string::npos;
         else return false;
     } else if constexpr (requires { c.contains(v); }) {
-        return c.contains(v);
+        return static_cast<bool>(c.contains(v));
     } else if constexpr (requires { c.lowerBound; c.upperBound; }) {
         return static_cast<decltype(c.lowerBound)>(v) >= c.lowerBound &&
                static_cast<decltype(c.upperBound)>(v) <= c.upperBound;
@@ -2079,6 +2729,17 @@ inline std::string trim_leading(const std::string& s, const CS& cs) {
     return s.substr(i);
 }
 
+template <typename L, typename R>
+inline auto make_range_pair(L&& lo, R&& hi) {
+    if constexpr (std::is_integral_v<std::decay_t<L>> && std::is_integral_v<std::decay_t<R>>) {
+        return Range<std::int64_t>{static_cast<std::int64_t>(lo), static_cast<std::int64_t>(hi)};
+    } else if constexpr (std::is_convertible_v<R, std::decay_t<L>> || std::is_constructible_v<std::decay_t<L>, R>) {
+        using T = std::decay_t<L>;
+        return Range<T>{std::forward<L>(lo), static_cast<T>(std::forward<R>(hi))};
+    } else {
+        return Range<std::int64_t>{0, 0};
+    }
+}
 template <typename R>
 inline auto make_range(const R& r) {
     if constexpr (requires { r.location; r.length; }) {
@@ -2175,66 +2836,115 @@ inline auto remove_last(const C& c) {
 }
 
 template <typename T>
-inline std::optional<T> to_opt(const Ref<T>& r) {
-    if (!r) return std::nullopt;
-    return *r;
-}
-template <typename T>
-inline std::optional<T> to_opt(const std::optional<Ref<T>>& o) {
-    if (!o.has_value() || !(*o)) return std::nullopt;
-    return **o;
-}
-template <typename T>
 inline bool is_nil(const T& v) {
-    using D = std::decay_t<T>;
-    if constexpr (std::is_same_v<D, std::nullopt_t> || std::is_same_v<D, std::nullptr_t>) return true;
-    else if constexpr (std::is_pointer_v<D>) return v == nullptr;
+    using D = __remove_cvref(T);
+    if constexpr (__is_same(D, std::nullopt_t) || __is_same(D, std::nullptr_t)) return true;
+    else if constexpr (__is_pointer(D)) return v == nullptr;
     else if constexpr (is_optional_v<D>) return !v.has_value();
     else if constexpr (requires { v.has_value(); }) return !v.has_value();
     else if constexpr (requires { v.raw; }) return v.raw == nullptr;
-    else if constexpr (requires { v.fn; }) return !static_cast<bool>(v.fn);
-    else if constexpr (std::is_same_v<D, Any>) return v == std::nullopt;
+    else if constexpr (__is_base_of(_FnTag, D)) return !static_cast<bool>(v);
+    else if constexpr (__is_same(D, Any)) return v == std::nullopt;
     else if constexpr (requires { static_cast<bool>(v); v.operator->(); }) return !static_cast<bool>(v);
     else return false;
 }
 
 template <typename T>
-inline T& deref_if_ptr(Ref<T>& p) {
-    if (!p) p.reset(new T{});
-    return *p;
+inline decltype(auto) to_opt(const T& v) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_same(D, Any) || __is_same(D, std::nullopt_t) || __is_same(D, std::in_place_t)) {
+        return std::optional<Any>(std::nullopt);
+    } else if constexpr (__is_base_of(_RefTag, D)) {
+        using E = __remove_cvref(decltype(*v));
+        return v ? std::optional<E>(*v) : std::optional<E>(std::nullopt);
+    } else if constexpr (is_optional_v<D>) {
+        if constexpr (__is_base_of(_RefTag, typename D::value_type)) {
+            using E = __remove_cvref(decltype(**v));
+            return (v.has_value() && *v) ? std::optional<E>(**v) : std::optional<E>(std::nullopt);
+        } else {
+            return (v);
+        }
+    } else if constexpr (requires { v.use_count(); *v; }) {
+        using E = __remove_cvref(decltype(*v));
+        return v ? std::optional<E>(*v) : std::optional<E>(std::nullopt);
+    } else if constexpr (requires { typename D::first_prop_value_type; }) {
+        return static_cast<std::optional<typename D::first_prop_value_type>>(v);
+    } else {
+        if (is_nil(v)) return std::optional<D>(std::nullopt);
+        return std::optional<D>(v);
+    }
 }
-template <typename T>
-inline const T& deref_if_ptr(const Ref<T>& p) {
-    static const T empty{};
-    return p ? *p : empty;
+
+template <typename A, typename B>
+inline bool ref_eq(const A& a, const B& b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (std::is_same_v<DA, std::nullopt_t> || std::is_same_v<DA, std::nullptr_t>) return is_nil(b);
+    else if constexpr (std::is_same_v<DB, std::nullopt_t> || std::is_same_v<DB, std::nullptr_t>) return is_nil(a);
+    else if constexpr (is_optional_v<DA> && is_optional_v<DB>) return (!a.has_value() && !b.has_value()) || (a.has_value() && b.has_value() && ref_eq(*a, *b));
+    else if constexpr (is_optional_v<DA>) return a.has_value() && ref_eq(*a, b);
+    else if constexpr (is_optional_v<DB>) return b.has_value() && ref_eq(a, *b);
+    else if constexpr (requires { a.raw; b.raw; }) return a.raw == b.raw;
+    else if constexpr (std::is_pointer_v<DA> && std::is_pointer_v<DB>) return a == b;
+    else if constexpr (requires { a.get(); b.get(); }) return a.get() == b.get();
+    else if constexpr (__is_same(DA, DB)) return reinterpret_cast<const void*>(&a) == reinterpret_cast<const void*>(&b);
+    else return reinterpret_cast<const void*>(&a) == reinterpret_cast<const void*>(&b);
 }
-template <typename T>
-inline T& deref_if_ptr(std::shared_ptr<T>& p) {
-    if (!p) p = std::make_shared<T>();
-    return *p;
+
+template <typename T, typename F>
+inline decltype(auto) pipe_apply(T&& v, F&& f) {
+    if constexpr (requires { std::forward<F>(f)(std::forward<T>(v)); }) {
+        return std::forward<F>(f)(std::forward<T>(v));
+    } else {
+        return Any{};
+    }
 }
+
 template <typename T>
-inline const T& deref_if_ptr(const std::shared_ptr<T>& p) {
-    static const T empty{};
-    return p ? *p : empty;
-}
-template <typename T>
-inline T&& deref_if_ptr(T&& v) {
-    return std::forward<T>(v);
+inline decltype(auto) deref_if_ptr(T&& v) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_base_of(_RefTag, D)) {
+        using E = __remove_cvref(decltype(*v));
+        if constexpr (std::is_const_v<std::remove_reference_t<T>>) {
+            static const E empty{};
+            return v ? *v : empty;
+        } else {
+            if (!v) v.reset(new E{});
+            return *v;
+        }
+    } else if constexpr (requires { v.use_count(); *v; }) {
+        using E = __remove_cvref(decltype(*v));
+        if constexpr (std::is_const_v<std::remove_reference_t<T>>) {
+            static const E empty{};
+            return v ? *v : empty;
+        } else {
+            if (!v) v = std::make_shared<E>();
+            return *v;
+        }
+    } else {
+        return std::forward<T>(v);
+    }
 }
 
 template <typename C, typename V>
 inline auto set_insert(C& c, const V& v) {
     if constexpr (std::is_integral_v<std::decay_t<C>>) {
         c |= static_cast<C>(v);
+        return std::pair<bool, bool>{true, true};
     } else if constexpr (requires { c.insert(v); }) {
-        return c.insert(v);
+        if constexpr (std::is_void_v<decltype(c.insert(v))>) { c.insert(v); return std::pair<bool, bool>{true, true}; }
+        else return c.insert(v);
+    } else {
+        return std::pair<bool, bool>{true, true};
     }
 }
 template <typename C, typename V>
 inline auto set_insert(const C& c, const V& v) {
     if constexpr (requires { c.insert(v); }) {
-        return c.insert(v);
+        if constexpr (std::is_void_v<decltype(c.insert(v))>) { c.insert(v); return std::pair<bool, bool>{true, true}; }
+        else return c.insert(v);
+    } else {
+        return std::pair<bool, bool>{true, true};
     }
 }
 
@@ -2293,7 +3003,7 @@ template <typename V>
 inline Array<std::decay_t<V>> make_repeating_array_deduced(const V& val, std::size_t count) {
     Array<std::decay_t<V>> a;
     a.reserveCapacity(count);
-    for (std::size_t i = 0; i < count; ++i) a.append(val);
+    for (std::size_t i = 0; i < count; ++i) a.items.push_back(val);
     return a;
 }
 template <typename T>
@@ -2378,15 +3088,16 @@ inline auto IndicesProp::reversed() const {
 }
 
 template <typename A, typename B>
-struct CondDot {
+struct CondDot : _DotTag {
+    using _is_ftlc_dot = void;
     bool cond;
     A a;
     B b;
     template <typename _T>
-        requires (std::is_convertible_v<A, _T> && std::is_convertible_v<B, _T>)
+        requires (std::is_convertible_v<A, _T> && std::is_convertible_v<B, _T> && !__is_base_of(_FnTag, std::decay_t<_T>))
     operator _T() const { return cond ? static_cast<_T>(a) : static_cast<_T>(b); }
     template <typename _T>
-        requires (std::is_convertible_v<A, _T> && std::is_convertible_v<B, _T>)
+        requires (std::is_convertible_v<A, _T> && std::is_convertible_v<B, _T> && !__is_base_of(_FnTag, std::decay_t<_T>))
     operator std::optional<_T>() const { return cond ? static_cast<_T>(a) : static_cast<_T>(b); }
     template <typename _L>
     friend bool operator==(const _L& l, const CondDot& r) { return r.cond ? (l == r.a) : (l == r.b); }
@@ -2395,7 +3106,7 @@ struct CondDot {
 };
 template <typename A, typename B>
 inline CondDot<std::decay_t<A>, std::decay_t<B>> cond_dot(bool c, A&& a, B&& b) {
-    return CondDot<std::decay_t<A>, std::decay_t<B>>{c, std::forward<A>(a), std::forward<B>(b)};
+    return CondDot<std::decay_t<A>, std::decay_t<B>>{{}, c, std::forward<A>(a), std::forward<B>(b)};
 }
 template <typename Elem, typename C>
 inline Array<Elem> to_array_typed(const C& c) {
@@ -2466,6 +3177,7 @@ inline decltype(auto) raw_value(T&& v) {
     else if constexpr (requires { &v.rawValue; }) return (v.rawValue);
     else if constexpr (requires { v.rawValue; }) return auto(v.rawValue);
     else if constexpr (std::is_enum_v<std::decay_t<T>>) return static_cast<std::int64_t>(v);
+    else if constexpr (std::is_same_v<std::decay_t<T>, void*>) return std::string{};
     else return std::forward<T>(v);
 }
 template <typename T>
@@ -2511,81 +3223,92 @@ inline T* bind_memory(P p, std::size_t = 0) {
     }
 }
 
-// Optional chaining (?.)
-template <typename T, typename F>
-auto opt_chain(const Ref<T>& r, F&& fn) {
-    using Raw = std::decay_t<decltype(fn(const_cast<T&>(*r)))>;
-    if constexpr (std::is_void_v<Raw>) {
-        if (r) fn(const_cast<T&>(*r));
-    } else if constexpr (requires(Raw x) { x.has_value(); *x; }) {
-        if (!r) return Raw(std::nullopt);
-        return fn(const_cast<T&>(*r));
-    } else {
-        if (!r) return std::optional<Raw>(std::nullopt);
-        return std::optional<Raw>(fn(const_cast<T&>(*r)));
-    }
-}
-
-template <typename T, typename F>
-auto opt_chain(const std::optional<Ref<T>>& opt, F&& fn) {
-    using Raw = std::decay_t<decltype(fn(const_cast<T&>(**opt)))>;
-    if constexpr (std::is_void_v<Raw>) {
-        if (opt.has_value() && *opt) fn(const_cast<T&>(**opt));
-    } else if constexpr (requires(Raw r) { r.has_value(); *r; }) {
-        if (!opt.has_value() || !*opt) return Raw(std::nullopt);
-        return fn(const_cast<T&>(**opt));
-    } else {
-        if (!opt.has_value() || !*opt) return std::optional<Raw>(std::nullopt);
-        return std::optional<Raw>(fn(const_cast<T&>(**opt)));
-    }
-}
-
-template <typename T, typename F>
-auto opt_chain(const std::optional<T>& opt, F&& fn) {
-    auto& ref = const_cast<T&>(*opt);
-    using Raw = std::decay_t<decltype(fn(ref))>;
-    if constexpr (std::is_void_v<Raw>) {
-        if (opt.has_value()) fn(ref);
-    } else if constexpr (requires(Raw r) { r.has_value(); *r; }) {
-        if (!opt.has_value()) return Raw(std::nullopt);
-        return fn(ref);
-    } else {
-        if (!opt.has_value()) return std::optional<Raw>(std::nullopt);
-        return std::optional<Raw>(fn(ref));
-    }
-}
-
-template <typename F>
-inline Any opt_chain(const Any&, F&&) { return Any{}; }
-
-template <typename F>
-inline std::optional<Any> opt_chain(const std::optional<Any>&, F&&) { return std::nullopt; }
-
-template <typename F>
-auto opt_chain(void* p, F&& fn) {
-    if constexpr (requires { fn(p); }) {
-        using Raw = std::decay_t<decltype(fn(p))>;
-        if constexpr (std::is_void_v<Raw>) {
-            if (p) fn(p);
-        } else if constexpr (requires(Raw r) { r.has_value(); *r; }) {
-            return p ? fn(p) : Raw(std::nullopt);
-        } else {
-            return p ? std::optional<Raw>(fn(p)) : std::optional<Raw>(std::nullopt);
-        }
-    } else {
-        return Any{};
-    }
-}
-
+// Optional chaining (?.) — single unified template (eliminates 8-candidate overload resolution)
 template <typename T, typename F>
 auto opt_chain(const T& val, F&& fn) {
-    if constexpr (requires { val.arr; }) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_same(D, Any) || __is_same(D, std::optional<Any>)) {
+        return Any{};
+    } else if constexpr (__is_base_of(_RefTag, D)) {
+        using E = __remove_cvref(decltype(*val));
+        using Raw = __remove_cvref(decltype(fn(const_cast<E&>(*val))));
+        if constexpr (__is_void(Raw)) {
+            if (val) fn(const_cast<E&>(*val));
+        } else if constexpr (__is_same(Raw, Any)) {
+            return Any{};
+        } else if constexpr (requires(Raw x) { x.has_value(); *x; }) {
+            if (!val) return Raw(std::nullopt);
+            return fn(const_cast<E&>(*val));
+        } else {
+            if (!val) return std::optional<Raw>(std::nullopt);
+            return std::optional<Raw>(fn(const_cast<E&>(*val)));
+        }
+    } else if constexpr (__is_same(D, std::optional<void*>)) {
+        if constexpr (requires { fn(*val); }) {
+            using Raw = __remove_cvref(decltype(fn(*val)));
+            if constexpr (__is_void(Raw)) { if (val.has_value()) fn(*val); }
+            else if constexpr (requires(Raw r) { r.has_value(); *r; }) { return val.has_value() ? fn(*val) : Raw(std::nullopt); }
+            else { return val.has_value() ? std::optional<Raw>(fn(*val)) : std::optional<Raw>(std::nullopt); }
+        } else {
+            return std::optional<Any>(std::nullopt);
+        }
+    } else if constexpr (__is_same(D, void*)) {
+        if constexpr (requires { fn(val); }) {
+            using Raw = __remove_cvref(decltype(fn(val)));
+            if constexpr (__is_void(Raw)) { if (val) fn(val); }
+            else if constexpr (requires(Raw r) { r.has_value(); *r; }) { return val ? fn(val) : Raw(std::nullopt); }
+            else { return val ? std::optional<Raw>(fn(val)) : std::optional<Raw>(std::nullopt); }
+        } else {
+            return Any{};
+        }
+    } else if constexpr (is_optional_v<D>) {
+        if constexpr (__is_base_of(_RefTag, typename D::value_type)) {
+            using E = __remove_cvref(decltype(**val));
+            using Raw = __remove_cvref(decltype(fn(const_cast<E&>(**val))));
+            if constexpr (__is_void(Raw)) {
+                if (val.has_value() && *val) fn(const_cast<E&>(**val));
+            } else if constexpr (__is_same(Raw, Any)) {
+                return Any{};
+            } else if constexpr (requires(Raw r) { r.has_value(); *r; } && !requires { Raw::_is_map_any; }) {
+                if (!val.has_value() || !*val) return Raw(std::nullopt);
+                return fn(const_cast<E&>(**val));
+            } else if constexpr (__is_pointer(Raw)) {
+                if (!val.has_value() || !*val) return static_cast<Raw>(nullptr);
+                return fn(const_cast<E&>(**val));
+            } else if constexpr (requires { Raw::_is_map_any; }) {
+                return std::optional<typename Raw::value_type>(std::nullopt);
+            } else {
+                if (!val.has_value() || !*val) return std::optional<Raw>(std::nullopt);
+                return std::optional<Raw>(fn(const_cast<E&>(**val)));
+            }
+        } else {
+            using E = typename D::value_type;
+            auto& ref = const_cast<E&>(*val);
+            using Raw = __remove_cvref(decltype(fn(ref)));
+            if constexpr (__is_void(Raw)) {
+                if (val.has_value()) fn(ref);
+            } else if constexpr (__is_same(Raw, Any)) {
+                return Any{};
+            } else if constexpr (requires(Raw r) { r.has_value(); *r; } && !requires { Raw::_is_map_any; }) {
+                if (!val.has_value()) return Raw(std::nullopt);
+                return fn(ref);
+            } else if constexpr (__is_pointer(Raw)) {
+                if (!val.has_value()) return static_cast<Raw>(nullptr);
+                return fn(ref);
+            } else if constexpr (requires { Raw::_is_map_any; }) {
+                return std::optional<typename Raw::value_type>(std::nullopt);
+            } else {
+                if (!val.has_value()) return std::optional<Raw>(std::nullopt);
+                return std::optional<Raw>(fn(ref));
+            }
+        }
+    } else if constexpr (requires { val.arr; }) {
         using E = typename std::remove_pointer_t<decltype(val.arr)>::value_type;
         return opt_chain(static_cast<std::optional<E>>(val), std::forward<F>(fn));
     } else {
         auto& ref = const_cast<T&>(val);
-        using Raw = std::decay_t<decltype(fn(ref))>;
-        if constexpr (std::is_void_v<Raw>) {
+        using Raw = __remove_cvref(decltype(fn(ref)));
+        if constexpr (__is_void(Raw)) {
             fn(ref);
         } else if constexpr (requires(Raw r) { r.has_value(); *r; }) {
             return fn(ref);
@@ -2599,12 +3322,14 @@ auto opt_chain(const T& val, F&& fn) {
 template <typename K, typename V, typename KeyArg>
 std::optional<V> opt_subscript(const std::optional<Dict<K, V>>& opt, const KeyArg& key) {
     if (!opt.has_value()) return std::nullopt;
-    return opt->lookup(K(key));
+    if constexpr (std::is_constructible_v<K, KeyArg>) return opt->lookup(K(key));
+    else return std::nullopt;
 }
 
 template <typename K, typename V, typename KeyArg>
 std::optional<V> opt_subscript(const Dict<K, V>& dict, const KeyArg& key) {
-    return dict.lookup(K(key));
+    if constexpr (std::is_constructible_v<K, KeyArg>) return dict.lookup(K(key));
+    else return std::nullopt;
 }
 
 template <typename T, typename Idx>
@@ -2645,73 +3370,60 @@ inline std::optional<Any> opt_subscript(const std::optional<C>&, const KeyArg&) 
 
 // Type cast (as?)
 template <typename Target, typename Src>
-std::optional<Target> as_opt(const std::optional<Src>& v) {
-    if (!v.has_value()) return std::nullopt;
-    if constexpr (std::is_same_v<Target, std::string> && requires { v->items; }) {
-        return std::nullopt;
-    } else if constexpr (std::is_convertible_v<Src, Target>) {
-        return static_cast<Target>(*v);
-    } else if constexpr (std::is_constructible_v<Target, Src>) {
-        return Target(*v);
-    } else {
-        return std::nullopt;
-    }
-}
-
-template <typename Target, typename Src>
 std::optional<Target> as_opt(const Src& v) {
-    if constexpr (std::is_same_v<Target, std::string> && requires { v.items; }) {
-        return std::nullopt;
-    } else if constexpr (std::is_convertible_v<Src, Target>) {
-        return static_cast<Target>(v);
-    } else if constexpr (std::is_constructible_v<Target, Src>) {
-        return Target(v);
+    if constexpr (is_optional_v<Src>) {
+        if (!v.has_value()) return std::nullopt;
+        using Inner = typename Src::value_type;
+        if constexpr (__is_same(Target, std::string) && requires { v->items; }) {
+            return std::nullopt;
+        } else if constexpr (__is_convertible(Inner, Target)) {
+            Target _r = static_cast<Target>(*v);
+            return std::optional<Target>(std::move(_r));
+        } else if constexpr (__is_constructible(Target, Inner)) {
+            return std::optional<Target>(Target(*v));
+        } else {
+            return std::nullopt;
+        }
+    } else if constexpr (is_optional_v<Target>) {
+        return std::optional<Target>(as_opt<typename Target::value_type>(v));
     } else {
-        return std::nullopt;
+        if constexpr (__is_same(Target, std::string) && requires { v.items; }) {
+            return std::nullopt;
+        } else if constexpr (__is_same(Target, std::string) && requires { v.operator std::string(); }) {
+            return std::optional<std::string>(v.operator std::string());
+        } else if constexpr (__is_convertible(Src, Target)) {
+            Target _r = static_cast<Target>(v);
+            return std::optional<Target>(std::move(_r));
+        } else if constexpr (__is_constructible(Target, Src)) {
+            if constexpr (requires { v.dict; v.key; }) return std::nullopt;
+            else { Target _r(v); return std::optional<Target>(std::move(_r)); }
+        } else {
+            return std::nullopt;
+        }
     }
 }
 
 template <typename Target, typename Src>
 Target as_force(const Src& v) {
-    if constexpr (std::is_same_v<std::decay_t<Src>, Target>) {
+    if constexpr (__is_same(Src, Target)) {
         return v;
-    } else if constexpr (std::is_convertible_v<Src, Target>) {
+    } else if constexpr (__is_convertible(Src, Target)) {
         return static_cast<Target>(v);
-    } else if constexpr (std::is_constructible_v<Target, Src>) {
+    } else if constexpr (__is_constructible(Target, Src)) {
         return Target(v);
-    } else if constexpr (is_optional_v<std::decay_t<Src>>) {
+    } else if constexpr (is_optional_v<Src>) {
         if (v.has_value()) return as_force<Target>(*v);
-        if constexpr (std::is_default_constructible_v<Target>) return Target{};
+        if constexpr (__is_constructible(Target)) return Target{};
         else return *reinterpret_cast<const Target*>(0);
-    } else if constexpr (std::is_default_constructible_v<Target>) {
+    } else if constexpr (__is_constructible(Target)) {
         return Target{};
     } else {
         return static_cast<Target>(v);
     }
 }
 
-template <typename T>
-inline const std::optional<T>& to_opt(const std::optional<T>& v) {
-    return v;
-}
-template <typename T>
-inline std::optional<T> to_opt(const std::shared_ptr<T>& p) {
-    return p ? std::optional<T>(*p) : std::nullopt;
-}
-template <typename T>
-requires requires { typename T::first_prop_value_type; }
-inline std::optional<typename T::first_prop_value_type> to_opt(const T& v) {
-    return static_cast<std::optional<typename T::first_prop_value_type>>(v);
-}
-inline std::optional<Any> to_opt(const Any&) {
-    return std::nullopt;
-}
-template <typename T>
-requires (!requires { typename T::first_prop_value_type; })
-inline std::optional<T> to_opt(T v) {
-    if (is_nil(v)) return std::nullopt;
-    return std::optional<T>(std::move(v));
-}
+template <typename _I>
+inline Any opt_subscript(void*, const _I&) { return Any{}; }
 
 template <typename T> struct is_std_optional : std::false_type {};
 template <typename T> struct is_std_optional<std::optional<T>> : std::true_type {};
@@ -2721,7 +3433,9 @@ auto try_opt(F&& fn) {
     using R = std::decay_t<decltype(fn())>;
     if constexpr (std::is_void_v<R>) {
         try { fn(); } catch (...) {}
-        return std::optional<Any>(std::nullopt);
+        return Any{};
+    } else if constexpr (std::is_same_v<R, Any>) {
+        try { return fn(); } catch (...) { return Any{}; }
     } else if constexpr (is_std_optional<R>::value) {
         try {
             return fn();
@@ -2764,6 +3478,9 @@ inline Array<std::pair<std::size_t, std::size_t>> ranges_of(const std::string& s
     }
     return out;
 }
+template <typename C, typename A>
+requires (!std::is_same_v<std::decay_t<C>, std::string> && requires(const C& c, const A& a) { c.ranges(a); })
+inline decltype(auto) ranges_of(const C& c, const A& a) { return c.ranges(a); }
 
 // SystemPackage.FilePath
 struct FilePath {
@@ -2950,6 +3667,9 @@ struct UnsafeMutableRawBufferPointer {
     std::uint8_t& operator[](std::size_t i) const { return static_cast<std::uint8_t*>(baseAddress)[i]; }
     std::uint8_t* begin() const { return static_cast<std::uint8_t*>(baseAddress); }
     std::uint8_t* end() const { return baseAddress ? static_cast<std::uint8_t*>(baseAddress) + count : nullptr; }
+    static UnsafeMutableRawBufferPointer allocate(std::size_t n, std::size_t = 8) {
+        return UnsafeMutableRawBufferPointer{std::malloc(n ? n : 1), n};
+    }
 };
 struct UnsafeRawBufferPointer {
     const void* baseAddress = nullptr;
@@ -3042,11 +3762,12 @@ struct Data {
         }
     }
     explicit Data(std::size_t cap) { bytes.reserve(cap); }
-    template <typename _P>
-    Data(const _P* ptr, std::size_t n) {
+    Data(const void*) {}
+    template <typename _P, typename _N> requires std::is_integral_v<_N>
+    Data(const _P* ptr, _N n) {
         if (ptr && n > 0) {
             const auto* bp = reinterpret_cast<const std::uint8_t*>(ptr);
-            bytes.assign(bp, bp + n);
+            bytes.assign(bp, bp + static_cast<std::size_t>(n));
         }
     }
     template <typename T>
@@ -3055,7 +3776,7 @@ struct Data {
         bytes.assign(bp, bp + (n < sizeof(T) ? n : sizeof(T)));
     }
     template <typename U>
-    explicit Data(const U&) requires requires(U u) { u.path; } {}
+    explicit Data(const U&) requires (requires(U u) { u.path; } || requires(U u) { u.name; }) {}
     explicit Data(const UnsafeRawBufferPointer& b) {
         if (b.baseAddress && b.count > 0) {
             const auto* p = static_cast<const std::uint8_t*>(b.baseAddress);
@@ -3068,6 +3789,7 @@ struct Data {
             bytes.assign(p, p + b.count);
         }
     }
+    void removeAll() { bytes.clear(); }
     template <typename _B>
         requires (!std::is_same_v<std::decay_t<_B>, Data> && !std::is_same_v<std::decay_t<_B>, UnsafeRawBufferPointer> &&
                   !std::is_same_v<std::decay_t<_B>, UnsafeMutableRawBufferPointer> &&
@@ -3075,7 +3797,12 @@ struct Data {
     explicit Data(const _B& b) {
         if (b.baseAddress && b.count > 0) {
             const auto* p = reinterpret_cast<const std::uint8_t*>(b.baseAddress);
-            bytes.assign(p, p + b.count * sizeof(*b.baseAddress));
+            using _BP = std::remove_cv_t<std::remove_pointer_t<decltype(b.baseAddress)>>;
+            if constexpr (std::is_void_v<_BP>) {
+                bytes.assign(p, p + b.count);
+            } else {
+                bytes.assign(p, p + b.count * sizeof(_BP));
+            }
         }
     }
     template <typename _Ptr>
@@ -3110,7 +3837,16 @@ struct Data {
     std::size_t count() const { return bytes.size(); }
     bool empty() const { return bytes.empty(); }
     void append(int b) { bytes.push_back(static_cast<std::uint8_t>(b)); }
+    template <typename P> requires std::is_arithmetic_v<std::decay_t<P>>
+    void append(P v, std::size_t n) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        const std::size_t k = n < sizeof(P) ? n : sizeof(P);
+        bytes.insert(bytes.end(), p, p + k);
+    }
+    template <typename P> requires std::is_arithmetic_v<std::decay_t<P>>
+    void append(P v, std::size_t n) const { const_cast<Data*>(this)->append(v, n); }
     void append(const Data& o) { bytes.insert(bytes.end(), o.bytes.begin(), o.bytes.end()); }
+    template <typename _A> requires std::is_same_v<std::decay_t<_A>, Any> void append(const _A&) {}
     void append(const UnsafeRawBufferPointer& p) { append(p.baseAddress, p.count); }
     void append(const UnsafeRawBufferPointer& p) const { const_cast<Data*>(this)->append(p); }
     template <typename T, typename R>
@@ -3131,12 +3867,14 @@ struct Data {
         }
     }
     void append(const Data& o) const { const_cast<Data*>(this)->append(o); }
+    template <typename _A> requires std::is_same_v<std::decay_t<_A>, Any> void append(const _A&) const {}
     Data& operator=(const Data&) = default;
     const Data& operator=(const Data& o) const { const_cast<Data*>(this)->bytes = o.bytes; return *this; }
+    operator void*() const { return const_cast<void*>(static_cast<const void*>(bytes.data())); }
     bool isEmpty() const { return bytes.empty(); }
     template <typename Fn>
     auto withUnsafeBytes(Fn&& fn) const {
-        UnsafeRawBufferPointer buf{bytes.data(), static_cast<std::int64_t>(bytes.size())};
+        UnsafeRawBufferPointer buf{bytes.data(), bytes.size()};
         return fn(buf);
     }
     template <typename Fn>
@@ -3253,6 +3991,10 @@ inline std::optional<std::string> string_from_data(const Data& d) {
     return std::string(d.bytes.begin(), d.bytes.end());
 }
 inline std::optional<std::string> string_from_data(const std::string& s) { return s; }
+template <typename _A> requires std::is_same_v<std::decay_t<_A>, Any>
+inline std::optional<std::string> string_from_data(const _A&) { return std::nullopt; }
+template <typename _O> requires std::is_same_v<std::decay_t<_O>, std::optional<Any>>
+inline std::optional<std::string> string_from_data(const _O&) { return std::nullopt; }
 
 struct Date {
     double timeIntervalSince1970 = 0.0;
@@ -3275,6 +4017,7 @@ struct Date {
     bool operator<=(const Date& o) const { return timeIntervalSince1970 <= o.timeIntervalSince1970; }
     bool operator>(const Date& o) const { return timeIntervalSince1970 > o.timeIntervalSince1970; }
     bool operator>=(const Date& o) const { return timeIntervalSince1970 >= o.timeIntervalSince1970; }
+    friend bool operator<(const void*, const Date&) { return false; }
     inline static const std::string currentYear = "2026";
     static const Date distantPast;
     static const Date distantFuture;
@@ -3286,6 +4029,7 @@ struct TimeZone {
     std::string identifier = "UTC";
     TimeZone() = default;
     explicit TimeZone(std::string id) : identifier(std::move(id)) {}
+    explicit TimeZone(std::int64_t) : identifier("UTC") {}
     static TimeZone current() { return TimeZone{"UTC"}; }
     std::int64_t secondsFromGMT() const { return 0; }
     template <typename D> std::int64_t secondsFromGMT(const D&) const { return 0; }
@@ -3296,15 +4040,30 @@ struct Locale {
     struct Language {
         std::optional<std::string> languageCode = std::string("en");
     };
+    struct Components {
+        std::optional<std::string> identifier{};
+        Components() = default;
+        template <typename... _A> explicit Components(const _A&...) {}
+    };
     std::string identifier = "en_US";
     Language language{};
     Locale() = default;
     explicit Locale(std::string id) : identifier(std::move(id)) {}
+    explicit Locale(const Components& c) : identifier(c.identifier.value_or("en_US")) {}
+    static Dict<std::string, std::string> components(const std::string&) { return {}; }
+    static std::string identifier_fromComponents(const Dict<std::string, std::string>&) { return "en_US"; }
+    static std::int64_t characterDirection(const std::string&) { return 0; }
     static const Locale current;
+    inline static const Array<std::string> availableIdentifiers{"en_US"};
+    static std::string canonicalIdentifier(const std::string& id) { return id; }
     static const Locale autoupdatingCurrent;
     inline static const Array<std::string> preferredLanguages{"en-US"};
     std::optional<std::string> localizedString(const std::string& code) const { return code; }
     bool operator==(const Locale&) const = default;
+    friend bool operator==(void*, const Locale&) { return false; }
+    friend bool operator!=(void*, const Locale&) { return true; }
+    friend bool operator==(const Locale&, void*) { return false; }
+    friend bool operator!=(const Locale&, void*) { return true; }
 };
 inline const Locale Locale::current{"en_US"};
 inline const Locale Locale::autoupdatingCurrent{"en_US"};
@@ -3369,11 +4128,13 @@ struct UnsafeMutableRawPointer {
     void* ptr = nullptr;
     UnsafeMutableRawPointer() = default;
     UnsafeMutableRawPointer(void* p) : ptr(p) {}
+    explicit UnsafeMutableRawPointer(const void* p) : ptr(const_cast<void*>(p)) {}
     UnsafeMutableRawPointer(std::nullptr_t) : ptr(nullptr) {}
     UnsafeMutableRawPointer(std::intptr_t bitPattern) : ptr(reinterpret_cast<void*>(bitPattern)) {}
     explicit UnsafeMutableRawPointer(std::uintptr_t bitPattern) : ptr(reinterpret_cast<void*>(bitPattern)) {}
     explicit UnsafeMutableRawPointer(int bitPattern) : ptr(reinterpret_cast<void*>(static_cast<std::intptr_t>(bitPattern))) {}
     operator void*() const { return ptr; }
+    operator std::intptr_t() const { return reinterpret_cast<std::intptr_t>(ptr); }
     template <typename _P>
         requires (!std::is_same_v<_P, void>)
     operator _P*() const { return static_cast<_P*>(ptr); }
@@ -3385,6 +4146,8 @@ struct UnsafeMutableRawPointer {
     UnsafeMutableRawPointer advanced(std::ptrdiff_t n) const {
         return UnsafeMutableRawPointer{ptr ? static_cast<char*>(ptr) + n : nullptr};
     }
+    template <typename _V, typename _A = int>
+    void storeBytes(const _V&, std::int64_t = 0, _A = {}) const {}
     UnsafeMutableRawPointer operator+(std::ptrdiff_t n) const { return advanced(n); }
     UnsafeMutableRawPointer operator-(std::ptrdiff_t n) const { return advanced(-n); }
     template <typename T = void>
@@ -3437,9 +4200,17 @@ struct UUID {
     explicit UUID(const _T&) {}
     bool operator==(const UUID& o) const { return uuidString == o.uuidString; }
     bool operator!=(const UUID& o) const { return uuidString != o.uuidString; }
+    bool operator==(std::nullptr_t) const { return false; }
+    bool operator!=(std::nullptr_t) const { return true; }
 };
 
 struct URL {
+    struct BookmarkCreationOptions {
+        std::uint64_t rawValue = 0;
+        constexpr BookmarkCreationOptions(std::uint64_t v = 0) : rawValue(v) {}
+        constexpr operator std::uint64_t() const { return rawValue; }
+        static inline constexpr std::uint64_t minimalBookmark = 512, suitableForBookmarkFile = 1024;
+    };
     struct PathProp {
         std::string s;
         PathProp() = default;
@@ -3564,6 +4335,7 @@ struct FileManager {
     };
     std::string currentDirectoryPath = ".";
     inline static FileManager* default_ptr() { static FileManager fm; return &fm; }
+    Dict<std::string, Any> attributesOfFileSystem(const std::string&) const { return {}; }
     static bool fileExists(const std::string& p, ObjCBool* isDir = nullptr) {
         FILE* f = std::fopen(p.c_str(), "rb");
         if (!f) return false;
@@ -3640,6 +4412,7 @@ struct ProcessInfo {
 inline ProcessInfo ProcessInfo::processInfo{};
 
 struct Any {
+    using _is_swiftrt_any = void;
     struct FirstHelper {
         using first_prop_value_type = Any;
         operator std::optional<Any>() const { return std::nullopt; }
@@ -3701,6 +4474,9 @@ struct Any {
     template <typename T> const Any& operator*=(const T&) const { return *this; }
     template <typename T> Any& operator/=(const T&) { return *this; }
     template <typename T> const Any& operator/=(const T&) const { return *this; }
+    bool isEnabled() const { return false; }
+    double lineHeight() const { return 0.0; }
+    operator void*() const { return nullptr; }
     template <typename T> requires (!std::is_pointer_v<T> && !std::is_same_v<T, char> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !is_optional_v<std::decay_t<T>> && !requires { typename std::decay_t<T>::_has_any_ctor; } && std::is_default_constructible_v<T>) operator T() const {
         using _D = std::decay_t<T>;
         if constexpr (std::is_integral_v<_D> || std::is_enum_v<_D>) {
@@ -3713,10 +4489,10 @@ struct Any {
         }
         return T{};
     }
-    template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator==(const Any&, const T&) { return false; }
-    template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator==(const T&, const Any&) { return false; }
-    template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator!=(const Any&, const T&) { return true; }
-    template <typename T> requires (!std::is_same_v<std::decay_t<T>, Any> && !std::is_arithmetic_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !requires { typename std::decay_t<T>::_is_ftlc_dot; }) friend bool operator!=(const T&, const Any&) { return true; }
+    template <typename _A, typename T> requires (std::is_same_v<std::decay_t<_A>, Any> && !std::is_base_of_v<Any, std::decay_t<T>> && !std::is_arithmetic_v<std::decay_t<T>> && !std::is_enum_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !is_ref_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !__is_base_of(_DotTag, std::decay_t<T>)) friend bool operator==(const _A&, const T&) { return false; }
+    template <typename T, typename _A> requires (std::is_same_v<std::decay_t<_A>, Any> && !std::is_base_of_v<Any, std::decay_t<T>> && !std::is_arithmetic_v<std::decay_t<T>> && !std::is_enum_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !is_ref_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !__is_base_of(_DotTag, std::decay_t<T>)) friend bool operator==(const T&, const _A&) { return false; }
+    template <typename _A, typename T> requires (std::is_same_v<std::decay_t<_A>, Any> && !std::is_base_of_v<Any, std::decay_t<T>> && !std::is_arithmetic_v<std::decay_t<T>> && !std::is_enum_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !is_ref_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !__is_base_of(_DotTag, std::decay_t<T>)) friend bool operator!=(const _A&, const T&) { return true; }
+    template <typename T, typename _A> requires (std::is_same_v<std::decay_t<_A>, Any> && !std::is_base_of_v<Any, std::decay_t<T>> && !std::is_arithmetic_v<std::decay_t<T>> && !std::is_enum_v<std::decay_t<T>> && !is_optional_v<std::decay_t<T>> && !is_ref_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, std::nullopt_t> && !std::is_same_v<std::decay_t<T>, std::string> && !__is_base_of(_DotTag, std::decay_t<T>)) friend bool operator!=(const T&, const _A&) { return true; }
     friend bool operator==(const Any& a, const std::string& b) { return a._any_tag == 3 && a._any_str == b; }
     friend bool operator==(const std::string& a, const Any& b) { return b == a; }
     friend bool operator!=(const Any& a, const std::string& b) { return !(a == b); }
@@ -3739,6 +4515,7 @@ struct Any {
     friend std::string operator+(const Any&, const char* s) { return s ? std::string(s) : std::string(); }
     template <typename T> requires std::is_arithmetic_v<T> friend bool operator<(const Any&, T) { return false; }
     template <typename T> requires std::is_arithmetic_v<T> friend bool operator<(T, const Any&) { return false; }
+    friend double hypot(const Any& a, const Any& b) { return std::hypot(static_cast<double>(a), static_cast<double>(b)); }
     template <typename T> requires std::is_arithmetic_v<T> friend bool operator<=(const Any&, T) { return false; }
     template <typename T> requires std::is_arithmetic_v<T> friend bool operator<=(T, const Any&) { return false; }
     template <typename T> requires std::is_arithmetic_v<T> friend bool operator>(const Any&, T) { return false; }
@@ -3777,6 +4554,24 @@ struct Any {
     template <typename... Args> Any filter(Args&&...) const { return Any{}; }
     template <typename... Args> Any map(Args&&...) const { return Any{}; }
     template <typename... Args> Any compactMap(Args&&...) const { return Any{}; }
+    Any asTimingFunction() const { return {}; }
+    bool operator==(const std::string&) const { return false; }
+    bool operator!=(const std::string&) const { return true; }
+    Any controller(auto&&...) const { return {}; }
+    Any present(auto&&...) const { return {}; }
+    Any phase(auto&&...) const { return {}; }
+    int disposition = 0;
+    static Any animationInterpolator() { return {}; }
+    static Any interpolator() { return {}; }
+    int pickerValueMapping = 0;
+    int emojiFile = 0;
+    void* destinationView = nullptr;
+    bool destinationIsAvatar = false;
+    Any position(auto&&...) const { return {}; }
+    Any dismiss(auto&&...) const { return {}; }
+    struct _PTCFn { template <typename... _A> int operator()(_A&&...) const { return 0; } } pickerTextColor{};
+    bool canEnableBackup = false;
+    bool backupEnabled = false;
     template <typename... Args> void encode(Args&&...) const {}
     template <typename... Args> void encodeIfPresent(Args&&...) const {}
     template <typename... Args> Any decode(Args&&...) const { return Any{}; }
@@ -3803,6 +4598,7 @@ struct Any {
     const Any* begin() const { return nullptr; }
     const Any* end() const { return nullptr; }
     template <typename T> void add(const T&) const {}
+    template <typename... _A> static Any decodeArray(_A&&...) { return Any{}; }
     bool operator==(const Any& o) const {
         if (_any_tag != o._any_tag) return false;
         if (_any_tag == 1) return _any_int == o._any_int;
@@ -3811,17 +4607,21 @@ struct Any {
         return true;
     }
     bool operator!=(const Any& o) const { return !(*this == o); }
-    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
+    bool operator==(std::nullopt_t) const { return _any_tag == 0; }
+    bool operator!=(std::nullopt_t) const { return _any_tag != 0; }
+    friend bool operator==(std::nullopt_t, const Any& a) { return a._any_tag == 0; }
+    friend bool operator!=(std::nullopt_t, const Any& a) { return a._any_tag != 0; }
+    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I> || std::is_enum_v<I>)
     friend bool operator==(const Any& a, I b) {
-        if constexpr (std::is_integral_v<I>) return a._any_tag == 1 && a._any_int == static_cast<std::int64_t>(b);
+        if constexpr (std::is_integral_v<I> || std::is_enum_v<I>) return a._any_tag == 1 && a._any_int == static_cast<std::int64_t>(b);
         else return (a._any_tag == 2 && a._any_flt == static_cast<double>(b)) ||
                     (a._any_tag == 1 && static_cast<double>(a._any_int) == static_cast<double>(b));
     }
-    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
+    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I> || std::is_enum_v<I>)
     friend bool operator!=(const Any& a, I b) { return !(a == b); }
-    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
+    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I> || std::is_enum_v<I>)
     friend bool operator==(I a, const Any& b) { return b == a; }
-    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I>)
+    template <typename I> requires (std::is_integral_v<I> || std::is_floating_point_v<I> || std::is_enum_v<I>)
     friend bool operator!=(I a, const Any& b) { return !(b == a); }
     template <typename T> bool operator<(const T&) const { return false; }
     template <typename T> bool operator<=(const T&) const { return true; }
@@ -3838,9 +4638,12 @@ inline decltype(auto) first_elem(const C& c) {
     if constexpr (std::is_same_v<std::decay_t<C>, Any>) return std::optional<Any>(std::nullopt);
     else if constexpr (requires { c.first(); }) return c.first();
     else if constexpr (requires { c.first; }) return (c.first);
-    else if constexpr (requires { c.items; }) {
-        using El = std::decay_t<decltype(c.items[0])>;
+    else if constexpr (requires { c.items.front(); }) {
+        using El = std::decay_t<decltype(c.items.front())>;
         return c.items.empty() ? std::optional<El>(std::nullopt) : std::optional<El>(c.items.front());
+    } else if constexpr (requires { c.items.begin(); }) {
+        using El = std::decay_t<decltype(*c.items.begin())>;
+        return c.items.empty() ? std::optional<El>(std::nullopt) : std::optional<El>(*c.items.begin());
     } else return std::optional<Any>(std::nullopt);
 }
 
@@ -3858,7 +4661,7 @@ struct FileHandle {
     const FileHandle& operator()() const { return *this; }
     void write(const Data&) const {}
     template <typename T> void write(const T&) const {}
-    void seekToEnd() const {}
+    std::uint64_t seekToEnd() const { return 0; }
     std::uint64_t seekToEndOfFile() const { return 0; }
     void seek(std::uint64_t) const {}
     void closeFile() const {}
@@ -3889,6 +4692,8 @@ struct CharacterSet {
     inline static const CharacterSet punctuationCharacters{7};
     inline static const CharacterSet controlCharacters{8};
     inline static const CharacterSet illegalCharacters{9};
+    template <typename... A> void remove(A&&...) {}
+    template <typename... A> void remove(A&&...) const {}
     inline static const CharacterSet urlQueryAllowed{10};
     inline static const CharacterSet urlHostAllowed{11};
     inline static const CharacterSet urlPathAllowed{12};
@@ -3939,6 +4744,7 @@ struct DispatchQueue {
     explicit DispatchQueue(std::string l) : label(std::move(l)) {}
     template <typename... A> explicit DispatchQueue(std::string l, A&&...) : label(std::move(l)) {}
     static DispatchQueue global(DispatchQoS = DispatchQoS::default_) { return DispatchQueue{"global"}; }
+    template <typename _Q> requires std::is_integral_v<_Q> static DispatchQueue global(_Q) { return DispatchQueue{"global"}; }
     template <typename F> void async(F&& f) const {
         static int depth = 0;
         if (depth >= 8) return;
@@ -3947,16 +4753,36 @@ struct DispatchQueue {
         f();
     }
     template <typename G, typename F> void async(const G&, F&& f) const { async(std::forward<F>(f)); }
+    template <typename G, typename Q, typename F> void async(const G&, const Q&, F&& f) const { async(std::forward<F>(f)); }
+    template <typename G, typename Q, typename FL, typename F> void async(const G&, const Q&, const FL&, F&& f) const { async(std::forward<F>(f)); }
     template <typename T, typename F> void asyncAfter(const T&, F&&) const {}
     template <typename F> auto sync(F&& f) const -> decltype(f()) { return f(); }
+    template <typename F> static void concurrentPerform(std::int64_t iterations, F&& f) {
+        for (std::int64_t i = 0; i < iterations; ++i) f(i);
+    }
     template <typename K, typename V> void setSpecific(const K&, const V&) const {}
     template <typename K> static Any getSpecific(const K&) { return {}; }
 };
 inline DispatchQueue DispatchQueue::main{"main"};
+inline std::optional<Data> str_to_data(const std::string& s) {
+    Data d;
+    d.bytes.assign(reinterpret_cast<const std::uint8_t*>(s.data()),
+                   reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
+    return d;
+}
+template <typename _S>
+requires (!__is_same(_S, std::string))
+inline std::optional<Data> str_to_data(const _S& s) {
+    if constexpr (__is_same(_S, Any)) return std::nullopt;
+    else if constexpr (is_optional_v<_S>) return s ? str_to_data(*s) : std::nullopt;
+    else if constexpr (__is_convertible(_S, std::string)) return str_to_data(static_cast<std::string>(s));
+    else return std::nullopt;
+}
 struct OperationQueue {
     mutable std::string name;
     mutable int qualityOfService = 0;
     mutable std::int64_t maxConcurrentOperationCount = 1;
+    static OperationQueue main() { return {}; }
     void addOperation(const std::function<void()>& f) const { if (f) f(); }
     void waitUntilAllOperationsAreFinished() const {}
 };
@@ -3967,7 +4793,7 @@ struct DispatchTime {
     }
     DispatchTime operator+(double) const { return *this; }
     DispatchTime operator+(const Any&) const { return *this; }
-    template <typename _D> requires requires { typename std::decay_t<_D>::_is_ftlc_dot; }
+    template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
     DispatchTime operator+(const _D&) const { return *this; }
     bool operator<(const DispatchTime& o) const { return uptimeNanoseconds < o.uptimeNanoseconds; }
     bool operator<=(const DispatchTime& o) const { return uptimeNanoseconds <= o.uptimeNanoseconds; }
@@ -4001,10 +4827,13 @@ struct UnicodeScalar {
     template <typename _T> explicit UnicodeScalar(const std::optional<_T>& o) : value(o.has_value() ? static_cast<std::uint32_t>(*o) : 0) {}
     UnicodeScalar(const char* s) : value((s && s[0]) ? static_cast<unsigned char>(s[0]) : 0) {}
     UnicodeScalar(const std::string& s) : value(s.empty() ? 0 : static_cast<unsigned char>(s[0])) {}
+    template <typename _R> requires requires(const _R& r) { r.lowerBound; }
+    UnicodeScalar(const _R& r) : value(static_cast<unsigned char>(r.lowerBound)) {}
     explicit operator char() const { return static_cast<char>(value); }
     operator std::uint32_t() const { return value; }
     bool isDigit() const { return value >= '0' && value <= '9'; }
     bool isHexDigit() const { return isDigit() || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F'); }
+    static const UnicodeScalar VariationSelector;
     bool isLinebreak() const { return value == '\n' || value == '\r' || value == 0x000B || value == 0x000C; }
     bool isSpace() const {
         return value == 0x0009 || value == 0x0011 || value == 0x0012 || value == 0x0020 ||
@@ -4028,9 +4857,9 @@ struct UnicodeScalar {
             constexpr GeneralCategory(int v) : rawValue(v) {}
             bool operator==(const GeneralCategory& o) const { return rawValue == o.rawValue; }
             bool operator!=(const GeneralCategory& o) const { return rawValue != o.rawValue; }
-            template <typename _D> requires requires { typename std::decay_t<_D>::_is_ftlc_dot; }
+            template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
             bool operator==(const _D&) const { return false; }
-            template <typename _D> requires requires { typename std::decay_t<_D>::_is_ftlc_dot; }
+            template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
             bool operator!=(const _D&) const { return true; }
         };
         bool isEmoji = false;
@@ -4046,6 +4875,7 @@ struct UnicodeScalar {
     Properties properties() const { return {}; }
     bool operator<(UnicodeScalar o) const { return value < o.value; }
 };
+inline const UnicodeScalar UnicodeScalar::VariationSelector{0xFE0F};
 template <typename T>
 inline Array<Array<T>> token_lines(const Array<T>& arr) {
     Array<Array<T>> res;
@@ -4184,6 +5014,11 @@ template <typename T>
 struct Deque {
     std::vector<T> items;
     void append(const T& v) { items.push_back(v); }
+    void append(std::nullopt_t) {}
+    template <typename U>
+        requires (!std::is_same_v<std::decay_t<U>, T> && !std::is_convertible_v<U, T> &&
+                  std::is_constructible_v<T, U> && !requires(const U& s) { s.begin(); s.end(); })
+    void append(U&& v) { items.push_back(T(std::forward<U>(v))); }
     template <typename Seq>
         requires (requires(const Seq& s) { s.begin(); s.end(); } &&
                   !std::is_same_v<std::decay_t<Seq>, T> && !std::is_convertible_v<Seq, T>)
@@ -4209,49 +5044,49 @@ struct Deque {
         for (const auto& x : items) if (p(x)) return true;
         return false;
     }
-    std::optional<T> max() const {
+    std::optional<OptT> max() const {
         if (items.empty()) return std::nullopt;
         if constexpr (requires(const T& a, const T& b) { a < b; }) {
             const T* best = &items[0];
             for (std::size_t i = 1; i < items.size(); ++i) if (*best < items[i]) best = &items[i];
-            return *best;
+            return std::optional<OptT>(*best);
         } else {
-            return items[0];
+            return std::optional<OptT>(items[0]);
         }
     }
     template <typename Pred>
-    std::optional<T> max(Pred&& p) const {
+    std::optional<OptT> max(Pred&& p) const {
         if (items.empty()) return std::nullopt;
         const T* best = &items[0];
         for (std::size_t i = 1; i < items.size(); ++i) if (p(*best, items[i])) best = &items[i];
-        return *best;
+        return std::optional<OptT>(*best);
     }
-    std::optional<T> min() const {
+    std::optional<OptT> min() const {
         if (items.empty()) return std::nullopt;
         if constexpr (requires(const T& a, const T& b) { a < b; }) {
             const T* best = &items[0];
             for (std::size_t i = 1; i < items.size(); ++i) if (items[i] < *best) best = &items[i];
-            return *best;
+            return std::optional<OptT>(*best);
         } else {
-            return items[0];
+            return std::optional<OptT>(items[0]);
         }
     }
     template <typename Pred>
-    std::optional<T> min(Pred&& p) const {
+    std::optional<OptT> min(Pred&& p) const {
         if (items.empty()) return std::nullopt;
         const T* best = &items[0];
         for (std::size_t i = 1; i < items.size(); ++i) if (p(items[i], *best)) best = &items[i];
-        return *best;
+        return std::optional<OptT>(*best);
     }
     Array dropFirst(std::size_t k = 1) const {
         if (k >= items.size()) return Array{};
         return Array(std::vector<T>(items.begin() + static_cast<std::ptrdiff_t>(k), items.end()));
     }
-    std::optional<T> popFirst() {
+    std::optional<OptT> popFirst() {
         if (items.empty()) return std::nullopt;
         T v = std::move(items.front());
         items.erase(items.begin());
-        return v;
+        return std::optional<OptT>(std::move(v));
     }
     T removeFirst() {
         if (items.empty()) return T{};
@@ -4272,18 +5107,23 @@ struct Deque {
         return std::nullopt;
     }
     T remove(std::int64_t idx) {
-        if (idx >= 0 && static_cast<std::size_t>(idx) < items.size()) {
-            T val = std::move(items[static_cast<std::size_t>(idx)]);
-            items.erase(items.begin() + idx);
-            return val;
+        if constexpr (!std::is_void_v<T>) {
+            if (idx >= 0 && static_cast<std::size_t>(idx) < items.size()) {
+                T val = std::move(items[static_cast<std::size_t>(idx)]);
+                items.erase(items.begin() + idx);
+                return val;
+            }
+            return T{};
         }
-        return T{};
     }
     void removeAll(bool = false) { items.clear(); }
     template <typename F>
     void forEach(F&& f) const {
         for (const auto& x : items) {
-            if constexpr (std::is_invocable_v<F, const T&>) f(x);
+            if constexpr (requires { x.first; x.second; }) {
+                if constexpr (std::is_invocable_v<F, decltype(x.first), decltype(x.second)>) f(x.first, x.second);
+                else if constexpr (std::is_invocable_v<F, const T&>) f(x);
+            } else if constexpr (std::is_invocable_v<F, const T&>) f(x);
             else if constexpr (requires { std::tuple_size<T>::value; }) std::apply(f, x);
         }
     }
@@ -4486,7 +5326,9 @@ struct UnsafeBufferPointer {
     const T* baseAddress = nullptr;
     std::size_t count = 0;
     UnsafeBufferPointer() = default;
-    UnsafeBufferPointer(const T* p, std::size_t c) : baseAddress(p), count(c) {}
+    template <typename _N> UnsafeBufferPointer(const T* p, _N c) : baseAddress(p), count(static_cast<std::size_t>(c)) {}
+    template <typename _P, typename _N> requires (!__is_same(_P, T)) UnsafeBufferPointer(const _P* p, _N c) : baseAddress(static_cast<const T*>(static_cast<const void*>(p))), count(static_cast<std::size_t>(c)) {}
+    template <typename _P, typename _N> UnsafeBufferPointer(const std::optional<_P*>& p, _N c) : baseAddress(p ? reinterpret_cast<const T*>(*p) : nullptr), count(static_cast<std::size_t>(c)) {}
     explicit UnsafeBufferPointer(const std::string& s) requires (std::is_same_v<T, std::uint8_t> || std::is_same_v<T, char>)
         : baseAddress(reinterpret_cast<const T*>(s.data())), count(s.size()) {}
     explicit UnsafeBufferPointer(const Array<T>& a) : baseAddress(a.items.data()), count(a.items.size()) {}
@@ -4514,6 +5356,9 @@ struct UnsafeBufferPointer {
         return std::nullopt;
     }
 };
+template <typename _P, typename _N> UnsafeBufferPointer(const _P*, _N) -> UnsafeBufferPointer<std::conditional_t<std::is_void_v<std::remove_cv_t<_P>>, std::uint8_t, std::remove_cv_t<_P>>>;
+template <typename _P, typename _N> UnsafeBufferPointer(_P*, _N) -> UnsafeBufferPointer<std::conditional_t<std::is_void_v<std::remove_cv_t<_P>>, std::uint8_t, std::remove_cv_t<_P>>>;
+template <typename _P, typename _N> UnsafeBufferPointer(const std::optional<_P*>&, _N) -> UnsafeBufferPointer<std::conditional_t<std::is_void_v<std::remove_cv_t<_P>>, std::uint8_t, std::remove_cv_t<_P>>>;
 template <typename T> UnsafeBufferPointer(const Array<T>&) -> UnsafeBufferPointer<T>;
 template <typename C> UnsafeBufferPointer(const Slice<C>&) -> UnsafeBufferPointer<std::uint8_t>;
 UnsafeBufferPointer(const std::string&) -> UnsafeBufferPointer<std::uint8_t>;
@@ -4715,6 +5560,7 @@ struct MACAddress {
 };
 template <typename T = std::string>
 struct Set {
+    using _is_swiftrt_set = void;
     std::vector<T> items;
     Set() = default;
     Set(std::initializer_list<T> init) : items(init) {}
@@ -4770,7 +5616,11 @@ struct ConfigKey {};
 struct ArrayValue {};
 struct Sendable {};
 struct Encodable {};
-struct Decodable {};
+struct Decodable {
+    using _has_any_ctor = void;
+    Decodable() = default;
+    Decodable(const Any&) {}
+};
 struct Codable {};
 struct Equatable {};
 struct Hashable {};
@@ -4880,6 +5730,16 @@ template <typename Out>
 inline Out parse_int_as(const ObjectIdentifier& o) {
     return static_cast<Out>(o.value);
 }
+template <typename Out, typename _O>
+    requires (!std::is_arithmetic_v<std::decay_t<_O>> && !std::is_pointer_v<std::decay_t<_O>> &&
+              !std::is_same_v<std::decay_t<_O>, ObjectIdentifier> && requires(const _O& o) { o.value; })
+inline Out parse_int_as(const _O& o) {
+    return static_cast<Out>(o.value);
+}
+template <typename Out, typename _T>
+inline Out parse_int_as(const std::optional<_T>& o) {
+    return o.has_value() ? parse_int_as<Out>(*o) : Out{};
+}
 struct StringIndex {
     std::size_t idx = 0;
     constexpr StringIndex() = default;
@@ -4923,11 +5783,15 @@ inline auto filter_seq(const C& c, F&& f) {
             return c;
         }
     } else if constexpr (requires { c.begin(); c.end(); }) {
-        if constexpr (requires { f(*c.begin()); } && !std::is_void_v<decltype(f(*c.begin()))>) {
-            using El = std::decay_t<decltype(*c.begin())>;
-            Array<El> out;
-            for (const auto& x : c) if (f(x)) out.items.push_back(x);
-            return out;
+        if constexpr (requires { f(*c.begin()); }) {
+            if constexpr (!std::is_void_v<decltype(f(*c.begin()))>) {
+                using El = std::decay_t<decltype(*c.begin())>;
+                Array<El> out;
+                for (const auto& x : c) if (f(x)) out.items.push_back(x);
+                return out;
+            } else {
+                return c;
+            }
         } else {
             return c;
         }
@@ -4953,6 +5817,18 @@ inline void** addr_if_val(std::optional<void*>& x) {
     if (!x) x.emplace(nullptr);
     return &*x;
 }
+inline const char* addr_if_val(const _CStr& s) { return static_cast<const char*>(s); }
+inline const char* addr_if_val(const std::string& s) { return s.c_str(); }
+template <typename T>
+requires (requires(T& t) { t.raw; })
+struct _OptObjPtr {
+    std::optional<T>* p;
+    operator std::optional<T>*() const { return p; }
+    operator void**() const { static void* _d = nullptr; return &_d; }
+};
+template <typename T>
+requires (requires(T& t) { t.raw; })
+inline _OptObjPtr<T> addr_if_val(std::optional<T>& x) { return {&x}; }
 template <typename T>
 struct InoutArg {
     T& ref;
@@ -4981,7 +5857,9 @@ inline _AnyPtr addr_if_val(Any&) { return {}; }
 inline _AnyPtr addr_if_val(const Any&) { return {}; }
 template <typename T>
 inline auto addr_if_val(T& x) {
-    if constexpr (std::is_pointer_v<std::decay_t<T>>) {
+    if constexpr (std::is_array_v<std::remove_reference_t<T>>) {
+        return &x[0];
+    } else if constexpr (std::is_pointer_v<std::decay_t<T>>) {
         using P = std::remove_pointer_t<std::decay_t<T>>;
         if (!x) {
             if constexpr (!std::is_void_v<P> && !std::is_const_v<P>) {
@@ -4995,6 +5873,11 @@ inline auto addr_if_val(T& x) {
         }
         return x;
     } else if constexpr (std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
+    else if constexpr (is_optional_v<std::decay_t<T>>) {
+        if constexpr (std::is_pointer_v<typename std::decay_t<T>::value_type>) return x.value_or(nullptr);
+        else if constexpr (requires { x->ptr; }) return x ? x->ptr : nullptr;
+        else return &x;
+    }
     else if constexpr (std::is_same_v<std::decay_t<T>, ObjCBool>) return &x.boolValue;
     else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return x.c_str();
     else if constexpr (requires { x.ptr; }) return x.ptr;
@@ -5014,6 +5897,11 @@ inline auto addr_if_val(const T& x) {
         }
         return x;
     } else if constexpr (std::is_same_v<std::decay_t<T>, std::nullptr_t>) return x;
+    else if constexpr (is_optional_v<std::decay_t<T>>) {
+        if constexpr (std::is_pointer_v<typename std::decay_t<T>::value_type>) return x.value_or(nullptr);
+        else if constexpr (requires { x->ptr; }) return x ? x->ptr : nullptr;
+        else return &x;
+    }
     else if constexpr (std::is_same_v<std::decay_t<T>, ObjCBool>) return &x.boolValue;
     else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) return x.c_str();
     else if constexpr (requires { x.ptr; }) return x.ptr;
@@ -5082,6 +5970,9 @@ template <typename T>
 struct OverflowResult {
     T partialValue{};
     bool overflow = false;
+    operator std::tuple<T, bool>() const { return {partialValue, overflow}; }
+    template <typename _Tup> requires requires(_Tup t) { t.partialValue; t.overflow; }
+    operator _Tup() const { return _Tup{partialValue, overflow}; }
 };
 template <typename A, typename B>
 inline auto adding_reporting_overflow(A a, B b) {
@@ -5168,15 +6059,24 @@ inline Array<T> slice_str(const T* p, const Range<U>& r) {
 template <typename C, typename T>
 inline auto slice_str(const C& c, const Range<T>& r) {
     if constexpr (requires { c.baseAddress; c.count; }) {
-        using E = std::decay_t<decltype(*c.baseAddress)>;
-        Array<E> out;
-        if (!c.baseAddress) return out;
-        std::size_t lo = static_cast<std::size_t>(r.lowerBound);
-        std::size_t hi = static_cast<std::size_t>(r.upperBound);
-        std::size_t lim = static_cast<std::size_t>(c.count > 0 ? c.count : 0);
-        if (hi > lim) hi = lim;
-        if (hi > lo) out.items.assign(c.baseAddress + lo, c.baseAddress + hi);
-        return out;
+        if constexpr (std::is_void_v<std::remove_pointer_t<std::decay_t<decltype(c.baseAddress)>>>) {
+            std::size_t lo = static_cast<std::size_t>(r.lowerBound);
+            std::size_t hi = static_cast<std::size_t>(r.upperBound);
+            std::size_t lim = static_cast<std::size_t>(c.count > 0 ? c.count : 0);
+            if (hi > lim) hi = lim;
+            const void* base = c.baseAddress ? static_cast<const void*>(static_cast<const std::uint8_t*>(c.baseAddress) + lo) : nullptr;
+            return UnsafeRawBufferPointer{base, static_cast<std::int64_t>(hi > lo ? hi - lo : 0)};
+        } else {
+            using E = std::decay_t<decltype(*c.baseAddress)>;
+            Array<E> out;
+            if (!c.baseAddress) return out;
+            std::size_t lo = static_cast<std::size_t>(r.lowerBound);
+            std::size_t hi = static_cast<std::size_t>(r.upperBound);
+            std::size_t lim = static_cast<std::size_t>(c.count > 0 ? c.count : 0);
+            if (hi > lim) hi = lim;
+            if (hi > lo) out.items.assign(c.baseAddress + lo, c.baseAddress + hi);
+            return out;
+        }
     } else if constexpr (requires { c[r]; }) {
         return c[r];
     } else if constexpr (requires { c[Range<std::int64_t>{static_cast<std::int64_t>(r.lowerBound), static_cast<std::int64_t>(r.upperBound)}]; }) {
@@ -5220,6 +6120,12 @@ inline std::optional<std::string> replacing_occurrences(const std::optional<std:
     if (!s.has_value()) return std::nullopt;
     return replacing_occurrences(*s, of, with);
 }
+template <typename _A, typename _O, typename _W>
+requires std::is_same_v<std::decay_t<_A>, Any>
+inline std::string replacing_occurrences(const _A&, const _O&, const _W&) { return {}; }
+template <typename _S, typename _O, typename _W>
+requires (!std::is_same_v<std::decay_t<_S>, std::string> && !std::is_same_v<std::decay_t<_S>, std::optional<std::string>> && !std::is_same_v<std::decay_t<_S>, Any>)
+inline std::string replacing_occurrences(const _S&, const _O&, const _W&) { return {}; }
 template <typename D, typename K, typename V>
 inline void assign_subscript(D& d, const K& k, const std::optional<V>& v) {
     if constexpr (std::is_assignable_v<decltype(d[k]), const std::optional<V>&>) {
@@ -5260,6 +6166,12 @@ inline Array<std::string> split_str(const std::string& s, const std::string& sep
     out.items.push_back(s.substr(pos));
     return out;
 }
+template <typename _O> requires is_optional_v<std::decay_t<_O>>
+inline Array<std::string> split_str(const _O& s, const std::string& sep) {
+    return s.has_value() ? split_str(*s, sep) : Array<std::string>{};
+}
+template <typename _S>
+inline Array<std::string> split_str(const Any&, const _S&) { return {}; }
 inline Array<std::string> split_str(const std::string& s, const CharacterSet& cs) {
     Array<std::string> out;
     std::string cur;
@@ -5274,6 +6186,11 @@ inline Array<std::string> split_str(const std::string& s, const CharacterSet& cs
     out.items.push_back(std::move(cur));
     return out;
 }
+template <typename _D>
+requires __is_base_of(_DotTag, std::decay_t<_D>)
+inline Array<std::string> split_str(const std::string& s, const _D& d) {
+    return split_str(s, static_cast<CharacterSet>(d));
+}
 template <typename CS>
 requires (!std::is_same_v<std::decay_t<CS>, std::string> && !std::is_same_v<std::decay_t<CS>, CharacterSet> &&
           requires(const CS& cs) { cs.raw; })
@@ -5281,6 +6198,25 @@ inline Array<std::string> split_str(const std::string& s, const CS&) {
     Array<std::string> out;
     out.items.push_back(s);
     return out;
+}
+template <typename C>
+inline auto last_elem(const C& c) {
+    if constexpr (requires { c.items; }) {
+        using E = std::decay_t<decltype(c.items.back())>;
+        if (c.items.empty()) return std::optional<E>{};
+        return std::optional<E>(c.items.back());
+    } else if constexpr (requires { c.last(); }) {
+        return c.last();
+    } else if constexpr (requires { c.end(); c.begin(); }) {
+        using E = std::decay_t<decltype(*c.begin())>;
+        if (c.begin() == c.end()) return std::optional<E>{};
+        auto it = c.begin();
+        auto prev = it;
+        while (it != c.end()) { prev = it; ++it; }
+        return std::optional<E>(*prev);
+    } else {
+        return std::optional<Any>{};
+    }
 }
 inline std::optional<std::string> last_elem(const std::string& s) {
     return s.empty() ? std::nullopt : std::optional<std::string>(std::string(1, s.back()));
@@ -5346,6 +6282,24 @@ inline auto drop_first(const C& c, std::size_t k = 1) {
     if constexpr (requires { c.dropFirst(k); }) return c.dropFirst(k);
     else return c;
 }
+template <typename A, typename B>
+inline auto swift_mod(A a, B b) {
+    if constexpr (std::is_floating_point_v<A> || std::is_floating_point_v<B>) {
+        return std::fmod(static_cast<double>(a), static_cast<double>(b));
+    } else {
+        return a % b;
+    }
+}
+template <typename T, typename... A>
+inline T construct_or_default(A&&... a) {
+    if constexpr (std::is_constructible_v<T, A...>) return T(std::forward<A>(a)...);
+    else return T{};
+}
+template <typename F>
+inline decltype(auto) call_or_val(F&& f) {
+    if constexpr (requires { f(); }) return f();
+    else return std::forward<F>(f);
+}
 template <typename C, typename F>
 inline auto compact_map(const C& c, F&& f) {
     if constexpr (is_optional_v<std::decay_t<C>>) {
@@ -5364,7 +6318,31 @@ inline auto compact_map(const C& c, F&& f) {
         }
     } else if constexpr (requires { c.begin(); c.end(); }) {
         using El = std::decay_t<decltype(*c.begin())>;
-        if constexpr (std::is_invocable_v<F, const El&>) {
+        if constexpr (requires { (*c.begin()).first; (*c.begin()).second; }) {
+            if constexpr (std::is_invocable_v<F, decltype((*c.begin()).first), decltype((*c.begin()).second)>) {
+                using Opt = std::decay_t<decltype(f((*c.begin()).first, (*c.begin()).second))>;
+                if constexpr (requires(Opt o) { o.has_value(); *o; }) {
+                    using R = std::decay_t<decltype(*f((*c.begin()).first, (*c.begin()).second))>;
+                    Array<R> out;
+                    for (const auto& x : c) { auto o = f(x.first, x.second); if (o.has_value()) out.items.push_back(*o); }
+                    return out;
+                } else {
+                    return Array<Any>{};
+                }
+            } else if constexpr (std::is_invocable_v<F, const El&>) {
+                using Opt = std::decay_t<decltype(f(*c.begin()))>;
+                if constexpr (requires(Opt o) { o.has_value(); *o; }) {
+                    using R = std::decay_t<decltype(*f(*c.begin()))>;
+                    Array<R> out;
+                    for (const auto& x : c) { auto o = f(x); if (o.has_value()) out.items.push_back(*o); }
+                    return out;
+                } else {
+                    return Array<Any>{};
+                }
+            } else {
+                return Array<Any>{};
+            }
+        } else if constexpr (std::is_invocable_v<F, const El&>) {
             using Opt = std::decay_t<decltype(f(*c.begin()))>;
             if constexpr (requires(Opt o) { o.has_value(); *o; }) {
                 using R = std::decay_t<decltype(*f(*c.begin()))>;
@@ -5397,7 +6375,22 @@ inline auto compact_map(const C& c, F&& f) {
 }
 template <typename C, typename F>
 inline auto flat_map(const C& c, F&& f) {
-    if constexpr (requires { c.flatMap(f); }) {
+    if constexpr (std::is_same_v<std::decay_t<C>, Any>) {
+        if constexpr (std::is_invocable_v<F, const Any&>) {
+            using ElemR = std::decay_t<decltype(f(c))>;
+            if constexpr (is_optional_v<ElemR>) {
+                return ElemR(std::nullopt);
+            } else if constexpr (requires { typename ElemR::value_type; } && !std::is_same_v<ElemR, std::string>) {
+                return _MapAnyResult<typename ElemR::value_type>{};
+            } else if constexpr (!std::is_void_v<ElemR>) {
+                return std::optional<ElemR>(std::nullopt);
+            } else {
+                return Any{};
+            }
+        } else {
+            return Any{};
+        }
+    } else if constexpr (requires { c.flatMap(f); }) {
         return c.flatMap(std::forward<F>(f));
     } else if constexpr (std::is_same_v<std::decay_t<C>, std::string> && std::is_invocable_v<F, const std::string&>) {
         using R = std::decay_t<decltype(f(c))>;
@@ -5426,6 +6419,20 @@ inline auto flat_map(const C& c, F&& f) {
                 for (const auto& x : c.items) out.items.push_back(f(x));
                 return out;
             }
+        } else if constexpr (requires { (*c.begin()).first; (*c.begin()).second; }) {
+            if constexpr (std::is_invocable_v<F, decltype((*c.begin()).first), decltype((*c.begin()).second)>) {
+                using Opt = std::decay_t<decltype(f((*c.begin()).first, (*c.begin()).second))>;
+                if constexpr (requires(Opt o) { o.has_value(); *o; }) {
+                    using R = std::decay_t<decltype(*f((*c.begin()).first, (*c.begin()).second))>;
+                    Array<R> out;
+                    for (const auto& x : c) { auto o = f(x.first, x.second); if (o.has_value()) out.items.push_back(*o); }
+                    return out;
+                } else {
+                    return Array<Any>{};
+                }
+            } else {
+                return Array<Any>{};
+            }
         } else if constexpr (requires { std::tuple_size<El>::value; }) {
             using ElemR = std::decay_t<decltype(std::apply(f, *c.items.begin()))>;
             if constexpr (requires { typename ElemR::value_type; } && !std::is_same_v<ElemR, std::string>) {
@@ -5447,7 +6454,7 @@ inline auto flat_map(const C& c, F&& f) {
         } else {
             return Array<Any>{};
         }
-    } else if constexpr (requires { c.begin(); c.end(); } && !requires { c.raw; }) {
+    } else if constexpr (requires { c.begin(); c.end(); } && !requires { c.raw; } && !is_optional_v<std::decay_t<C>> && !requires { c.has_value(); } && !(std::is_same_v<std::decay_t<C>, Data> && std::is_invocable_v<F, const Data&>)) {
         using ElemR = std::decay_t<decltype(f(*c.begin()))>;
         if constexpr (requires { typename ElemR::value_type; } && !std::is_same_v<ElemR, std::string>) {
             Array<typename ElemR::value_type> out;
@@ -5466,8 +6473,15 @@ inline auto flat_map(const C& c, F&& f) {
             return out;
         }
     } else if constexpr (requires { c.has_value(); }) {
-        if (!c.has_value()) return decltype(f(*c)){};
-        return f(*c);
+        if constexpr (requires { f(*c); }) {
+            if (!c.has_value()) return decltype(f(*c))();
+            return f(*c);
+        } else if constexpr (requires { std::tuple_size<std::decay_t<decltype(*c)>>::value; }) {
+            if (!c.has_value()) return decltype(std::apply(f, *c))();
+            return std::apply(f, *c);
+        } else {
+            return Any{};
+        }
     } else {
         return f(c);
     }
@@ -5492,6 +6506,13 @@ inline bool starts_with(const std::optional<std::string>& s, const std::string& 
 }
 inline bool ends_with(const std::string& s, const std::string& sfx) {
     return s.size() >= sfx.size() && s.compare(s.size() - sfx.size(), sfx.size(), sfx) == 0;
+}
+inline bool starts_with(const void*, const std::string&) { return false; }
+inline bool ends_with(const void*, const std::string&) { return false; }
+template <typename _S> requires (!std::is_same_v<std::decay_t<_S>, std::string> && !std::is_same_v<std::decay_t<_S>, const void*> && !std::is_same_v<std::decay_t<_S>, void*>)
+inline bool ends_with(const _S& s, const std::string& sfx) {
+    if constexpr (requires { s.ends_with(sfx); }) return s.ends_with(sfx);
+    else return false;
 }
 inline bool ends_with(const std::optional<std::string>& s, const std::string& sfx) {
     return s.has_value() && ends_with(*s, sfx);
@@ -5525,11 +6546,16 @@ inline bool str_contains_where(const std::string& s, Pred&& p) {
 inline void append_elem(std::string& s, char c) { s.push_back(c); }
 inline void append_elem(std::string& s, const std::string& o) { s.append(o); }
 template <typename T, typename U>
-inline void append_elem(Array<T>& a, U&& v) { a.append(std::forward<U>(v)); }
+inline void append_elem(Array<T>& a, U&& v) { if constexpr (requires { a.append(std::forward<U>(v)); }) a.append(std::forward<U>(v)); }
 template <typename T, typename U>
-inline void append_elem(const Array<T>& a, U&& v) { const_cast<Array<T>&>(a).append(std::forward<U>(v)); }
+inline void append_elem(const Array<T>& a, U&& v) { if constexpr (requires { const_cast<Array<T>&>(a).append(std::forward<U>(v)); }) const_cast<Array<T>&>(a).append(std::forward<U>(v)); }
 template <typename C, typename U>
-inline auto append_elem(C& c, U&& v) { return const_cast<std::remove_const_t<C>&>(c).append(std::forward<U>(v)); }
+inline auto append_elem(C& c, U&& v) {
+    auto& mc = const_cast<std::remove_const_t<C>&>(c);
+    if constexpr (requires { mc.append(std::forward<U>(v)); }) return mc.append(std::forward<U>(v));
+    else if constexpr (requires { mc->append(std::forward<U>(v)); }) return mc->append(std::forward<U>(v));
+    else if constexpr (requires { mc.addObject(std::forward<U>(v)); }) return mc.addObject(std::forward<U>(v));
+}
 inline std::int32_t compare_str(const std::string& a, const std::string& b) {
     int r = a.compare(b);
     return r < 0 ? -1 : (r > 0 ? 1 : 0);
@@ -5543,6 +6569,19 @@ inline std::optional<std::size_t> first_index(const std::string& s, Pred&& p) {
             if (!p.empty() && s[i] == p[0]) return i;
         } else {
             if (s[i] == p) return i;
+        }
+    }
+    return std::nullopt;
+}
+template <typename C, typename Pred>
+inline std::optional<std::size_t> last_index(const C& c, Pred&& p) {
+    if constexpr (requires { c.size(); }) {
+        for (std::size_t i = c.size(); i-- > 0;) {
+            if constexpr (std::is_invocable_v<Pred, decltype(c[i])>) {
+                if (p(c[i])) return i;
+            } else if constexpr (requires { c[i] == p; }) {
+                if (c[i] == p) return i;
+            }
         }
     }
     return std::nullopt;
@@ -5575,14 +6614,27 @@ inline std::optional<std::string> readLine(bool strippingNewline = true) {
     std::fprintf(stderr, "preconditionFailure: %s\n", msg.c_str());
     std::abort();
 }
+template <typename... _PA>
+[[noreturn]] inline void preconditionFailure(const std::string& msg, const _PA&...) {
+    preconditionFailure(msg);
+}
+template <typename _L, typename _R>
+inline bool pattern_match(const _L& l, const _R& r) {
+    if constexpr (requires { l.lowerBound; l.upperBound; }) return r >= l.lowerBound && r < l.upperBound;
+    else if constexpr (requires { l == r; }) return l == r;
+    else return false;
+}
 inline bool _isDebugAssertConfiguration() { return false; }
 inline bool _slowPath(bool x) { return x; }
 inline bool _fastPath(bool x) { return x; }
 template <std::size_t I, typename T>
 inline decltype(auto) tuple_or_index(T&& v) {
-    if constexpr (std::is_same_v<std::decay_t<T>, Any>) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_same(D, Any)) {
         return Any{};
-    } else if constexpr (std::is_array_v<std::remove_reference_t<T>>) {
+    } else if constexpr (__is_base_of(_RefTag, D)) {
+        return tuple_or_index<I>(*v);
+    } else if constexpr (std::is_array_v<__remove_reference(T)>) {
         return v[I];
     } else if constexpr (requires { v.partialValue; v.overflow; }) {
         if constexpr (I == 0) return v.partialValue;
@@ -5716,9 +6768,29 @@ inline auto unsafeBitCast(const In& v, const Dummy&) {
     return v;
 }
 template <typename T, typename F>
-inline auto withUnsafeMutableBytes(T& v, F&& f) {
-    UnsafeMutableRawBufferPointer buf{reinterpret_cast<void*>(&v), static_cast<std::int64_t>(sizeof(T))};
-    return f(buf);
+inline auto withUnsafeMutableBytes(T&& v, F&& f) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_pointer(D)) {
+        UnsafeMutableRawBufferPointer buf{const_cast<void*>(static_cast<const void*>(v)), static_cast<std::int64_t>(sizeof(*v))};
+        return f(buf);
+    } else if constexpr (requires { v.p; }) {
+        UnsafeMutableRawBufferPointer buf{const_cast<void*>(static_cast<const void*>(v.p)), 0};
+        return f(buf);
+    } else {
+        UnsafeMutableRawBufferPointer buf{const_cast<void*>(static_cast<const void*>(&v)), static_cast<std::int64_t>(sizeof(D))};
+        return f(buf);
+    }
+}
+template <typename T, typename F>
+inline auto withUnsafePointer(T* p, F&& f) {
+    struct _CPtr {
+        const T* p;
+        operator const T*() const { return p; }
+        const T& operator*() const { return *p; }
+        template <typename U, typename Fn>
+        auto withMemoryRebound(U, std::int64_t, Fn&& fn) const { return fn(p); }
+    };
+    return f(_CPtr{p});
 }
 template <typename T, typename F>
 inline auto withUnsafePointer(const T& v, F&& f) {
@@ -5748,15 +6820,28 @@ inline auto zip(const A& a, const B& b) {
     return out;
 }
 template <typename T, typename F>
-inline auto withUnsafeMutablePointer(T& v, F&& f) {
-    struct _Ptr {
-        T* p;
-        operator T*() const { return p; }
-        operator void*() const { return static_cast<void*>(p); }
-        template <typename U, typename Fn>
-        auto withMemoryRebound(U, std::int64_t, Fn&& fn) const { return fn(p); }
-    };
-    return f(_Ptr{&v});
+inline auto withUnsafeMutablePointer(T&& v, F&& f) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_pointer(D)) {
+        using E = __remove_pointer(D);
+        struct _Ptr {
+            E* p;
+            operator E*() const { return p; }
+            operator void*() const { return static_cast<void*>(p); }
+            template <typename U, typename Fn>
+            auto withMemoryRebound(U, std::int64_t, Fn&& fn) const { return fn(p); }
+        };
+        return f(_Ptr{v});
+    } else {
+        struct _Ptr {
+            D* p;
+            operator D*() const { return p; }
+            operator void*() const { return static_cast<void*>(p); }
+            template <typename U, typename Fn>
+            auto withMemoryRebound(U, std::int64_t, Fn&& fn) const { return fn(p); }
+        };
+        return f(_Ptr{const_cast<D*>(&v)});
+    }
 }
 using Character = char;
 using String = std::string;
@@ -5849,7 +6934,8 @@ inline Target cf_cast(V&& v) {
     } else if constexpr (std::is_pointer_v<Target> && (std::is_arithmetic_v<DV> || std::is_enum_v<DV>)) {
         return reinterpret_cast<Target>(static_cast<std::uintptr_t>(v));
     } else {
-        return static_cast<Target>(std::forward<V>(v));
+        if constexpr (std::is_constructible_v<Target, V>) return static_cast<Target>(std::forward<V>(v));
+        else return Target{};
     }
 }
 inline std::string& operator+=(std::string& a, const std::optional<std::string>& b) {
@@ -5864,16 +6950,24 @@ struct TaskLocal {
     template <typename V, typename F> auto withValue(const V&, F&& f) const { return f(); }
 };
 struct Decoder {
+    Decoder() = default;
+    template <typename _T> requires (!__is_base_of(_DotTag, std::decay_t<_T>)) Decoder(const _T&) {}
     template <typename T = Any> T singleValueContainer() const { return T{}; }
     template <typename T = Any> T container(const Any&) const { return T{}; }
+    Array<Any> codingPath{};
 };
 struct Encoder {
+    Encoder() = default;
+    template <typename _T> Encoder(const _T&) {}
     template <typename T = Any> T singleValueContainer() const { return T{}; }
     template <typename T = Any> T container(const Any&) const { return T{}; }
 };
+inline constexpr auto _op_3d_3d_3d = [](const auto& a, const auto& b) -> bool { if constexpr (requires { a == b; }) return a == b; else return false; };
 struct Codable { Codable() = default; template <typename _T> Codable(const _T&) {} };
 struct CodingKey { CodingKey() = default; template <typename _T> CodingKey(const _T&) {} };
 struct UnkeyedDecodingContainer {
+    UnkeyedDecodingContainer() = default;
+    template <typename _T> UnkeyedDecodingContainer(const _T&) {}
     bool isAtEnd = true;
     std::optional<std::int64_t> count{};
     std::int64_t currentIndex = 0;
@@ -5885,9 +6979,12 @@ struct UnkeyedDecodingContainer {
     Any superDecoder() { return Any{}; }
 };
 struct SingleValueDecodingContainer {
+    SingleValueDecodingContainer() = default;
+    template <typename _T> SingleValueDecodingContainer(const _T&) {}
     template <typename... Args> Any decode(Args&&...) const { return Any{}; }
     bool decodeNil() const { return true; }
 };
+template <typename... _A> inline std::string _typeName(_A&&...) { return {}; }
 template <typename K = CodingKey>
 struct KeyedDecodingContainer {
     Array<K> allKeys{};
@@ -5918,7 +7015,7 @@ inline void print(const Args&... args) {
     (std::printf("%s", to_string(args).c_str()), ...);
     std::printf("\n");
 }
-struct Decodable { Decodable() = default; template <typename _T> Decodable(const _T&) {} };
+struct Decodable { Decodable() = default; template <typename _T> requires (!std::is_same_v<std::decay_t<_T>, swiftrt::Any>) Decodable(const _T&) {} friend bool operator==(const Decodable&, void*) { return false; } friend bool operator!=(const Decodable&, void*) { return true; } };
 struct Encodable { Encodable() = default; template <typename _T> Encodable(const _T&) {} };
 struct Equatable { Equatable() = default; template <typename _T> Equatable(const _T&) {} };
 struct Hashable { Hashable() = default; template <typename _T> Hashable(const _T&) {} };
@@ -5955,11 +7052,12 @@ namespace Swift {
 template <typename T = Any> using Set = ::swiftrt::Set<T>;
 template <typename T = Any> using Array = ::swiftrt::Array<T>;
 template <typename K = std::string, typename V = Any> using Dictionary = ::swiftrt::Dict<K, V>;
+template <typename S = Any, typename F = AnyError> using Result = ::swiftrt::Result<S, F>;
 using String = std::string;
 template <typename A, typename B>
 inline auto min(A a, B b) {
-    if constexpr (std::is_same_v<A, Any> && std::is_arithmetic_v<B>) return b;
-    else if constexpr (std::is_arithmetic_v<A> && std::is_same_v<B, Any>) return a;
+    if constexpr (std::is_same_v<A, Any> && !std::is_same_v<B, Any>) return b;
+    else if constexpr (!std::is_same_v<A, Any> && std::is_same_v<B, Any>) return a;
     else if constexpr (std::is_same_v<A, Any> && std::is_same_v<B, Any>) return a;
     else if constexpr (requires { a < b; }) return a < b ? a : b;
     else return a;
@@ -5970,8 +7068,8 @@ inline auto min(A a, B b, C c, Rest... rest) {
 }
 template <typename A, typename B>
 inline auto max(A a, B b) {
-    if constexpr (std::is_same_v<A, Any> && std::is_arithmetic_v<B>) return b;
-    else if constexpr (std::is_arithmetic_v<A> && std::is_same_v<B, Any>) return a;
+    if constexpr (std::is_same_v<A, Any> && !std::is_same_v<B, Any>) return b;
+    else if constexpr (!std::is_same_v<A, Any> && std::is_same_v<B, Any>) return a;
     else if constexpr (std::is_same_v<A, Any> && std::is_same_v<B, Any>) return a;
     else if constexpr (requires { a > b; }) return a > b ? a : b;
     else return a;
@@ -5995,14 +7093,27 @@ inline std::optional<std::string> readLine(bool strippingNewline = true) {
     std::fprintf(stderr, "preconditionFailure: %s\n", msg.c_str());
     std::abort();
 }
+template <typename... _PA>
+[[noreturn]] inline void preconditionFailure(const std::string& msg, const _PA&...) {
+    preconditionFailure(msg);
+}
+template <typename _L, typename _R>
+inline bool pattern_match(const _L& l, const _R& r) {
+    if constexpr (requires { l.lowerBound; l.upperBound; }) return r >= l.lowerBound && r < l.upperBound;
+    else if constexpr (requires { l == r; }) return l == r;
+    else return false;
+}
 inline bool _isDebugAssertConfiguration() { return false; }
 inline bool _slowPath(bool x) { return x; }
 inline bool _fastPath(bool x) { return x; }
 template <std::size_t I, typename T>
 inline decltype(auto) tuple_or_index(T&& v) {
-    if constexpr (std::is_same_v<std::decay_t<T>, Any>) {
+    using D = __remove_cvref(T);
+    if constexpr (__is_same(D, Any)) {
         return Any{};
-    } else if constexpr (std::is_array_v<std::remove_reference_t<T>>) {
+    } else if constexpr (__is_base_of(_RefTag, D)) {
+        return tuple_or_index<I>(*v);
+    } else if constexpr (std::is_array_v<__remove_reference(T)>) {
         return v[I];
     } else if constexpr (requires { v.partialValue; v.overflow; }) {
         if constexpr (I == 0) return v.partialValue;
@@ -6024,6 +7135,12 @@ template <typename... Args>
 inline void precondition(bool cond, Args&&...) {
     if (!cond) preconditionFailure("precondition failed");
 }
+struct _AssertFn {
+    template <typename... Args> void operator()(Args&&...) const {}
+};
+inline constexpr _AssertFn assert_{};
+inline constexpr _AssertFn assertionFailure{};
+template <typename T> inline std::string type(const T&) { return {}; }
 }  // namespace Swift
 namespace Darwin {
 inline Never exit(std::int32_t code) { std::exit(code); }
@@ -6040,9 +7157,13 @@ template <typename T = Any>
 using ArraySlice = Array<T>;
 template <typename T = std::int64_t>
 struct Range {
+    using value_type = T;
     T lowerBound{};
     T upperBound{};
+    std::size_t size() const { return upperBound > lowerBound ? static_cast<std::size_t>(upperBound - lowerBound) : 0; }
+    T operator[](std::size_t i) const { return static_cast<T>(lowerBound + static_cast<T>(i)); }
     Range() = default;
+    Range(const Any&) : lowerBound{}, upperBound{} {}
     Range(T l, T u) : lowerBound(l), upperBound(u) {}
     template <typename U>
     Range(const Range<U>& o) : lowerBound(static_cast<T>(o.lowerBound)), upperBound(static_cast<T>(o.upperBound)) {}
@@ -6219,6 +7340,8 @@ template <typename T = std::int64_t>
 using CountableClosedRange = Range<T>;
 template <typename T = Any>
 struct Set {
+    using __ftl_lazy_members = void;
+    using _is_swiftrt_set = void;
     std::vector<T> items;
     Set() = default;
     template <typename U>
@@ -6420,7 +7543,14 @@ struct Set {
         for (const auto& x : items) if (!o.contains(x)) return false;
         return true;
     }
+    template <typename U> requires (!std::is_same_v<U, T>)
+    bool operator==(const Set<U>& o) const {
+        if (items.size() != o.items.size()) return false;
+        return false;
+    }
     bool operator!=(const Set& o) const { return !(*this == o); }
+    template <typename U> requires (!std::is_same_v<U, T>)
+    bool operator!=(const Set<U>& o) const { return !(*this == o); }
 };
 template <typename U>
 Set(const Array<U>&) -> Set<U>;
@@ -6436,7 +7566,7 @@ auto map(const Set<T>& s, F&& f) {
 }
 template <typename T, typename F>
 auto map(const Range<T>& r, F&& f) {
-    using R = std::decay_t<decltype(f(r.lowerBound))>;
+    using R = std::decay_t<decltype(f(std::declval<T&>()))>;
     Array<R> out;
     for (T i = r.lowerBound; i < r.upperBound; ++i) out.items.push_back(f(i));
     return out;
@@ -6457,13 +7587,10 @@ template <typename T, typename F>
 inline auto withUnsafeBytes(const T& x, F&& fn) {
     return fn(UnsafeRawBufferPointer{&x, sizeof(T)});
 }
-inline std::int64_t random_int(const Range<std::size_t>& r) {
+template <typename _T>
+inline std::int64_t random_int(const Range<_T>& r) {
     if (r.upperBound <= r.lowerBound) return static_cast<std::int64_t>(r.lowerBound);
-    return static_cast<std::int64_t>(r.lowerBound + (static_cast<std::size_t>(std::rand()) % (r.upperBound - r.lowerBound)));
-}
-inline std::int64_t random_int(const Range<std::int64_t>& r) {
-    if (r.upperBound <= r.lowerBound) return r.lowerBound;
-    return r.lowerBound + (static_cast<std::int64_t>(std::rand()) % (r.upperBound - r.lowerBound));
+    return static_cast<std::int64_t>(r.lowerBound + (static_cast<std::size_t>(std::rand()) % static_cast<std::size_t>(r.upperBound - r.lowerBound)));
 }
 template <typename T, typename... Args>
 inline T random_val(Args&&...) {
@@ -6496,7 +7623,14 @@ inline void for_each(const C& c, F&& f) {
     if constexpr (requires { c.forEach(std::forward<F>(f)); }) {
         c.forEach(std::forward<F>(f));
     } else if constexpr (requires { c.begin(); c.end(); }) {
-        for (const auto& x : c) f(x);
+        for (const auto& x : c) {
+            if constexpr (requires { x.first; x.second; }) {
+                if constexpr (std::is_invocable_v<F, decltype(x.first), decltype(x.second)>) f(x.first, x.second);
+                else if constexpr (std::is_invocable_v<F, decltype(x)>) f(x);
+            } else if constexpr (std::is_invocable_v<F, decltype(x)>) {
+                f(x);
+            }
+        }
     }
 }
 template <typename C>
@@ -6593,8 +7727,12 @@ inline auto prefix_while(const C& c, Pred&& p) {
     } else if constexpr (requires { c.items; }) {
         C out;
         for (const auto& x : c.items) {
-            if constexpr (std::is_void_v<decltype(p(x))>) { p(x); break; }
-            else { if (!p(x)) break; }
+            if constexpr (std::is_invocable_v<Pred, const decltype(x)&>) {
+                if constexpr (std::is_void_v<decltype(p(x))>) { p(x); break; }
+                else { if (!p(x)) break; }
+            } else if constexpr (requires { std::tuple_size<std::decay_t<decltype(x)>>::value; }) {
+                if (!std::apply(p, x)) break;
+            }
             out.items.push_back(x);
         }
         return out;
@@ -6631,6 +7769,11 @@ inline std::size_t str_index(const std::string& s, std::size_t i, std::int64_t o
     std::int64_t r = static_cast<std::int64_t>(i) + off;
     if (r < 0) return 0;
     if (static_cast<std::size_t>(r) > s.size()) return s.size();
+    return static_cast<std::size_t>(r);
+}
+inline std::optional<std::size_t> str_index(const std::string& s, std::size_t i, std::int64_t off, std::size_t lim) {
+    std::int64_t r = static_cast<std::int64_t>(i) + off;
+    if (r < 0 || static_cast<std::size_t>(r) > lim || static_cast<std::size_t>(r) > s.size()) return std::nullopt;
     return static_cast<std::size_t>(r);
 }
 template <typename T>
@@ -6713,8 +7856,12 @@ inline auto first_where(const C& c, Pred&& p) {
     } else if constexpr (requires { c.begin(); c.end(); }) {
         using E = std::decay_t<decltype(*c.begin())>;
         for (const auto& x : c) {
-            if constexpr (std::is_void_v<decltype(p(x))>) { p(x); }
-            else { if (p(x)) return std::optional<E>(x); }
+            if constexpr (std::is_invocable_v<Pred, const E&>) {
+                if constexpr (std::is_void_v<decltype(p(x))>) { p(x); }
+                else { if (p(x)) return std::optional<E>(x); }
+            } else if constexpr (requires { std::apply(p, x); }) {
+                if (std::apply(p, x)) return std::optional<E>(x);
+            }
         }
         return std::optional<E>{};
     } else {
@@ -6784,6 +7931,7 @@ inline std::string suffix(const std::string& s, std::size_t k) {
     if (k >= s.size()) return s;
     return s.substr(s.size() - k);
 }
+inline Any suffix(const Any&, std::size_t) { return Any{}; }
 template <typename T>
 inline Array<T> suffix(const Array<T>& a, std::size_t k) {
     return a.suffix(k);
@@ -6827,6 +7975,18 @@ struct StrIterator {
     }
 };
 inline StrIterator make_iterator(const std::string& s) { return StrIterator{&s, 0}; }
+template <typename _T> requires std::is_arithmetic_v<_T>
+inline _T operator&(const Any&, _T b) { return b; }
+template <typename _T> requires std::is_arithmetic_v<_T>
+inline _T operator&(_T a, const Any&) { return a; }
+template <typename _T> requires std::is_arithmetic_v<_T>
+inline _T operator|(const Any&, _T b) { return b; }
+template <typename _T> requires std::is_arithmetic_v<_T>
+inline _T operator|(_T a, const Any&) { return a; }
+template <typename _T> requires std::is_arithmetic_v<_T>
+inline _T operator^(const Any&, _T b) { return b; }
+template <typename _T> requires std::is_arithmetic_v<_T>
+inline _T operator^(_T a, const Any&) { return a; }
 template <typename _C>
 inline auto make_iterator(const _C& c) requires requires { c.makeIterator(); } { return c.makeIterator(); }
 template <typename _It>
@@ -6835,6 +7995,25 @@ template <typename _To, typename _From>
 inline std::optional<_To> opt_cast(const std::optional<_From>& o) {
     if (!o.has_value()) return std::nullopt;
     return static_cast<_To>(*o);
+}
+template <typename _To, typename _U>
+inline std::optional<_To> cast_opt(_U&& u) {
+    using _D = std::decay_t<_U>;
+    if constexpr (std::is_same_v<_D, std::nullopt_t>) return std::nullopt;
+    else if constexpr (std::is_same_v<_D, std::optional<_To>>) return std::forward<_U>(u);
+    else if constexpr (std::is_convertible_v<_U, std::optional<_To>>) return std::optional<_To>(std::forward<_U>(u));
+    else if constexpr (is_optional_v<_D>) {
+        if (!u.has_value()) return std::nullopt;
+        if constexpr (std::is_convertible_v<decltype(*u), _To>) return std::optional<_To>(static_cast<_To>(*u));
+        else if constexpr (std::is_constructible_v<_To, decltype(*u)>) return std::optional<_To>(_To(*u));
+        else return std::nullopt;
+    } else if constexpr (std::is_convertible_v<_U, _To>) {
+        return std::optional<_To>(static_cast<_To>(std::forward<_U>(u)));
+    } else if constexpr (std::is_constructible_v<_To, _U>) {
+        return std::optional<_To>(_To(std::forward<_U>(u)));
+    } else {
+        return std::nullopt;
+    }
 }
 template <typename _T>
 inline bool isKnownUniquelyReferenced(_T&) { return true; }
@@ -6874,6 +8053,7 @@ inline auto ternary(bool cond, A&& a, B&& b) {
     else return cond ? Any(std::forward<A>(a)) : Any(std::forward<B>(b));
 }
 struct EmptyInit;
+struct Any;
 template <typename FA, typename FB>
 inline auto ternary_lazy(bool cond, FA&& fa, FB&& fb) {
     using DA = std::decay_t<decltype(fa())>;
@@ -6884,8 +8064,8 @@ inline auto ternary_lazy(bool cond, FA&& fa, FB&& fb) {
     } else if constexpr (std::is_same_v<DA, DB>) return cond ? fa() : fb();
     else if constexpr (std::is_same_v<DA, EmptyInit>) return cond ? DB{} : fb();
     else if constexpr (std::is_same_v<DB, EmptyInit>) return cond ? fa() : DA{};
-    else if constexpr (requires { typename DA::_is_ftlc_dot; } && std::is_same_v<DB, Any>) return cond ? Any{} : fb();
-    else if constexpr (requires { typename DB::_is_ftlc_dot; } && std::is_same_v<DA, Any>) return cond ? fa() : Any{};
+    else if constexpr (__is_base_of(_DotTag, DA) && std::is_same_v<DB, Any>) return cond ? Any{} : fb();
+    else if constexpr (__is_base_of(_DotTag, DB) && std::is_same_v<DA, Any>) return cond ? fa() : Any{};
     else if constexpr (std::is_same_v<DA, Any> && (std::is_arithmetic_v<DB> || std::is_same_v<DB, std::string>)) return cond ? static_cast<DB>(fa()) : fb();
     else if constexpr (std::is_same_v<DB, Any> && (std::is_arithmetic_v<DA> || std::is_same_v<DA, std::string>)) return cond ? fa() : static_cast<DA>(fb());
     else if constexpr (std::is_same_v<DA, Any> || std::is_same_v<DB, Any>) return cond ? Any(fa()) : Any(fb());
@@ -6985,7 +8165,17 @@ struct UnsafeBufferPointer {
     const T* baseAddress = nullptr;
     std::int64_t count = 0;
     UnsafeBufferPointer() = default;
-    UnsafeBufferPointer(const T* p, std::int64_t n = 0) : baseAddress(p), count(n) {}
+    UnsafeBufferPointer(const T* p) : baseAddress(p), count(0) {}
+    template <typename _N> UnsafeBufferPointer(const T* p, _N n) : baseAddress(p), count(static_cast<std::int64_t>(n)) {}
+    template <typename U> requires (!std::is_same_v<U, T>) UnsafeBufferPointer(const UnsafeBufferPointer<U>& o)
+        : baseAddress(reinterpret_cast<const T*>(o.baseAddress)), count(o.count) {}
+    template <typename _P, typename _N> requires (!__is_same(_P, T)) UnsafeBufferPointer(const _P* p, _N n) : baseAddress(static_cast<const T*>(static_cast<const void*>(p))), count(static_cast<std::int64_t>(n)) {}
+    template <typename _P, typename _N> UnsafeBufferPointer(const std::optional<_P*>& p, _N n) : baseAddress(p ? reinterpret_cast<const T*>(*p) : nullptr), count(static_cast<std::int64_t>(n)) {}
+    template <typename _P, typename _N> requires (!std::is_pointer_v<std::decay_t<_P>>)
+    UnsafeBufferPointer(const _P& p, _N n) : count(static_cast<std::int64_t>(n)) {
+        if constexpr (requires { p.ptr; }) baseAddress = reinterpret_cast<const T*>(p.ptr);
+        else if constexpr (requires { p.baseAddress; }) baseAddress = reinterpret_cast<const T*>(p.baseAddress);
+    }
     explicit UnsafeBufferPointer(const Array<T>& a) : baseAddress(a.items.data()), count(static_cast<std::int64_t>(a.items.size())) {}
     explicit UnsafeBufferPointer(const std::string& s) requires (std::is_same_v<T, std::uint8_t> || std::is_same_v<T, char>)
         : baseAddress(reinterpret_cast<const T*>(s.data())), count(static_cast<std::int64_t>(s.size())) {}
@@ -7018,7 +8208,13 @@ struct UnsafeBufferPointer {
         return firstRange(needle);
     }
 };
-template <typename T> UnsafeBufferPointer(const T*, std::int64_t) -> UnsafeBufferPointer<T>;
+template <typename _T, typename _N> requires (!__is_same(std::remove_const_t<_T>, void)) UnsafeBufferPointer(const _T*, _N) -> UnsafeBufferPointer<_T>;
+template <typename _T, typename _N> UnsafeBufferPointer(const std::optional<_T*>&, _N) -> UnsafeBufferPointer<std::remove_const_t<_T>>;
+template <typename _N> UnsafeBufferPointer(const void*, _N) -> UnsafeBufferPointer<std::uint8_t>;
+template <typename _P, typename _N> requires (!std::is_pointer_v<std::decay_t<_P>> && !is_optional_v<std::decay_t<_P>>) UnsafeBufferPointer(const _P&, _N) -> UnsafeBufferPointer<Any>;
+template <typename _P, typename _N> UnsafeBufferPointer(const _P*, _N) -> UnsafeBufferPointer<std::conditional_t<std::is_void_v<std::remove_cv_t<_P>>, std::uint8_t, std::remove_cv_t<_P>>>;
+template <typename _P, typename _N> UnsafeBufferPointer(_P*, _N) -> UnsafeBufferPointer<std::conditional_t<std::is_void_v<std::remove_cv_t<_P>>, std::uint8_t, std::remove_cv_t<_P>>>;
+template <typename _P, typename _N> UnsafeBufferPointer(const std::optional<_P*>&, _N) -> UnsafeBufferPointer<std::conditional_t<std::is_void_v<std::remove_cv_t<_P>>, std::uint8_t, std::remove_cv_t<_P>>>;
 template <typename T> UnsafeBufferPointer(const Array<T>&) -> UnsafeBufferPointer<T>;
 template <typename C> UnsafeBufferPointer(const Slice<C>&) -> UnsafeBufferPointer<std::uint8_t>;
 UnsafeBufferPointer(const std::string&) -> UnsafeBufferPointer<std::uint8_t>;
@@ -7102,6 +8298,7 @@ inline void* opt_ptr(const T& v) {
 }
 template <typename T = Any>
 struct Slice {
+    using __ftl_lazy_members = void;
     T base{};
     std::vector<char> items{};
     std::optional<char> first{};
@@ -7132,6 +8329,9 @@ inline std::optional<Range<std::size_t>> str_range(const std::string& s, const s
     if (pos == std::string::npos) return std::nullopt;
     return Range<std::size_t>{pos, pos + pat.size()};
 }
+template <typename _A, typename _B>
+    requires (std::is_same_v<std::decay_t<_A>, Any> && std::is_same_v<std::decay_t<_B>, Any>)
+inline std::optional<Range<std::size_t>> str_range(const _A&, const _B&) { return std::nullopt; }
 inline std::optional<Range<std::size_t>> str_range(const Data& d, const Data& pat) {
     if (pat.bytes.empty() || pat.bytes.size() > d.bytes.size()) return std::nullopt;
     auto it = std::search(d.bytes.begin(), d.bytes.end(), pat.bytes.begin(), pat.bytes.end());
@@ -7139,6 +8339,10 @@ inline std::optional<Range<std::size_t>> str_range(const Data& d, const Data& pa
     std::size_t pos = static_cast<std::size_t>(it - d.bytes.begin());
     return Range<std::size_t>{pos, pos + pat.bytes.size()};
 }
+template <typename O, typename A, typename... Rest>
+    requires (!std::is_same_v<std::decay_t<O>, std::string> && !std::is_same_v<std::decay_t<O>, Data> &&
+              !std::is_convertible_v<A, std::string>)
+inline std::optional<Range<std::int64_t>> str_range(const O&, const A&, const Rest&...) { return std::nullopt; }
 template <typename O>
     requires (!std::is_same_v<std::decay_t<O>, std::string> && !std::is_same_v<std::decay_t<O>, Data> &&
               requires(const O& o) { o.raw; })
@@ -7161,6 +8365,16 @@ inline void replace_subrange(std::string& s, const Range<std::size_t>& r, const 
         s.replace(r.lowerBound, r.upperBound - r.lowerBound, rep);
     }
 }
+template <typename R>
+inline void replace_subrange(Data& d, const R& r, const Data& rep) {
+    std::size_t lo = static_cast<std::size_t>(r.lowerBound);
+    std::size_t hi = static_cast<std::size_t>(r.upperBound);
+    if (lo > d.bytes.size()) lo = d.bytes.size();
+    if (hi > d.bytes.size()) hi = d.bytes.size();
+    if (hi < lo) hi = lo;
+    d.bytes.erase(d.bytes.begin() + static_cast<std::ptrdiff_t>(lo), d.bytes.begin() + static_cast<std::ptrdiff_t>(hi));
+    d.bytes.insert(d.bytes.begin() + static_cast<std::ptrdiff_t>(lo), rep.bytes.begin(), rep.bytes.end());
+}
 template <typename T, typename R, typename Seq>
 inline void replace_subrange(Array<T>& a, const R& r, const Seq& rep) {
     std::size_t lo = static_cast<std::size_t>(r.lowerBound);
@@ -7173,6 +8387,10 @@ inline void replace_subrange(Array<T>& a, const R& r, const Seq& rep) {
     for (const auto& x : rep) tmp.push_back(static_cast<T>(x));
     a.items.insert(a.items.begin() + static_cast<std::ptrdiff_t>(lo), tmp.begin(), tmp.end());
 }
+template <typename D, typename R, typename Seq>
+inline void replace_subrange(D&, const R&, const Seq&) {}
+template <typename... _A>
+inline void assert_(_A&&...) {}
 inline std::uint8_t ascii_byte(const std::string& s) {
     return s.empty() ? 0 : static_cast<std::uint8_t>(s[0]);
 }
@@ -7301,7 +8519,7 @@ inline std::string removing_prefix(const std::string& s, const std::string& pfx)
     return (!pfx.empty() && s.rfind(pfx, 0) == 0) ? s.substr(pfx.size()) : s;
 }
 template <typename C, typename R>
-inline void remove_subrange(C& c, const R& r) {
+inline void remove_subrange(C&& c, const R& r) {
     if constexpr (std::is_same_v<std::decay_t<C>, std::string>) {
         std::size_t lo = static_cast<std::size_t>(r.lowerBound);
         std::size_t hi = static_cast<std::size_t>(r.upperBound);
@@ -7405,10 +8623,11 @@ inline std::optional<std::string> adding_percent_encoding(const std::string& s, 
     }
     return out;
 }
-template <typename CS = Any>
-inline std::optional<std::string> adding_percent_encoding(const std::optional<std::string>& s, const CS& cs = {}) {
+template <typename Opt, typename CS = Any>
+requires is_optional_v<std::decay_t<Opt>>
+inline std::optional<std::string> adding_percent_encoding(const Opt& s, const CS& cs = {}) {
     if (!s.has_value()) return std::nullopt;
-    return adding_percent_encoding(*s, cs);
+    return adding_percent_encoding(static_cast<std::string>(*s), cs);
 }
 struct EmptyInit {
     template <typename T> operator Array<T>() const { return Array<T>{}; }
@@ -7467,14 +8686,21 @@ struct Result {
     bool ok = false;
     bool isSuccess = false;
     Result() = default;
-    template <typename _S = S> requires std::is_copy_constructible_v<_S>
+    template <typename _S = S> requires (std::is_same_v<std::decay_t<_S>, S> && std::is_copy_constructible_v<_S>)
     Result(const _S& v) : _val(std::in_place, v), ok(true), isSuccess(true) {}
     Result(S&& v) : _val(std::in_place, std::move(v)), ok(true), isSuccess(true) {}
-    template <typename F2>
-    requires (!std::is_same_v<F2, F> && std::is_convertible_v<F2, F>)
-    Result(const Result<S, F2>& r) : _val(r._val), ok(r.ok), isSuccess(r.isSuccess) {
-        if (r._err.has_value()) _err.emplace(static_cast<F>(*r._err));
+    template <typename S2, typename F2>
+    requires (!std::is_same_v<Result<S2, F2>, Result> &&
+              (std::is_same_v<S2, Any> || std::is_convertible_v<S2, S>) &&
+              (std::is_same_v<F2, Any> || std::is_convertible_v<F2, F>))
+    Result(const Result<S2, F2>& r) : ok(r.ok), isSuccess(r.isSuccess) {
+        if constexpr (std::is_same_v<S2, Any>) { if (r._val.has_value()) _val.emplace(); }
+        else if (r._val.has_value()) _val.emplace(static_cast<S>(*r._val));
+        if constexpr (std::is_same_v<F2, Any>) { if (r._err.has_value()) _err.emplace(); }
+        else if (r._err.has_value()) _err.emplace(static_cast<F>(*r._err));
     }
+    template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
+    Result(const _D&) : ok(true), isSuccess(true) {}
     S get() const { return _val.has_value() ? *_val : S{}; }
     std::optional<S> successValue() const {
         if constexpr (std::is_copy_constructible_v<S>) return (ok && _val.has_value()) ? _val : std::nullopt;
@@ -7528,8 +8754,11 @@ struct Result<void, F> {
     Result() = default;
     template <typename T>
     Result(const Result<T, F>&) {}
+    template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
+    Result(const _D&) {}
     void get() const {}
-    static Result success(VoidVal = {}) { return Result{}; }
+    operator Result<Any, F>() const { return ok ? Result<Any, F>::success(Any{}) : Result<Any, F>::failure(error); }
+    static Result success(VoidVal) { return Result{}; }
     template <typename SFn, typename FFn>
     auto handle(SFn&& s_fn, FFn&& f_fn) const {
         using SR = std::decay_t<decltype(s_fn(std::tuple<>{}))>;
@@ -7554,7 +8783,11 @@ struct ResultFactory {
     template <typename S>
     struct SuccessBox {
         S val;
-        template <typename T, typename E> operator Result<T, E>() const { return Result<T, E>::success(static_cast<T>(val)); }
+        template <typename T, typename E> operator Result<T, E>() const {
+            if constexpr (__is_same(S, Result<T, E>)) return val;
+            else if constexpr (requires { val._val; val.ok; }) return val.ok && val._val ? Result<T, E>::success(static_cast<T>(*val._val)) : Result<T, E>::failure(E{});
+            else return Result<T, E>::success(static_cast<T>(val));
+        }
         operator Any() const { return Any{}; }
     };
     template <typename E>
@@ -7634,15 +8867,61 @@ using PlatformChar = char;
 using Mode = std::uint16_t;
 }  // namespace CInterop
 
+struct _FpSign {
+    bool neg = false;
+    template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
+    bool operator==(_D) const { return neg; }
+    template <typename _D> requires __is_base_of(_DotTag, std::decay_t<_D>)
+    bool operator!=(_D) const { return !neg; }
+};
+template <typename _X>
+inline auto fp_sign(const _X& x) {
+    if constexpr (std::is_arithmetic_v<std::decay_t<_X>>) return _FpSign{x < 0};
+    else if constexpr (requires { x.sign(); }) return x.sign();
+    else if constexpr (requires { x.sign; }) return x.sign;
+    else return _FpSign{false};
+}
+template <typename _X>
+inline auto magnitude(const _X& x) {
+    if constexpr (std::is_signed_v<std::decay_t<_X>>) return x < 0 ? -x : x;
+    else if constexpr (std::is_arithmetic_v<std::decay_t<_X>>) return x;
+    else if constexpr (requires { x.magnitude(); }) return x.magnitude();
+    else if constexpr (requires { x.magnitude; }) return x.magnitude;
+    else return 0.0;
+}
+template <typename _X>
+inline double atan2(const _X&, const Any&) { return 0.0; }
+inline double atan2(const Any&, const Any&) { return 0.0; }
+template <typename _X>
+inline bool is_null(const _X& x) {
+    if constexpr (requires { x.isNull(); }) return x.isNull();
+    else if constexpr (requires { x.isNull; }) return x.isNull;
+    else return false;
+}
+template <typename _X>
+inline bool is_infinite(const _X& x) {
+    if constexpr (requires { x.isInfinite; }) return x.isInfinite;
+    else if constexpr (requires { x.origin; x.size; }) return std::isinf(static_cast<double>(x.size.width)) || std::isinf(static_cast<double>(x.size.height));
+    else return std::isinf(static_cast<double>(x));
+}
+template <typename _X>
+inline auto swift_sqrt(const _X& x) {
+    if constexpr (requires { x.x; x.y; x.z; x.w; }) return _X(std::sqrt(x.x), std::sqrt(x.y), std::sqrt(x.z), std::sqrt(x.w));
+    else if constexpr (requires { x.x; x.y; x.z; }) return _X(std::sqrt(x.x), std::sqrt(x.y), std::sqrt(x.z));
+    else if constexpr (requires { x.x; x.y; }) return _X(std::sqrt(x.x), std::sqrt(x.y));
+    else return std::sqrt(static_cast<double>(x));
+}
 }  // namespace swiftrt
-template <typename _E>
-requires (!std::is_same_v<std::decay_t<_E>, std::exception> &&
-          !requires { typename std::decay_t<_E>::_is_ftlc_dot; })
-inline bool operator==(const std::exception&, const _E&) { return false; }
-template <typename _E>
-requires (!std::is_same_v<std::decay_t<_E>, std::exception> &&
-          !requires { typename std::decay_t<_E>::_is_ftlc_dot; })
-inline bool operator!=(const std::exception&, const _E&) { return true; }
+template <typename _L, typename _E>
+requires (std::is_same_v<std::decay_t<_L>, std::exception> &&
+          !std::is_same_v<std::decay_t<_E>, std::exception> &&
+          !__is_base_of(_DotTag, std::decay_t<_E>))
+inline bool operator==(const _L&, const _E&) { return false; }
+template <typename _L, typename _E>
+requires (std::is_same_v<std::decay_t<_L>, std::exception> &&
+          !std::is_same_v<std::decay_t<_E>, std::exception> &&
+          !__is_base_of(_DotTag, std::decay_t<_E>))
+inline bool operator!=(const _L&, const _E&) { return true; }
 inline bool operator>=(char c, const std::string& s) { return !s.empty() && c >= s[0]; }
 inline bool operator<=(char c, const std::string& s) { return !s.empty() && c <= s[0]; }
 inline bool operator>(char c, const std::string& s) { return !s.empty() && c > s[0]; }
@@ -8074,5 +9353,23 @@ inline bool operator==(const std::optional<T>& a, const T& b) { return b == a; }
 template <typename T>
 requires (!requires(const T& a, const T& b) { a == b; })
 inline bool operator!=(const std::optional<T>& a, const T& b) { return !(b == a); }
+inline double operator-(double a, std::nullopt_t) { return a; }
+namespace swiftrt {
+struct _IdFn {
+    template <typename T> auto operator()(T&& x) const { return std::forward<T>(x); }
+};
+inline constexpr _IdFn _id_fn{};
+struct _TrueFn {
+    template <typename... Ts> bool operator()(const Ts&...) const noexcept { return true; }
+};
+inline constexpr _TrueFn _true_fn{};
+template <typename C, typename K>
+inline bool sub_has_value(C&& _c, K&& _k) {
+    if constexpr (requires { _c.lookup(_k); }) return _c.lookup(_k).has_value();
+    else if constexpr (requires { _c->lookup(_k); }) return _c.has_value() && _c->lookup(_k).has_value();
+    else if constexpr (is_optional_v<__remove_cvref(C)>) return _c.has_value() && to_opt((*_c)[_k]).has_value();
+    else return to_opt(_c[_k]).has_value();
+}
+}
 using swiftrt::isKnownUniquelyReferenced;
 #endif

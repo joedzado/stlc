@@ -131,6 +131,8 @@ int main(int argc, char** argv) {
     auto _sw_s = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - _sw_t0).count(); };
     bool parse_only = false;
     bool debug_build = false;
+    bool target_ios = false;
+    bool allow_external_types = false;
     const char* out_path = nullptr;
     const char* batch_dir = nullptr;
     const char* out_dir = nullptr;
@@ -153,6 +155,10 @@ int main(int argc, char** argv) {
             parse_only = true;
         } else if (std::strcmp(argv[i], "--debug") == 0) {
             debug_build = true;
+        } else if (std::strcmp(argv[i], "--ios") == 0) {
+            target_ios = true;
+        } else if (std::strcmp(argv[i], "--allow-external-types") == 0) {
+            allow_external_types = true;
         } else if (std::strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
         } else if (std::strcmp(argv[i], "--batch-dir") == 0 && i + 1 < argc) {
@@ -262,6 +268,11 @@ int main(int argc, char** argv) {
         auto pipeline_worker = [&]() {
             swift2ftlc::CodegenOptions opts;
             opts.debug_build = debug_build;
+    opts.target_ios = target_ios;
+    opts.allow_external_types = allow_external_types;
+            opts.target_ios = target_ios;
+    opts.allow_external_types = allow_external_types;
+            opts.allow_external_types = allow_external_types;
             std::string src;
             while (true) {
                 const std::size_t idx = next_file.fetch_add(1, std::memory_order_relaxed);
@@ -473,6 +484,8 @@ int main(int argc, char** argv) {
 
     swift2ftlc::CodegenOptions opts;
     opts.debug_build = debug_build;
+    opts.target_ios = target_ios;
+    opts.allow_external_types = allow_external_types;
     if (swift_c_decls) opts.swift_c_decls_include = swift_c_decls;
     if (!bridging_headers.empty() && !emit_units_dir) {
         std::vector<swift2ftlc::ObjCInterface> ifaces;
@@ -787,13 +800,15 @@ int main(int argc, char** argv) {
                     if (tab != std::string_view::npos) {
                         std::string_view sub = ln.substr(0, tab);
                         std::string_view sup = ln.substr(tab + 1);
-                        if (sup == "UIView") sup = "NSView";
-                        else if (sup == "UIControl") sup = "NSControl";
-                        else if (sup == "UIResponder") sup = "NSResponder";
-                        else if (sup == "UIViewController") sup = "NSViewController";
-                        else if (sup == "UIWindow") sup = "NSWindow";
-                        else if (sup == "UIColor") sup = "NSColor";
-                        else if (sup == "UIFont") sup = "NSFont";
+                        if (!target_ios) {
+                            if (sup == "UIView") sup = "NSView";
+                            else if (sup == "UIControl") sup = "NSControl";
+                            else if (sup == "UIResponder") sup = "NSResponder";
+                            else if (sup == "UIViewController") sup = "NSViewController";
+                            else if (sup == "UIWindow") sup = "NSWindow";
+                            else if (sup == "UIColor") sup = "NSColor";
+                            else if (sup == "UIFont") sup = "NSFont";
+                        }
                         else if (sup == "UIImage") sup = "NSImage";
                         sdk_sup.emplace(sub, sup);
                     }
@@ -1023,10 +1038,20 @@ int main(int argc, char** argv) {
                         pr.name = std::string(cols[2]);
                         pr.getter_sel = std::string(cols[3]);
                         pr.raw_type = std::string(cols[4]);
+                        if (pr.raw_type == "long") {
+                            static const std::unordered_set<std::string> kEdgeInsetProps = {
+                                "safeAreaInsets", "contentInset", "adjustedContentInset", "layoutMargins",
+                                "scrollIndicatorInsets", "verticalScrollIndicatorInsets", "horizontalScrollIndicatorInsets",
+                                "textContainerInset", "alignmentRectInsets", "capInsets", "imageEdgeInsets",
+                                "titleEdgeInsets", "contentEdgeInsets", "hitTestSlop", "UIEdgeInsetsValue"
+                            };
+                            if (kEdgeInsetProps.contains(pr.name)) pr.raw_type = "UIEdgeInsets";
+                        }
                         pr.is_readonly = (cols[5] == "1");
                         pr.is_class = (cols[6] == "1");
                         last_iface->properties.push_back(std::move(pr));
                     } else if (ln[0] == 'M' && ncols >= 6) {
+                        if (last_iface->name == "NSObject" && cols[2] == "1" && cols[3] == "version") return;
                         swift2ftlc::ObjCMethod m;
                         m.is_class = (cols[2] == "1");
                         m.selector = std::string(cols[3]);
@@ -1301,7 +1326,7 @@ int main(int argc, char** argv) {
                                             std::string p = plist.substr(ps, k - ps);
                                             while (!p.empty() && std::isspace(static_cast<unsigned char>(p.front()))) p.erase(p.begin());
                                             while (!p.empty() && std::isspace(static_cast<unsigned char>(p.back()))) p.pop_back();
-                                            if (p.contains("Block<") || p.contains("(^")) ptypes.push_back("");
+                                            if (p.contains("Block<") || p.contains("(^") || p.contains("(*")) ptypes.push_back("");
                                             else if ((p.contains("char *") || p.contains("char*")) && !p.contains("unichar") && !p.contains("unsigned char") && !p.contains("signed char")) ptypes.push_back("cstr");
                                             else if (p.contains("::ftlc_objc::id") || p.starts_with("id ") || p == "id" ||
                                                      p.contains("NSString") || p.contains("void *") || p.contains("void*")) ptypes.push_back("id");
@@ -1381,12 +1406,22 @@ int main(int argc, char** argv) {
                         if (fn_sv == "typedef" || fn_sv == "struct" || fn_sv == "enum" || fn_sv == "union" || fn_sv == "if" || fn_sv == "while" || fn_sv == "for" || fn_sv == "switch" || fn_sv == "return") continue;
                         std::string_view ret_pfx = hl.substr(0, s2);
                         if (has_nssp && (ret_pfx.contains("NSString *") || ret_pfx.contains("NSString*")) &&
-                            !ret_pfx.contains("typedef") && !ret_pfx.contains(',') && !ret_pfx.contains('@')) {
+                            !ret_pfx.contains('<') && !ret_pfx.contains("typedef") && !ret_pfx.contains(',') && !ret_pfx.contains('@')) {
                             sl.nss_ret.emplace_back(fn_sv);
                         } else if (has_star && ret_pfx.contains('*') && !ret_pfx.contains("typedef") && !ret_pfx.contains(',') && !ret_pfx.contains('@')) {
                             auto sp = ret_pfx.rfind('*');
                             std::size_t ce = sp;
                             while (ce > 0 && std::isspace(static_cast<unsigned char>(ret_pfx[ce - 1]))) --ce;
+                            if (ce > 0 && ret_pfx[ce - 1] == '>') {
+                                int dep = 1;
+                                --ce;
+                                while (ce > 0 && dep > 0) {
+                                    --ce;
+                                    if (ret_pfx[ce] == '>') ++dep;
+                                    else if (ret_pfx[ce] == '<') --dep;
+                                }
+                                while (ce > 0 && std::isspace(static_cast<unsigned char>(ret_pfx[ce - 1]))) --ce;
+                            }
                             std::size_t cs = ce;
                             while (cs > 0 && is_idc2(static_cast<unsigned char>(ret_pfx[cs - 1]))) --cs;
                             if (cs < ce) {
@@ -1504,6 +1539,7 @@ int main(int argc, char** argv) {
                                 std::string alias(nl.substr(ms, me - ms));
                                 std::string target(nl.substr(vs, ve - vs));
                                 if (!alias.empty() && !target.empty() && alias != target &&
+                                    !objc_value_types.contains(alias) && !proxy_map.contains(alias) &&
                                     std::isupper(static_cast<unsigned char>(alias[0])) &&
                                     std::isupper(static_cast<unsigned char>(target[0]))) {
                                     opts.objc_type_aliases.emplace_back(std::move(alias), std::move(target));
@@ -2119,6 +2155,274 @@ int main(int argc, char** argv) {
         }
 
         if (std::getenv("STLC_SW_TIME")) std::fprintf(stderr, "[sw_t] objc_hdr+sdk_scrape: %.3fs\n", _sw_s());
+        // Disambiguate colliding `private`/`fileprivate` top-level types per-file before lowering
+        // so separate files defining e.g. `private final class ReorderGestureRecognizer` or `ComponentState`
+        // do not merge into one C++ struct.
+        {
+            using swift2ftlc::Decl;
+            using swift2ftlc::Expr;
+            using swift2ftlc::Stmt;
+            using swift2ftlc::TypeRef;
+            auto is_top_nominal = [](Decl::Kind k) {
+                return k == Decl::Kind::Struct || k == Decl::Kind::Class ||
+                       k == Decl::Kind::Actor || k == Decl::Kind::Enum ||
+                       k == Decl::Kind::Protocol;
+            };
+            auto is_priv_decl = [](const Decl* d) {
+                for (const auto& m : d->modifiers) {
+                    if (m == "private" || m == "fileprivate") return true;
+                }
+                return false;
+            };
+            auto is_pub_decl = [](const Decl* d) {
+                for (const auto& m : d->modifiers) {
+                    if (m == "public" || m == "open") return true;
+                }
+                return false;
+            };
+            auto mod_of = [](const std::string& p) -> std::string {
+                if (auto sp = p.find("/Sources/"); sp != std::string::npos) return p.substr(0, sp);
+                return "";
+            };
+            auto fn_arity = [](const Decl* d) -> std::pair<std::size_t, std::size_t> {
+                std::size_t lo = d->params.size();
+                while (lo > 0 && d->params[lo - 1].default_val) --lo;
+                return {lo, d->params.size()};
+            };
+            std::unordered_map<std::string, std::unordered_set<std::size_t>> type_files;
+            std::unordered_map<std::string, std::unordered_set<std::string>> type_mods;
+            std::unordered_map<std::string, std::unordered_set<std::size_t>> var_files;
+            struct FnOcc { std::size_t fi; std::size_t lo; std::size_t hi; };
+            std::unordered_map<std::string, std::vector<FnOcc>> func_occs;
+            std::unordered_map<std::string, std::size_t> mod_ids;
+            std::vector<std::string> file_mods(parsed_files.size());
+            std::unordered_map<std::string, std::unordered_map<std::string, std::string>> mod_ren;
+            for (std::size_t fi = 0; fi < parsed_files.size(); ++fi) {
+                file_mods[fi] = mod_of(parsed_files[fi].path);
+                if (!file_mods[fi].empty() && !mod_ids.contains(file_mods[fi])) {
+                    mod_ids[file_mods[fi]] = mod_ids.size() + 1;
+                }
+                auto scan = [&](const Decl* d, auto& self) -> void {
+                    if (!d) return;
+                    if (d->kind == Decl::Kind::IfConfig) {
+                        for (const auto& br : d->if_config_branches)
+                            for (const auto& sub : br.decls) self(sub.get(), self);
+                        return;
+                    }
+                    if (is_top_nominal(d->kind) && !d->name.empty()) {
+                        type_files[d->name].insert(fi);
+                        if (!file_mods[fi].empty()) type_mods[d->name].insert(file_mods[fi]);
+                    }
+                    if (d->kind == Decl::Kind::Func && !d->name.empty() && std::isalpha(static_cast<unsigned char>(d->name[0]))) {
+                        auto [lo, hi] = fn_arity(d);
+                        func_occs[d->name].push_back({fi, lo, hi});
+                    }
+                    if (d->kind == Decl::Kind::Var) {
+                        for (const auto& b : d->bindings) {
+                            if (!b.name.empty() && b.name != "_") var_files[b.name].insert(fi);
+                        }
+                    }
+                };
+                for (const auto& d : parsed_files[fi].decls) scan(d.get(), scan);
+            }
+            for (std::size_t fi = 0; fi < parsed_files.size(); ++fi) {
+                const std::string& fm = file_mods[fi];
+                if (fm.empty()) continue;
+                auto find_int = [&](const Decl* d, auto& self) -> void {
+                    if (!d) return;
+                    if (d->kind == Decl::Kind::IfConfig) {
+                        for (const auto& br : d->if_config_branches)
+                            for (const auto& sub : br.decls) self(sub.get(), self);
+                        return;
+                    }
+                    if (is_top_nominal(d->kind) && !d->name.empty() && !is_priv_decl(d) && !is_pub_decl(d) &&
+                        type_mods[d->name].size() >= 2) {
+                        mod_ren[fm][d->name] = "M" + std::to_string(mod_ids[fm]) + "_" + d->name;
+                    }
+                };
+                for (const auto& d : parsed_files[fi].decls) find_int(d.get(), find_int);
+            }
+            for (std::size_t fi = 0; fi < parsed_files.size(); ++fi) {
+                std::unordered_map<std::string, std::string> ren;
+                if (auto mit = mod_ren.find(file_mods[fi]); mit != mod_ren.end()) {
+                    ren = mit->second;
+                }
+                auto find_priv = [&](const Decl* d, auto& self) -> void {
+                    if (!d) return;
+                    if (d->kind == Decl::Kind::IfConfig) {
+                        for (const auto& br : d->if_config_branches)
+                            for (const auto& sub : br.decls) self(sub.get(), self);
+                        return;
+                    }
+                    if (is_top_nominal(d->kind) && !d->name.empty() && is_priv_decl(d) &&
+                        type_files[d->name].size() >= 2) {
+                        ren[d->name] = "Z" + std::to_string(fi) + "_" + d->name;
+                    }
+                    if (d->kind == Decl::Kind::Func && !d->name.empty() && is_priv_decl(d) &&
+                        d->generic_params.empty() && std::isalpha(static_cast<unsigned char>(d->name[0]))) {
+                        auto [lo, hi] = fn_arity(d);
+                        bool other_overlap = false;
+                        int same_file_cnt = 0;
+                        for (const auto& o : func_occs[d->name]) {
+                            if (o.fi == fi) ++same_file_cnt;
+                            else if (lo <= o.hi && o.lo <= hi) other_overlap = true;
+                        }
+                        if (other_overlap && same_file_cnt == 1) {
+                            ren[d->name] = "Z" + std::to_string(fi) + "_" + d->name;
+                        }
+                    }
+                    if (d->kind == Decl::Kind::Var && is_priv_decl(d)) {
+                        for (const auto& b : d->bindings) {
+                            if (!b.name.empty() && b.name != "_" && var_files[b.name].size() >= 2) {
+                                ren[b.name] = "Z" + std::to_string(fi) + "_" + b.name;
+                            }
+                        }
+                    }
+                };
+                for (const auto& d : parsed_files[fi].decls) find_priv(d.get(), find_priv);
+                if (ren.empty()) continue;
+                auto rw_name = [&](std::string& s) {
+                    if (auto it = ren.find(s); it != ren.end()) { s = it->second; return; }
+                    if (auto dot = s.find('.'); dot != std::string::npos) {
+                        if (auto it = ren.find(s.substr(0, dot)); it != ren.end()) {
+                            s = it->second + s.substr(dot);
+                        }
+                    }
+                };
+                auto rw_type = [&](TypeRef* t, auto& self) -> void {
+                    if (!t) return;
+                    if (t->kind == TypeRef::Kind::Named) rw_name(t->name);
+                    self(t->inner.get(), self);
+                    self(t->value_type.get(), self);
+                    for (auto& a : t->args) self(a.get(), self);
+                };
+                std::function<void(Stmt*)> rw_stmt;
+                std::function<void(Decl*, bool)> rw_decl;
+                std::unordered_set<std::string> shadowed_vars;
+                auto rw_expr = [&](Expr* e, auto& self) -> void {
+                    if (!e) return;
+                    if (e->kind == Expr::Kind::Ident) {
+                        if (!shadowed_vars.contains(e->text)) {
+                            if (auto it = ren.find(e->text); it != ren.end()) e->text = it->second;
+                        }
+                    }
+                    for (auto& sp : e->string_parts) self(sp.expr.get(), self);
+                    for (auto& el : e->elements) self(el.get(), self);
+                    for (auto& kv : e->dict_entries) { self(kv.first.get(), self); self(kv.second.get(), self); }
+                    for (auto& a : e->args) self(a.value.get(), self);
+                    self(e->lhs.get(), self);
+                    self(e->rhs.get(), self);
+                    self(e->third.get(), self);
+                    rw_type(e->type_ref.get(), rw_type);
+                    for (auto& ta : e->type_args) rw_type(ta.get(), rw_type);
+                    for (auto& cp : e->closure_params) rw_type(cp.type.get(), rw_type);
+                    for (auto& cc : e->closure_captures) self(cc.second.get(), self);
+                    {
+                        auto saved_sh_cl = shadowed_vars;
+                        for (auto& cp : e->closure_params) if (!cp.name.empty()) shadowed_vars.insert(cp.name);
+                        for (auto& st : e->closure_stmts) rw_stmt(st.get());
+                        shadowed_vars = std::move(saved_sh_cl);
+                    }
+                    auto saved_sh_e = shadowed_vars;
+                    for (auto& c : e->conditions) {
+                        rw_type(c.binding_type.get(), rw_type);
+                        self(c.expr.get(), self);
+                        if (!c.binding_name.empty()) shadowed_vars.insert(c.binding_name);
+                    }
+                    for (auto& st : e->then_stmts) rw_stmt(st.get());
+                    shadowed_vars = std::move(saved_sh_e);
+                    for (auto& st : e->else_stmts) rw_stmt(st.get());
+                    self(e->else_if.get(), self);
+                    for (auto& sc : e->switch_cases) {
+                        for (auto& p : sc.patterns) self(p.get(), self);
+                        self(sc.where_expr.get(), self);
+                        for (auto& st : sc.stmts) rw_stmt(st.get());
+                    }
+                };
+                rw_stmt = [&](Stmt* s) {
+                    if (!s) return;
+                    if (s->kind == Stmt::Kind::Guard) {
+                        for (auto& c : s->conditions) {
+                            rw_type(c.binding_type.get(), rw_type);
+                            rw_expr(c.expr.get(), rw_expr);
+                        }
+                        for (auto& st : s->else_stmts) rw_stmt(st.get());
+                        for (auto& c : s->conditions) {
+                            if (!c.binding_name.empty()) shadowed_vars.insert(c.binding_name);
+                        }
+                        return;
+                    }
+                    if (s->kind == Stmt::Kind::If || s->kind == Stmt::Kind::While) {
+                        auto saved_sh = shadowed_vars;
+                        for (auto& c : s->conditions) {
+                            rw_type(c.binding_type.get(), rw_type);
+                            rw_expr(c.expr.get(), rw_expr);
+                            if (!c.binding_name.empty()) shadowed_vars.insert(c.binding_name);
+                        }
+                        for (auto& st : s->stmts) rw_stmt(st.get());
+                        shadowed_vars = std::move(saved_sh);
+                        for (auto& st : s->else_stmts) rw_stmt(st.get());
+                        rw_stmt(s->sub_stmt.get());
+                        return;
+                    }
+                    for (auto& st : s->stmts) rw_stmt(st.get());
+                    for (auto& st : s->else_stmts) rw_stmt(st.get());
+                    rw_stmt(s->sub_stmt.get());
+                    rw_decl(s->decl.get(), false);
+                    rw_expr(s->expr.get(), rw_expr);
+                    rw_expr(s->pattern_expr.get(), rw_expr);
+                    rw_type(s->cast_type.get(), rw_type);
+                    rw_expr(s->where_expr.get(), rw_expr);
+                    for (auto& c : s->conditions) { rw_type(c.binding_type.get(), rw_type); rw_expr(c.expr.get(), rw_expr); }
+                    for (auto& sc : s->cases) {
+                        for (auto& p : sc.patterns) rw_expr(p.get(), rw_expr);
+                        rw_expr(sc.where_expr.get(), rw_expr);
+                        for (auto& st : sc.stmts) rw_stmt(st.get());
+                    }
+                    for (auto& cc : s->catches) {
+                        rw_expr(cc.pattern.get(), rw_expr);
+                        rw_expr(cc.where_expr.get(), rw_expr);
+                        for (auto& st : cc.body) rw_stmt(st.get());
+                    }
+                    for (auto& br : s->if_config_branches) {
+                        for (auto& sd : br.decls) rw_decl(sd.get(), false);
+                        for (auto& st : br.stmts) rw_stmt(st.get());
+                    }
+                };
+                rw_decl = [&](Decl* d, bool is_top) {
+                    if (!d) return;
+                    if (is_top && (is_top_nominal(d->kind) || d->kind == Decl::Kind::Extension || d->kind == Decl::Kind::Func)) {
+                        rw_name(d->name);
+                    }
+                    for (auto& gp : d->generic_params) rw_type(gp.constraint.get(), rw_type);
+                    for (auto& we : d->where_eq) rw_type(we.second.get(), rw_type);
+                    for (auto& inh : d->inheritance) rw_type(inh.get(), rw_type);
+                    for (auto& pr : d->params) { rw_type(pr.type.get(), rw_type); rw_expr(pr.default_val.get(), rw_expr); }
+                    rw_type(d->ret_type.get(), rw_type);
+                    for (auto& m : d->members) rw_decl(m.get(), false);
+                    for (auto& st : d->body) rw_stmt(st.get());
+                    for (auto& b : d->bindings) {
+                        if (is_top && d->kind == Decl::Kind::Var) {
+                            if (auto it = ren.find(b.name); it != ren.end()) b.name = it->second;
+                        }
+                        rw_type(b.type.get(), rw_type);
+                        rw_expr(b.init.get(), rw_expr);
+                        for (auto& st : b.getter_body) rw_stmt(st.get());
+                        for (auto& st : b.setter_body) rw_stmt(st.get());
+                    }
+                    for (auto& ec : d->enum_cases) {
+                        for (auto& pr : ec.associated) { rw_type(pr.type.get(), rw_type); rw_expr(pr.default_val.get(), rw_expr); }
+                        rw_expr(ec.raw_value.get(), rw_expr);
+                    }
+                    for (auto& br : d->if_config_branches) {
+                        for (auto& sd : br.decls) rw_decl(sd.get(), is_top);
+                        for (auto& st : br.stmts) rw_stmt(st.get());
+                    }
+                };
+                for (auto& d : parsed_files[fi].decls) rw_decl(d.get(), true);
+                for (auto& st : parsed_files[fi].top_level_stmts) rw_stmt(st.get());
+            }
+        }
         std::filesystem::create_directories(emit_units_dir);
         auto units = swift2ftlc::lower_to_cpp23_units(parsed_files, opts);
         if (std::getenv("STLC_SW_TIME")) std::fprintf(stderr, "[sw_t] lower_to_cpp23_units: %.3fs\n", _sw_s());
@@ -2141,7 +2445,7 @@ int main(int argc, char** argv) {
             if (objc_exports.has_exports && !objc_exports.cpp_registration.empty()) {
                 units.unit_cpps.emplace_back("zzzz_swift_objc_exports.cpp", std::move(objc_exports.cpp_registration));
             }
-            const int esh = std::max(1, std::min(8, emit_shards));
+            const int esh = std::max(1, std::min(32, emit_shards));
             std::string extra_inc_pfx;
             for (const auto& h : shard_extra_headers) {
                 extra_inc_pfx += "#include \"" + h + "\"\n";

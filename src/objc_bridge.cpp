@@ -604,6 +604,63 @@ std::vector<ObjCInterface> parse_objc_bridging_header(const std::string& raw_src
         pos = end_pos + 4;
     }
 
+    // Also harvest C functions annotated with `__swift_name__("getter:Cls.Prop(self:)")` or
+    // `__swift_name__("Cls.Method(self:...)")` and attach them to their target ObjCInterface.
+    if (src.contains("__swift_name__")) {
+        std::unordered_map<std::string, std::size_t> by_name;
+        for (std::size_t idx = 0; idx < out.size(); ++idx) by_name[out[idx].name] = idx;
+        std::size_t sp = 0;
+        while ((sp = src.find("__swift_name__(", sp)) != std::string::npos) {
+            std::size_t q1 = src.find('"', sp + 15);
+            if (q1 == std::string::npos) break;
+            std::size_t q2 = src.find('"', q1 + 1);
+            if (q2 == std::string::npos) break;
+            std::string_view sn(src.data() + q1 + 1, q2 - q1 - 1);
+            sp = q2 + 1;
+            bool is_getter = sn.starts_with("getter:");
+            if (is_getter) sn.remove_prefix(7);
+            auto dot = sn.find('.');
+            auto lp = sn.find('(');
+            if (dot == std::string_view::npos || lp == std::string_view::npos || lp <= dot + 1) continue;
+            std::string cls(sn.substr(0, dot));
+            std::string mem(sn.substr(dot + 1, lp - dot - 1));
+            auto it = by_name.find(cls);
+            if (it == by_name.end()) continue;
+            // Determine return type from start of declaration line
+            std::size_t lstart = src.rfind('\n', q1);
+            lstart = (lstart == std::string::npos) ? 0 : lstart + 1;
+            std::string_view decl_pfx(src.data() + lstart, (q1 > lstart ? q1 - lstart : 0));
+            std::string rty = "NSString *";
+            if (decl_pfx.contains("void ")) rty = "void";
+            else if (decl_pfx.contains("BOOL ")) rty = "BOOL";
+            else if (decl_pfx.contains("NSInteger ")) rty = "NSInteger";
+            if (is_getter) {
+                ObjCProperty prop;
+                prop.name = mem;
+                prop.getter_sel = mem;
+                prop.raw_type = rty;
+                prop.is_readonly = true;
+                out[it->second].properties.push_back(std::move(prop));
+            } else {
+                // Count arguments after `self:`
+                std::string_view params_sv = sn.substr(lp + 1);
+                if (params_sv.starts_with("self:")) params_sv.remove_prefix(5);
+                ObjCMethod m;
+                m.swift_name = mem;
+                m.selector = mem;
+                m.ret_type = rty;
+                std::size_t pc = 0;
+                for (char ch : params_sv) if (ch == ':') ++pc;
+                for (std::size_t pi = 0; pi < pc; ++pi) {
+                    std::string pn = "a" + std::to_string(pi);
+                    m.params.push_back({pn, "NSString *", pn});
+                    m.selector += (pi == 0 ? ":" : "a:");
+                }
+                out[it->second].methods.push_back(std::move(m));
+            }
+        }
+    }
+
     return out;
 }
 

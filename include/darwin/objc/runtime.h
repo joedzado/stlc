@@ -23,6 +23,9 @@ enum objc_AssociationPolicy : std::uintptr_t {
 inline void objc_setAssociatedObject(id obj, const void* key, id value, std::uintptr_t policy) {
     ::ftlc_objc::set_associated_object(obj, key, value, policy);
 }
+template <typename _O, typename _V, typename _P>
+requires (!std::is_same_v<std::decay_t<_O>, id> || !std::is_same_v<std::decay_t<_V>, id>)
+inline void objc_setAssociatedObject(const _O&, const void*, const _V&, const _P&) {}
 inline id objc_getAssociatedObject(id obj, const void* key) {
     return ::ftlc_objc::get_associated_object(obj, key);
 }
@@ -57,6 +60,18 @@ inline std::size_t class_getInstanceSize(Class cls) {
 inline Method class_getInstanceMethod(Class cls, SEL name) {
     static auto fn = reinterpret_cast<Method (*)(Class, SEL)>(::ftlc_objc::dlsym_default("class_getInstanceMethod"));
     return fn ? fn(cls, name) : nullptr;
+}
+inline signed char class_respondsToSelector(Class cls, SEL sel) {
+    static auto fn = reinterpret_cast<signed char (*)(Class, SEL)>(::ftlc_objc::dlsym_default("class_respondsToSelector"));
+    return fn ? fn(cls, sel) : 0;
+}
+inline signed char class_conformsToProtocol(Class cls, Protocol* proto) {
+    static auto fn = reinterpret_cast<signed char (*)(Class, Protocol*)>(::ftlc_objc::dlsym_default("class_conformsToProtocol"));
+    return fn ? fn(cls, proto) : 0;
+}
+inline const char* ivar_getTypeEncoding(Ivar ivar) {
+    static auto fn = reinterpret_cast<const char* (*)(Ivar)>(::ftlc_objc::dlsym_default("ivar_getTypeEncoding"));
+    return fn ? fn(ivar) : "";
 }
 inline Method class_getClassMethod(Class cls, SEL name) {
     static auto fn = reinterpret_cast<Method (*)(Class, SEL)>(::ftlc_objc::dlsym_default("class_getClassMethod"));

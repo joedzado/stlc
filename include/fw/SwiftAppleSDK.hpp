@@ -82,7 +82,26 @@ struct StringTransform {
     inline static const ::ftlc_bridge::NSStringName stripCombiningMarks{"NSStringTransformStripCombiningMarks"};
     inline static const ::ftlc_bridge::NSStringName toLatin{"NSStringTransformToLatin"};
 };
+#if !TARGET_OS_IPHONE
 using ModifierFlags = NSEventModifierFlags;
+#else
+using ModifierFlags = std::uint64_t;
+#endif
+struct NWProtocolTCP {
+    struct Options {
+        bool noDelay = false;
+        bool enableKeepalive = false;
+        std::int32_t keepaliveIdle = 0;
+        std::int32_t keepaliveInterval = 0;
+        std::int32_t keepaliveCount = 0;
+        std::int32_t connectionTimeout = 0;
+        bool enableFastOpen = false;
+        Options() = default;
+    };
+};
+struct NWProtocolTLS {
+    struct Options { Options() = default; };
+};
 struct FileAttributeKey : ::ftlc_bridge::NSStringName {
     using NSStringName::NSStringName;
     FileAttributeKey(const ::ftlc_bridge::NSStringName& s) : NSStringName(s) {}
@@ -92,7 +111,9 @@ struct FileAttributeKey : ::ftlc_bridge::NSStringName {
         systemNumber{"NSFileSystemNumber"}, systemFileNumber{"NSFileSystemFileNumber"}, extensionHidden{"NSFileExtensionHidden"},
         hfsCreatorCode{"NSFileHFSCreatorCode"}, hfsTypeCode{"NSFileHFSTypeCode"}, immutable{"NSFileImmutable"},
         appendOnly{"NSFileAppendOnly"}, creationDate{"NSFileCreationDate"}, ownerAccountID{"NSFileOwnerAccountID"},
-        groupOwnerAccountID{"NSFileGroupOwnerAccountID"}, busy{"NSFileBusy"}, protectionKey{"NSFileProtectionKey"};
+        groupOwnerAccountID{"NSFileGroupOwnerAccountID"}, busy{"NSFileBusy"}, protectionKey{"NSFileProtectionKey"},
+        systemSize{"NSFileSystemSize"}, systemFreeSize{"NSFileSystemFreeSize"}, systemNodes{"NSFileSystemNodes"},
+        systemFreeNodes{"NSFileSystemFreeNodes"};
 };
 using FileAttributeType = ::ftlc_objc::id;
 struct OpaquePointer {
@@ -104,11 +125,11 @@ struct OpaquePointer {
     OpaquePointer(const void* p) : raw(const_cast<void*>(p)) {}
     template <typename _T> OpaquePointer(_T* p) : raw(static_cast<void*>(p)) {}
     template <typename _T> OpaquePointer(const _T* p) : raw(const_cast<void*>(static_cast<const void*>(p))) {}
+    template <typename _T> OpaquePointer(const std::optional<_T*>& p) : raw(p ? const_cast<void*>(static_cast<const void*>(*p)) : nullptr) {}
     OpaquePointer(const ::swiftrt::Any&) : raw(nullptr) {}
     operator void*() const { return raw; }
-    template <typename _T> operator _T*() const { return static_cast<_T*>(raw); }
-    template <typename _T> operator const _T*() const { return static_cast<const _T*>(raw); }
-    template <typename _T> operator _T**() { return reinterpret_cast<_T**>(&raw); }
+    template <typename _T> requires (!std::is_void_v<std::remove_cv_t<_T>>) operator _T*() const { return static_cast<_T*>(raw); }
+    template <typename _T> requires (!std::is_void_v<_T>) explicit operator _T**() { return reinterpret_cast<_T**>(&raw); }
     explicit operator bool() const { return raw != nullptr; }
     bool has_value() const { return raw != nullptr; }
     OpaquePointer operator*() const { return *this; }
@@ -173,6 +194,9 @@ struct Unmanaged {
     ::ftlc_objc::id takeUnretainedValue() const { return ptr; }
     ::ftlc_objc::id takeRetainedValue() const { return ptr; }
     void* toOpaque() const { return ptr; }
+    void release() const {}
+    Unmanaged retain() const { return *this; }
+    operator void*() const { return ptr; }
     template <typename U> operator Unmanaged<U>() const { return Unmanaged<U>(ptr); }
 };
 template <typename T = ::swiftrt::Any> using ContiguousArray = ::swiftrt::Array<T>;
@@ -232,18 +256,32 @@ template <typename K = ::swiftrt::Any> struct KeyedEncodingContainer {
     void encodeNil(const K&) const {}
 };
 struct UnkeyedEncodingContainer {
+    UnkeyedEncodingContainer() = default;
+    template <typename _T> UnkeyedEncodingContainer(const _T&) {}
     template <typename T> void encode(const T&) const {}
     void encodeNil() const {}
 };
 struct SingleValueEncodingContainer {
+    SingleValueEncodingContainer() = default;
+    template <typename _T> SingleValueEncodingContainer(const _T&) {}
     template <typename T> void encode(const T&) const {}
     void encodeNil() const {}
 };
+using ::swiftrt::_typeName;
+using ::swiftrt::_op_3d_3d_3d;
+using ::swiftrt::assert_;
+template <typename _T> inline ::swiftrt::Array<_T> repeatElement(const _T& v, std::int64_t n) {
+    ::swiftrt::Array<_T> a;
+    if (n > 0) a.items.assign(static_cast<std::size_t>(n), v);
+    return a;
+}
 
 // Swift stdlib marker & standard protocols
 struct Sendable { Sendable() = default; template <typename T> Sendable(const T&) {} };
 struct Comparable { Comparable() = default; template <typename T> Comparable(const T&) {} };
+#ifndef FTLC_UT_Identifiable
 struct Identifiable { Identifiable() = default; template <typename T> Identifiable(const T&) {} };
+#endif
 struct CaseIterable { CaseIterable() = default; template <typename T> CaseIterable(const T&) {} };
 struct RawRepresentable { RawRepresentable() = default; template <typename T> RawRepresentable(const T&) {} };
 struct OptionSet { OptionSet() = default; template <typename T> OptionSet(const T&) {} };
@@ -288,6 +326,10 @@ struct CocoaError : ::swiftrt::AnyError {
         bool operator!=(const Code& o) const { return rawValue != o.rawValue; }
     };
     Code code{};
+    CocoaError() = default;
+    CocoaError(Code c) : code(c) {}
+    template <typename _D> requires (requires { typename std::decay_t<_D>::_is_ftlc_dot; }) CocoaError(const _D&) {}
+    template <typename _C, typename _U> CocoaError(const _C&, const _U&) {}
     inline static const Code fileNoSuchFile{4};
     inline static const Code fileReadNoPermission{257};
     inline static const Code fileReadNoSuchFile{260};
@@ -316,7 +358,18 @@ struct POSIXError : ::swiftrt::AnyError {
     POSIXError(Code c, const ::swiftrt::Dict<std::string, ::swiftrt::Any>&) : code(c) {}
 };
 struct MachError : ::swiftrt::AnyError { using ::swiftrt::AnyError::AnyError; };
-struct DecodingError : ::swiftrt::AnyError { using ::swiftrt::AnyError::AnyError; struct Context { std::string debugDescription{}; }; };
+struct DecodingError : ::swiftrt::AnyError {
+    using ::swiftrt::AnyError::AnyError;
+    struct Context {
+        std::string debugDescription{};
+        Context() = default;
+        template <typename... _A> Context(_A&&...) {}
+    };
+    template <typename... _A> static DecodingError dataCorrupted(_A&&...) { return DecodingError{}; }
+    template <typename... _A> static DecodingError typeMismatch(_A&&...) { return DecodingError{}; }
+    template <typename... _A> static DecodingError keyNotFound(_A&&...) { return DecodingError{}; }
+    template <typename... _A> static DecodingError valueNotFound(_A&&...) { return DecodingError{}; }
+};
 struct EncodingError : ::swiftrt::AnyError { using ::swiftrt::AnyError::AnyError; struct Context { std::string debugDescription{}; }; };
 struct CancellationError : ::swiftrt::AnyError { using ::swiftrt::AnyError::AnyError; };
 struct CustomDebugStringConvertible { CustomDebugStringConvertible() = default; template <typename T> CustomDebugStringConvertible(const T&) {} };
@@ -386,10 +439,14 @@ template <typename T = ::swiftrt::Any> struct AsyncStream {
     AsyncStream(const AsyncStream<U>&) {}
     template <typename Fn> requires (!requires(const Fn& f) { typename std::decay_t<Fn>::Continuation; })
     AsyncStream(Fn&&) {}
+    template <typename _A0, typename _A1, typename... _As>
+    AsyncStream(_A0&&, _A1&&, _As&&...) {}
     static std::pair<AsyncStream<T>, Continuation> makeStream() { return {}; }
     const T* begin() const { return nullptr; }
     const T* end() const { return nullptr; }
 };
+template <typename Fn> AsyncStream(Fn&&) -> AsyncStream<::swiftrt::Any>;
+template <typename... _As> AsyncStream(_As&&...) -> AsyncStream<::swiftrt::Any>;
 template <typename T = ::swiftrt::Any, typename E = ::swiftrt::AnyError> struct AsyncThrowingStream {
     struct Continuation {
         void yield(const T&) const {}
@@ -433,7 +490,14 @@ struct Duration {
     static Duration seconds_(double s) { return Duration{static_cast<std::int64_t>(s), 0}; }
     static Duration milliseconds(std::int64_t ms) { return Duration{ms / 1000, (ms % 1000) * 1000000000000000LL}; }
 };
-struct ContinuousClock { struct Instant { std::int64_t ticks = 0; }; static Instant now() { return {}; } };
+struct ContinuousClock {
+    struct Instant {
+        std::int64_t ticks = 0;
+        Duration operator-(const Instant& o) const { return Duration{ticks - o.ticks, 0}; }
+        Duration duration(const Instant& o) const { return Duration{o.ticks - ticks, 0}; }
+    };
+    static Instant now() { return {}; }
+};
 struct SuspendingClock { struct Instant { std::int64_t ticks = 0; }; static Instant now() { return {}; } };
 struct Clock {};
 
@@ -468,6 +532,15 @@ inline const ::ftlc_bridge::NSStringName kCIInputScaleKey{"inputScale"};
 #ifndef kCIInputIntensityKey
 inline const ::ftlc_bridge::NSStringName kCIInputIntensityKey{"inputIntensity"};
 #endif
+inline const ::ftlc_bridge::NSStringName AVFormatIDKey{"AVFormatIDKey"};
+inline const ::ftlc_bridge::NSStringName AVSampleRateKey{"AVSampleRateKey"};
+inline const ::ftlc_bridge::NSStringName AVNumberOfChannelsKey{"AVNumberOfChannelsKey"};
+inline const ::ftlc_bridge::NSStringName AVEncoderAudioQualityKey{"AVEncoderAudioQualityKey"};
+inline const ::ftlc_bridge::NSStringName AVEncoderBitRateKey{"AVEncoderBitRateKey"};
+inline const ::ftlc_bridge::NSStringName AVLinearPCMBitDepthKey{"AVLinearPCMBitDepthKey"};
+inline const ::ftlc_bridge::NSStringName AVLinearPCMIsBigEndianKey{"AVLinearPCMIsBigEndianKey"};
+inline const ::ftlc_bridge::NSStringName AVLinearPCMIsFloatKey{"AVLinearPCMIsFloatKey"};
+inline const ::ftlc_bridge::NSStringName AVLinearPCMIsNonInterleaved{"AVLinearPCMIsNonInterleaved"};
 #define FTLC_ZLIB_PROBE 1
 #if defined(FTLC_ZLIB_PROBE) && __has_include(<zlib.h>)
 #include <zlib.h>
@@ -500,7 +573,10 @@ struct CGColor {
     static CGColor black() { return CGColor(nullptr); }
     static CGColor white() { return CGColor(nullptr); }
     static CGColor clear() { return CGColor(nullptr); }
+    template <typename... A> static CGColor rgb(A&&...) { return CGColor(nullptr); }
+    static inline constexpr std::uint64_t typeID = 0;
     double alpha() const { return 1.0; }
+    std::optional<CGColor> copy(double = 1.0) const { return *this; }
     bool operator==(const CGColor& o) const { return raw == o.raw; }
     bool operator!=(const CGColor& o) const { return raw != o.raw; }
 };
@@ -518,6 +594,8 @@ struct CGColorSpace {
     std::int32_t model() const { return 1; }
     std::optional<std::string> name() const { return std::nullopt; }
     std::optional<::swiftrt::Data> copyICCData() const { return std::nullopt; }
+    static inline constexpr std::uint64_t typeID = 0;
+    static inline const ::ftlc_bridge::NSStringName extendedLinearSRGB{"kCGColorSpaceExtendedLinearSRGB"};
     bool operator==(const CGColorSpace& o) const { return raw == o.raw; }
     bool operator!=(const CGColorSpace& o) const { return raw != o.raw; }
 };
@@ -533,6 +611,7 @@ struct CGImage {
     explicit operator bool() const { return raw != nullptr; }
     std::int64_t width() const { return 0; }
     std::int64_t height() const { return 0; }
+    static inline constexpr std::uint64_t typeID = 0;
     std::int64_t bitsPerComponent() const { return 8; }
     std::int64_t bitsPerPixel() const { return 32; }
     std::int64_t bytesPerRow() const { return 0; }
@@ -547,7 +626,29 @@ struct CGImage {
 };
 struct CGContext {
     void* raw = nullptr;
+    void fillEllipse(CGRect) const {}
+    void strokeEllipse(CGRect) const {}
+    void addEllipse(CGRect) const {}
+    void setAlpha(double) const {}
+    void setMiterLimit(double) const {}
+    void setShouldAntialias(bool) const {}
+    void setAllowsAntialiasing(bool) const {}
+    void setShouldSmoothFonts(bool) const {}
+    void setAllowsFontSmoothing(bool) const {}
+    void replacePathWithStrokedPath() const {}
+    void setAllowsFontSubpixelPositioning(bool) const {}
+    void setAllowsFontSubpixelQuantization(bool) const {}
+    void setShouldSubpixelPositionFonts(bool) const {}
+    void setShouldSubpixelQuantizeFonts(bool) const {}
+    template <typename... _A> void setTextDrawingMode(const _A&...) const {}
+    void move(CGPoint) const {}
+    void addLine(CGPoint) const {}
+    template <typename... A> void addArc(A&&...) const {}
+    template <typename... A> void drawLinearGradient(A&&...) const {}
+    template <typename... A> void drawRadialGradient(A&&...) const {}
     mutable CGPoint textPosition{};
+    CGAffineTransform ctm{};
+    CGRect boundingBoxOfClipPath{};
     CGContext() = default;
     CGContext(void* p) : raw(p) {}
     CGContext(std::nullptr_t) : raw(nullptr) {}
@@ -557,6 +658,7 @@ struct CGContext {
     std::optional<void*> data() const { return std::nullopt; }
     std::int64_t width() const { return 0; }
     std::int64_t height() const { return 0; }
+    static inline constexpr std::uint64_t typeID = 0;
     std::int64_t bytesPerRow() const { return 0; }
     void saveGState() const {}
     void restoreGState() const {}
@@ -575,6 +677,16 @@ struct CGContext {
     void strokePath() const {}
     void fillPath() const {}
     void closePath() const {}
+    template <typename... _A> void move(const _A&...) const {}
+    template <typename... _A> void addLine(const _A&...) const {}
+    template <typename... _A> void addCurve(const _A&...) const {}
+    template <typename... _A> void addQuadCurve(const _A&...) const {}
+    template <typename... _A> void addArc(const _A&...) const {}
+    template <typename... _A> void addRect(const _A&...) const {}
+    template <typename... _A> void addEllipse(const _A&...) const {}
+    template <typename... _A> void rotate(const _A&...) const {}
+    template <typename... _A> void concatenate(const _A&...) const {}
+    template <typename... _A> void setAlpha(const _A&...) const {}
     template <typename... _A> void clear(const _A&...) const {}
     template <typename... _A> void setLineDash(const _A&...) const {}
     template <typename... _A> void setLineJoin(const _A&...) const {}
@@ -595,16 +707,20 @@ struct CGPath {
     CGPath() = default;
     CGPath(CGPathRef p) : raw(p) {}
     CGPath(std::nullptr_t) : raw(nullptr) {}
-    template <typename... A> explicit CGPath(A&&...) : raw(::CGPathCreateMutable()) {}
+    template <typename... A> requires (!swiftrt::is_optional_v<std::decay_t<A>> && ...) explicit CGPath(A&&...) : raw(::CGPathCreateMutable()) {}
     operator CGPathRef() const { return raw; }
     bool isEmpty() const { return raw == nullptr; }
     CGRect boundingBox() const { return CGRect{0, 0, 0, 0}; }
     CGPath copy() const { return CGPath(raw ? ::CGPathCreateCopy(raw) : nullptr); }
+    template <typename... _T> CGPath copy(const _T&...) const { return CGPath(raw ? ::CGPathCreateCopy(raw) : nullptr); }
+    template <typename... _A> static CGPath curve(const _A&...) { return CGPath(); }
+    static constexpr unsigned long typeID = 0;
 };
 struct CGMutablePath : CGPath {
     CGMutablePath() : CGPath(::CGPathCreateMutable()) {}
     CGMutablePath(CGMutablePathRef p) : CGPath(p) {}
     CGMutablePath(std::nullptr_t) : CGPath(nullptr) {}
+    template <typename _T = std::nullopt_t> CGMutablePath(CGRect r, const _T& = {}) : CGPath(::CGPathCreateMutable()) { if (raw) ::CGPathAddRect(raw, nullptr, r); }
     void move(CGPoint p, const CGAffineTransform* m = nullptr) const { if (raw) ::CGPathMoveToPoint(raw, m, p.x, p.y); }
     void addLine(CGPoint p, const CGAffineTransform* m = nullptr) const { if (raw) ::CGPathAddLineToPoint(raw, m, p.x, p.y); }
     template <typename... A> void addLines(A&&...) const {}
@@ -618,8 +734,24 @@ struct CGMutablePath : CGPath {
     void closeSubpath() const { if (raw) ::CGPathCloseSubpath(raw); }
 };
 using CGFont = CGFontRef;
-using CGDataProvider = CGDataProviderRef;
-using CGGradient = CGGradientRef;
+struct CGDataProvider {
+    void* raw = nullptr;
+    CGDataProvider() = default;
+    CGDataProvider(void* p) : raw(p) {}
+    CGDataProvider(std::nullptr_t) : raw(nullptr) {}
+    template <typename... A> CGDataProvider(A&&...) : raw(nullptr) {}
+    operator void*() const { return raw; }
+    explicit operator bool() const { return raw != nullptr; }
+};
+struct CGGradient {
+    void* raw = nullptr;
+    CGGradient() = default;
+    CGGradient(void* p) : raw(p) {}
+    CGGradient(std::nullptr_t) : raw(nullptr) {}
+    template <typename... A> CGGradient(A&&...) : raw(nullptr) {}
+    operator void*() const { return raw; }
+    explicit operator bool() const { return raw != nullptr; }
+};
 struct CGEvent {
     CGEventRef raw = nullptr;
     CGEvent() = default;
@@ -826,7 +958,7 @@ inline constexpr std::int32_t errSecAuthFailed = -25293;
 inline constexpr std::int32_t errSecMissingEntitlement = -34018;
 #endif
 enum CGRectEdge : std::uint32_t { CGRectMinXEdge = 0, CGRectMinYEdge = 1, CGRectMaxXEdge = 2, CGRectMaxYEdge = 3 };
-using CMSampleBuffer = void*;
+struct CMSampleBuffer;
 using CMSampleBufferRef = void*;
 using CMFormatDescription = void*;
 using CMTimeValue = std::int64_t;
@@ -844,7 +976,8 @@ struct CMTime {
     std::uint32_t flags = 0;
     std::int64_t epoch = 0;
     CMTime() = default;
-    CMTime(const ::swiftrt::Any&) {}
+    CMTime(const ::CMTime& t) : value(t.value), timescale(t.timescale), flags(t.flags), epoch(t.epoch) {}
+    operator ::CMTime() const { return ::CMTime{value, timescale, flags, epoch}; }
     CMTime(double s) : value(static_cast<std::int64_t>(s * 600)), timescale(600), flags(1), epoch(0) {}
     template <typename _O> requires (!std::is_same_v<std::decay_t<_O>, CMTime> && requires(const _O& o) { o.raw; })
     CMTime(const _O&) {}
@@ -852,15 +985,21 @@ struct CMTime {
     CMTime(_V v, std::int32_t ts, std::uint32_t f = 1, std::int64_t ep = 0) : value(static_cast<std::int64_t>(v)), timescale(ts), flags(f), epoch(ep) {}
     template <typename _F> requires std::is_floating_point_v<_F>
     CMTime(_F seconds, std::int32_t preferredTimescale) : value(static_cast<std::int64_t>(seconds * preferredTimescale)), timescale(preferredTimescale), flags(1), epoch(0) {}
+    friend CMTime operator+(const CMTime& a, const CMTime& b) { return CMTime{a.value + b.value, a.timescale ? a.timescale : b.timescale, a.flags, a.epoch}; }
+    friend CMTime operator-(const CMTime& a, const CMTime& b) { return CMTime{a.value - b.value, a.timescale ? a.timescale : b.timescale, a.flags, a.epoch}; }
+    template <typename _A> requires std::is_same_v<std::decay_t<_A>, ::swiftrt::Any>
+    friend CMTime operator-(const _A&, const CMTime& b) { return b; }
+    template <typename _A> requires std::is_same_v<std::decay_t<_A>, ::swiftrt::Any>
+    friend CMTime operator-(const CMTime& a, const _A&) { return a; }
     double seconds() const { return timescale ? static_cast<double>(value) / static_cast<double>(timescale) : 0.0; }
     bool isValid() const { return (flags & 1U) != 0; }
     bool isNumeric() const { return isValid(); }
-    bool operator==(const CMTime& o) const { return value == o.value && timescale == o.timescale; }
-    bool operator!=(const CMTime& o) const { return !(*this == o); }
-    bool operator<(const CMTime& o) const { return seconds() < o.seconds(); }
-    bool operator<=(const CMTime& o) const { return seconds() <= o.seconds(); }
-    bool operator>(const CMTime& o) const { return seconds() > o.seconds(); }
-    bool operator>=(const CMTime& o) const { return seconds() >= o.seconds(); }
+    friend bool operator==(const CMTime& a, const CMTime& b) { return a.value == b.value && a.timescale == b.timescale; }
+    friend bool operator!=(const CMTime& a, const CMTime& b) { return !(a == b); }
+    friend bool operator<(const CMTime& a, const CMTime& b) { return a.seconds() < b.seconds(); }
+    friend bool operator<=(const CMTime& a, const CMTime& b) { return a.seconds() <= b.seconds(); }
+    friend bool operator>(const CMTime& a, const CMTime& b) { return a.seconds() > b.seconds(); }
+    friend bool operator>=(const CMTime& a, const CMTime& b) { return a.seconds() >= b.seconds(); }
     static const CMTime zero;
     static const CMTime invalid;
     static const CMTime positiveInfinity;
@@ -874,15 +1013,36 @@ inline const CMTime CMTime::negativeInfinity{0, 0, 9, 0};
 inline const CMTime CMTime::indefinite{0, 0, 17, 0};
 inline const CMTime kCMTimeZero{0, 1, 1, 0};
 inline const CMTime kCMTimeInvalid{0, 0, 0, 0};
+struct CMSampleBuffer {
+    void* raw = nullptr;
+    CMTime presentationTime{};
+    CMTime duration{};
+    CMSampleBuffer() = default;
+    CMSampleBuffer(void* p) : raw(p) {}
+    CMSampleBuffer(std::nullptr_t) : raw(nullptr) {}
+    CMSampleBuffer(const ::swiftrt::Any&) : raw(nullptr) {}
+    operator void*() const { return raw; }
+    explicit operator bool() const { return raw != nullptr; }
+};
 inline CMTime CMTimeMake(std::int64_t v, std::int32_t ts) { return CMTime{v, ts, 1, 0}; }
 inline CMTime CMTimeMakeWithSeconds(double s, std::int32_t ts) { return CMTime{s, ts}; }
 inline double CMTimeGetSeconds(CMTime t) { return t.seconds(); }
-inline CMTime CMTimeAdd(CMTime a, CMTime b) { return CMTime{a.seconds() + b.seconds(), a.timescale ? a.timescale : 600}; }
-inline CMTime CMTimeSubtract(CMTime a, CMTime b) { return CMTime{a.seconds() - b.seconds(), a.timescale ? a.timescale : 600}; }
+template <typename _TA, typename _TB> requires (std::is_same_v<std::decay_t<_TA>, CMTime> || std::is_same_v<std::decay_t<_TB>, CMTime>)
+inline CMTime CMTimeAdd(const _TA& a_, const _TB& b_) { CMTime a(a_), b(b_); return CMTime{a.seconds() + b.seconds(), a.timescale ? a.timescale : 600}; }
+template <typename _TA, typename _TB> requires (std::is_same_v<std::decay_t<_TA>, CMTime> || std::is_same_v<std::decay_t<_TB>, CMTime>)
+inline CMTime CMTimeSubtract(const _TA& a_, const _TB& b_) { CMTime a(a_), b(b_); return CMTime{a.seconds() - b.seconds(), a.timescale ? a.timescale : 600}; }
 inline int CMTimeCompare(CMTime a, CMTime b) { return a.seconds() < b.seconds() ? -1 : (a.seconds() > b.seconds() ? 1 : 0); }
 inline CMTime CMSampleBufferGetPresentationTimeStamp(CMSampleBufferRef) { return kCMTimeZero; }
 inline CMTime CMSampleBufferGetDuration(CMSampleBufferRef) { return kCMTimeZero; }
 inline void* CMSampleBufferGetImageBuffer(CMSampleBufferRef) { return nullptr; }
+template <typename... _A> inline void* CMGetAttachment(_A&&...) { return nullptr; }
+template <typename... _A> inline CFDictionaryRef CMCopyDictionaryOfAttachments(_A&&...) { return nullptr; }
+template <typename... _A> inline void* IOSurfaceCreate(_A&&...) { return nullptr; }
+template <typename... _A> inline CFDictionaryRef CVBufferCopyAttachments(_A&&...) { return nullptr; }
+template <typename... _A> inline void* CVImageBufferCreateColorSpaceFromAttachments(_A&&...) { return nullptr; }
+template <typename _V> inline _V simd_abs(const _V& v) { return v; }
+template <typename _V> inline float simd_reduce_max(const _V&) { return 0.0f; }
+struct rusage { long ru_maxrss = 0; };
 using IOSurface = void*;
 using AXUIElement = void*;
 using AXObserver = void*;
@@ -893,11 +1053,141 @@ using SCNetworkReachability = void*;
 using TISInputSource = void*;
 
 // SIMD Swift types
-template <typename T = float> struct SIMD2 { T x{}, y{}; SIMD2() = default; SIMD2(T a, T b) : x(a), y(b) {} T& operator[](std::size_t i) { return i == 0 ? x : y; } const T& operator[](std::size_t i) const { return i == 0 ? x : y; } };
-template <typename T = float> struct SIMD3 { T x{}, y{}, z{}; SIMD3() = default; SIMD3(T a, T b, T c) : x(a), y(b), z(c) {} };
-template <typename T = float> struct SIMD4 { T x{}, y{}, z{}, w{}; SIMD4() = default; SIMD4(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {} };
-template <typename T = float> struct SIMD8 { T v[8]{}; };
-template <typename T = float> struct SIMD16 { T v[16]{}; };
+template <typename T = float> struct SIMD2 { T x{}, y{}; SIMD2() = default; SIMD2(T a) : x(a), y(a) {} SIMD2(T a, T b) : x(a), y(b) {} template <typename U> SIMD2(const SIMD2<U>& o) : x(static_cast<T>(o.x)), y(static_cast<T>(o.y)) {} T& operator[](std::size_t i) { return i == 0 ? x : y; } const T& operator[](std::size_t i) const { return i == 0 ? x : y; } template <typename U> SIMD2& operator+=(const SIMD2<U>& o) { x += static_cast<T>(o.x); y += static_cast<T>(o.y); return *this; } template <typename U> SIMD2& operator-=(const SIMD2<U>& o) { x -= static_cast<T>(o.x); y -= static_cast<T>(o.y); return *this; } static inline const SIMD2 zero{0, 0}; };
+SIMD2() -> SIMD2<float>;
+template <typename A, typename B> SIMD2(A, B) -> SIMD2<std::common_type_t<A, B>>;
+template <typename T, typename U> inline SIMD2<std::common_type_t<T, U>> operator+(const SIMD2<T>& a, const SIMD2<U>& b) { return {a.x + b.x, a.y + b.y}; }
+template <typename T, typename U> inline SIMD2<std::common_type_t<T, U>> operator-(const SIMD2<T>& a, const SIMD2<U>& b) { return {a.x - b.x, a.y - b.y}; }
+template <typename T, typename U> inline SIMD2<std::common_type_t<T, U>> operator*(const SIMD2<T>& a, const SIMD2<U>& b) { return {a.x * b.x, a.y * b.y}; }
+template <typename T, typename U> inline SIMD2<std::common_type_t<T, U>> operator/(const SIMD2<T>& a, const SIMD2<U>& b) { return {a.x / b.x, a.y / b.y}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator+(const SIMD2<T>& a, U s) { return {a.x + s, a.y + s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator-(const SIMD2<T>& a, U s) { return {a.x - s, a.y - s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator*(const SIMD2<T>& a, U s) { return {a.x * s, a.y * s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator/(const SIMD2<T>& a, U s) { return {a.x / s, a.y / s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator*(U s, const SIMD2<T>& a) { return {s * a.x, s * a.y}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator+(U s, const SIMD2<T>& a) { return {s + a.x, s + a.y}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator-(U s, const SIMD2<T>& a) { return {s - a.x, s - a.y}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD2<std::common_type_t<T, U>> operator/(U s, const SIMD2<T>& a) { return {s / a.x, s / a.y}; }
+template <typename T = float> struct SIMD3 { T x{}, y{}, z{}; SIMD3() = default; SIMD3(T a) : x(a), y(a), z(a) {} SIMD3(T a, T b, T c) : x(a), y(b), z(c) {} template <typename U> SIMD3(const SIMD3<U>& o) : x(static_cast<T>(o.x)), y(static_cast<T>(o.y)), z(static_cast<T>(o.z)) {} template <typename U> SIMD3& operator+=(const SIMD3<U>& o) { x += static_cast<T>(o.x); y += static_cast<T>(o.y); z += static_cast<T>(o.z); return *this; } template <typename U> SIMD3& operator-=(const SIMD3<U>& o) { x -= static_cast<T>(o.x); y -= static_cast<T>(o.y); z -= static_cast<T>(o.z); return *this; } template <typename U> requires std::is_arithmetic_v<U> SIMD3& operator*=(U s) { x *= static_cast<T>(s); y *= static_cast<T>(s); z *= static_cast<T>(s); return *this; } template <typename U> requires std::is_arithmetic_v<U> SIMD3& operator/=(U s) { x /= static_cast<T>(s); y /= static_cast<T>(s); z /= static_cast<T>(s); return *this; } SIMD3 operator-() const { return {-x, -y, -z}; } static inline const SIMD3 zero{0, 0, 0}; };
+SIMD3() -> SIMD3<float>;
+template <typename A, typename B, typename C> SIMD3(A, B, C) -> SIMD3<std::common_type_t<A, B, C>>;
+template <typename T, typename U> inline SIMD3<std::common_type_t<T, U>> operator+(const SIMD3<T>& a, const SIMD3<U>& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+template <typename T, typename U> inline SIMD3<std::common_type_t<T, U>> operator-(const SIMD3<T>& a, const SIMD3<U>& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+template <typename T, typename U> inline SIMD3<std::common_type_t<T, U>> operator*(const SIMD3<T>& a, const SIMD3<U>& b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
+template <typename T, typename U> inline SIMD3<std::common_type_t<T, U>> operator/(const SIMD3<T>& a, const SIMD3<U>& b) { return {a.x / b.x, a.y / b.y, a.z / b.z}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator+(const SIMD3<T>& a, U s) { return {a.x + s, a.y + s, a.z + s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator-(const SIMD3<T>& a, U s) { return {a.x - s, a.y - s, a.z - s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator*(const SIMD3<T>& a, U s) { return {a.x * s, a.y * s, a.z * s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator/(const SIMD3<T>& a, U s) { return {a.x / s, a.y / s, a.z / s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator+(U s, const SIMD3<T>& a) { return {s + a.x, s + a.y, s + a.z}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator-(U s, const SIMD3<T>& a) { return {s - a.x, s - a.y, s - a.z}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator*(U s, const SIMD3<T>& a) { return {s * a.x, s * a.y, s * a.z}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD3<std::common_type_t<T, U>> operator/(U s, const SIMD3<T>& a) { return {s / a.x, s / a.y, s / a.z}; }
+template <typename T = float> struct SIMD4 { T x{}, y{}, z{}, w{}; SIMD4() = default; SIMD4(T a) : x(a), y(a), z(a), w(a) {} SIMD4(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {} template <typename U, typename W> SIMD4(const SIMD3<U>& v, W ww) : x(static_cast<T>(v.x)), y(static_cast<T>(v.y)), z(static_cast<T>(v.z)), w(static_cast<T>(ww)) {} template <typename U> SIMD4(const SIMD4<U>& o) : x(static_cast<T>(o.x)), y(static_cast<T>(o.y)), z(static_cast<T>(o.z)), w(static_cast<T>(o.w)) {} template <typename U> SIMD4& operator+=(const SIMD4<U>& o) { x += static_cast<T>(o.x); y += static_cast<T>(o.y); z += static_cast<T>(o.z); w += static_cast<T>(o.w); return *this; } template <typename U> SIMD4& operator-=(const SIMD4<U>& o) { x -= static_cast<T>(o.x); y -= static_cast<T>(o.y); z -= static_cast<T>(o.z); w -= static_cast<T>(o.w); return *this; } bool operator==(const SIMD4&) const = default; T& operator[](std::size_t i) { return i == 0 ? x : (i == 1 ? y : (i == 2 ? z : w)); } const T& operator[](std::size_t i) const { return i == 0 ? x : (i == 1 ? y : (i == 2 ? z : w)); } static inline const SIMD4 zero{0, 0, 0, 0}; };
+SIMD4() -> SIMD4<float>;
+template <typename U, typename W> SIMD4(const SIMD3<U>&, W) -> SIMD4<float>;
+template <typename A, typename B, typename C, typename D> SIMD4(A, B, C, D) -> SIMD4<float>;
+template <typename T> inline SIMD4<T> operator*(const simd_float4x4&, const SIMD4<T>& v) { return v; }
+template <typename T> inline SIMD4<T> operator*(const ::swiftrt::Any&, const SIMD4<T>& v) { return v; }
+template <typename T> inline SIMD2<T> operator-(const SIMD2<T>& a) { return {-a.x, -a.y}; }
+template <typename T> inline SIMD4<T> operator-(const SIMD4<T>& a) { return {-a.x, -a.y, -a.z, -a.w}; }
+template <typename T, typename U> inline SIMD4<std::common_type_t<T, U>> operator+(const SIMD4<T>& a, const SIMD4<U>& b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+template <typename T, typename U> inline SIMD4<std::common_type_t<T, U>> operator-(const SIMD4<T>& a, const SIMD4<U>& b) { return {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; }
+template <typename T, typename U> inline SIMD4<std::common_type_t<T, U>> operator*(const SIMD4<T>& a, const SIMD4<U>& b) { return {a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w}; }
+template <typename T, typename U> inline SIMD4<std::common_type_t<T, U>> operator/(const SIMD4<T>& a, const SIMD4<U>& b) { return {a.x / b.x, a.y / b.y, a.z / b.z, a.w / b.w}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator+(const SIMD4<T>& a, U s) { return {a.x + s, a.y + s, a.z + s, a.w + s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator-(const SIMD4<T>& a, U s) { return {a.x - s, a.y - s, a.z - s, a.w - s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator*(const SIMD4<T>& a, U s) { return {a.x * s, a.y * s, a.z * s, a.w * s}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator/(const SIMD4<T>& a, U s) { return {a.x / s, a.y / s, a.z / s, a.w / s}; }
+template <typename T> inline T length(const SIMD2<T>& v) { return static_cast<T>(std::sqrt(static_cast<double>(v.x)*v.x + static_cast<double>(v.y)*v.y)); }
+template <typename T> inline T length(const SIMD3<T>& v) { return static_cast<T>(std::sqrt(static_cast<double>(v.x)*v.x + static_cast<double>(v.y)*v.y + static_cast<double>(v.z)*v.z)); }
+template <typename T> inline T length(const SIMD4<T>& v) { return static_cast<T>(std::sqrt(static_cast<double>(v.x)*v.x + static_cast<double>(v.y)*v.y + static_cast<double>(v.z)*v.z + static_cast<double>(v.w)*v.w)); }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator+(U s, const SIMD4<T>& a) { return {s + a.x, s + a.y, s + a.z, s + a.w}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator-(U s, const SIMD4<T>& a) { return {s - a.x, s - a.y, s - a.z, s - a.w}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator*(U s, const SIMD4<T>& a) { return {s * a.x, s * a.y, s * a.z, s * a.w}; }
+template <typename T, typename U> requires std::is_arithmetic_v<U> inline SIMD4<std::common_type_t<T, U>> operator/(U s, const SIMD4<T>& a) { return {s / a.x, s / a.y, s / a.z, s / a.w}; }
+template <typename A, typename B, typename C> inline A simd_mix(A a, B, C) { return a; }
+template <typename A, typename B> inline A simd_max(A a, B) { return a; }
+template <typename A, typename B> inline A simd_min(A a, B) { return a; }
+template <typename A, typename B, typename C> inline A simd_clamp(A a, B, C) { return a; }
+template <typename A, typename B> inline A simd_cross(A a, B) { return a; }
+template <typename A, typename B> inline float simd_dot(A, B) { return 0.0f; }
+template <typename A, typename B> inline float simd_distance(A, B) { return 0.0f; }
+template <typename A> inline float simd_length(A) { return 0.0f; }
+template <typename A> inline A simd_normalize(A a) { return a; }
+inline double floor(const swiftrt::Any&) { return 0.0; }
+inline double ceil(const swiftrt::Any&) { return 0.0; }
+inline double round(const swiftrt::Any&) { return 0.0; }
+using AVAudioFrameCount = std::uint32_t;
+struct AttributeScopes {
+    struct FoundationAttributes {
+        struct MarkdownSourcePositionAttribute { static inline const std::string name = "MarkdownSourcePosition"; };
+    };
+    struct SpeechAttributes {
+        struct TimeRangeAttribute {};
+    };
+};
+struct DictationTranscriber {
+    template <typename... _A> DictationTranscriber(_A&&...) {}
+    template <typename... _A> static std::optional<swiftrt::Any> supportedLocale(const _A&...) { return std::nullopt; }
+    static inline const swiftrt::Array<swiftrt::Any> installedLocales{};
+};
+struct SpeechAnalyzer {
+    template <typename... _A> SpeechAnalyzer(_A&&...) {}
+    template <typename... _A> static std::optional<swiftrt::Any> bestAvailableAudioFormat(const _A&...) { return std::nullopt; }
+};
+struct AssetInventory {
+    template <typename... _A> static swiftrt::Any status(const _A&...) { return {}; }
+};
+struct AVError {
+    int code = 0;
+    AVError() = default;
+    AVError(int c) : code(c) {}
+    AVError(const ::ftlc_bridge::ObjCObject&) {}
+};
+template <typename T = float> struct SIMD8 {
+    T v[8]{};
+    SIMD8() = default;
+    SIMD8(T s) { for (int i = 0; i < 8; ++i) v[i] = s; }
+    template <typename U> SIMD8(const SIMD8<U>& o) { for (int i = 0; i < 8; ++i) v[i] = static_cast<T>(o.v[i]); }
+    template <typename A0, typename A1, typename A2, typename A3, typename A4, typename A5, typename A6, typename A7>
+    SIMD8(A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, A6 a6, A7 a7)
+        : v{static_cast<T>(a0), static_cast<T>(a1), static_cast<T>(a2), static_cast<T>(a3),
+            static_cast<T>(a4), static_cast<T>(a5), static_cast<T>(a6), static_cast<T>(a7)} {}
+    SIMD8 operator+(const SIMD8&) const { return {}; }
+    SIMD8 operator-() const { return {}; }
+    SIMD8 operator-(const SIMD8&) const { return {}; }
+    SIMD8 operator*(const SIMD8&) const { return {}; }
+    SIMD8 operator|(const SIMD8&) const { return {}; }
+    template <typename U> SIMD8 operator+(U) const { return {}; }
+    template <typename U> SIMD8 operator-(U) const { return {}; }
+    template <typename U> SIMD8 operator*(U) const { return {}; }
+    T& operator[](std::size_t i) { return v[i & 7]; }
+    const T& operator[](std::size_t i) const { return v[i & 7]; }
+    friend SIMD8 operator+(int, const SIMD8&) { return {}; }
+    friend SIMD8 operator-(int, const SIMD8&) { return {}; }
+    friend SIMD8 operator*(int, const SIMD8&) { return {}; }
+};
+template <typename T = ::swiftrt::Any> struct CollectionOfOne : ::swiftrt::Array<T> {
+    CollectionOfOne() = default;
+    CollectionOfOne(const T& x) { this->items.push_back(x); }
+};
+template <typename T> SIMD8(T) -> SIMD8<T>;
+template <typename A0, typename A1, typename A2, typename A3, typename A4, typename A5, typename A6, typename A7>
+SIMD8(A0, A1, A2, A3, A4, A5, A6, A7) -> SIMD8<std::common_type_t<A0, A1, A2, A3, A4, A5, A6, A7>>;
+template <typename T = float> struct SIMD16 {
+    T v[16]{};
+    SIMD16() = default;
+    SIMD16(T s) { for (int i = 0; i < 16; ++i) v[i] = s; }
+    template <typename U> SIMD16(const SIMD16<U>& o) { for (int i = 0; i < 16; ++i) v[i] = static_cast<T>(o.v[i]); }
+    template <typename... As> requires (sizeof...(As) == 16) SIMD16(As...) {}
+    T& operator[](std::size_t i) { return v[i & 15]; }
+    const T& operator[](std::size_t i) const { return v[i & 15]; }
+    SIMD16 operator+(const SIMD16&) const { return {}; }
+    SIMD16 operator-(const SIMD16&) const { return {}; }
+    SIMD16 operator*(const SIMD16&) const { return {}; }
+};
+template <typename A0, typename... As> requires (sizeof...(As) == 15) SIMD16(A0, As...) -> SIMD16<A0>;
 
 // Foundation / Dispatch / UniformTypeIdentifiers / OSLog / Combine / SwiftUI / CryptoKit / ArgumentParser Swift overlays
 struct IndexSet : ::ftlc_bridge::ObjCObject {
@@ -909,10 +1199,13 @@ struct IndexSet : ::ftlc_bridge::ObjCObject {
     explicit IndexSet(const R& r) { for (auto i = static_cast<std::int64_t>(r.lowerBound); i < static_cast<std::int64_t>(r.upperBound); ++i) _idxs.items.push_back(i); }
     auto begin() const { return _idxs.begin(); }
     auto end() const { return _idxs.end(); }
+    template <typename A> void formIntersection(const A&) {}
+    template <typename A> void formUnion(const A&) {}
     std::size_t count() const { return _idxs.size(); }
     bool isEmpty() const { return _idxs.empty(); }
     bool contains(std::int64_t x) const { return _idxs.contains(x); }
     bool intersects(const IndexSet& o) const { for (auto x : _idxs.items) if (o.contains(x)) return true; return false; }
+    std::int64_t operator[](std::size_t i) const { return i < _idxs.items.size() ? _idxs.items[i] : 0; }
     template <typename R> requires requires(const R& r) { r.lowerBound; r.upperBound; }
     bool intersects(const R& r) const {
         for (auto x : _idxs.items) if (x >= static_cast<std::int64_t>(r.lowerBound) && x < static_cast<std::int64_t>(r.upperBound)) return true;
@@ -939,7 +1232,7 @@ struct IndexSet : ::ftlc_bridge::ObjCObject {
     ::swiftrt::Array<::swiftrt::Range<std::int64_t>> rangeView(const R&) const {
         return rangeView();
     }
-    template <typename R> IndexSet operator[](const R&) const { return *this; }
+    template <typename R> requires (!std::is_integral_v<std::decay_t<R>>) IndexSet operator[](const R&) const { return *this; }
     std::optional<std::int64_t> first() const { return _idxs.items.empty() ? std::nullopt : std::optional<std::int64_t>(_idxs.items.front()); }
     std::optional<std::int64_t> last() const { return _idxs.items.empty() ? std::nullopt : std::optional<std::int64_t>(_idxs.items.back()); }
     void shift(std::int64_t delta) { for (auto& x : _idxs.items) x += delta; }
@@ -1018,6 +1311,7 @@ struct Bundle : ::ftlc_bridge::ObjCObject {
     template <typename... A> std::optional<std::string> path(A&&...) const { return std::nullopt; }
 };
 inline const Bundle Bundle::main{};
+#ifndef FTLC_UT_Timer
 struct Timer : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
     template <typename _O> requires (!std::is_same_v<std::decay_t<_O>, Timer> && requires(const _O& o) { o.raw; })
@@ -1029,8 +1323,15 @@ struct Timer : ::ftlc_bridge::ObjCObject {
     void fire() const {}
     template <typename... A> static Timer scheduledTimer(A&&...) { return {}; }
 };
+#endif
 struct RunLoop : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
+    struct Mode : ::ftlc_bridge::NSStringName {
+        using NSStringName::NSStringName;
+        inline static const ::ftlc_bridge::NSStringName common{"kCFRunLoopCommonModes"};
+        inline static const ::ftlc_bridge::NSStringName default_{"kCFRunLoopDefaultMode"};
+        inline static const ::ftlc_bridge::NSStringName tracking{"UITrackingRunLoopMode"};
+    };
     static const RunLoop main;
     static const RunLoop current;
     template <typename... A> void add(A&&...) const {}
@@ -1046,6 +1347,7 @@ struct Thread : ::ftlc_bridge::ObjCObject {
     template <typename _F> explicit Thread(_F&&) : ObjCObject(nullptr) {}
     mutable std::optional<std::string> name{};
     static bool isMainThread() { return true; }
+    static Thread current() { return Thread(nullptr); }
     static ::swiftrt::Array<std::string> callStackSymbols() { return {}; }
     template <typename... A> static void sleep(A&&...) {}
     void start() const {}
@@ -1073,6 +1375,7 @@ inline const ::ftlc_bridge::NSStringName CNContactNoteKey{"note"};
 struct Calendar : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
     static const Calendar current;
+    static const Calendar utc;
     enum class Component { year, month, day, hour, minute, second, nanosecond, weekday };
     template <typename... A> ::swiftrt::Any dateComponents(A&&...) const { return {}; }
     template <typename... A> std::optional<::swiftrt::Date> date(A&&...) const { return std::nullopt; }
@@ -1081,6 +1384,7 @@ struct Calendar : ::ftlc_bridge::ObjCObject {
     bool isDateInToday(const ::swiftrt::Date&) const { return false; }
 };
 inline const Calendar Calendar::current{};
+inline const Calendar Calendar::utc{};
 struct DateComponents : ::ftlc_bridge::ObjCObject { using ObjCObject::ObjCObject; };
 struct DateFormatter : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
@@ -1098,6 +1402,7 @@ struct DateFormatter : ::ftlc_bridge::ObjCObject {
     template <typename... A> std::string string(A&&...) const { return ""; }
     template <typename... A> std::optional<::swiftrt::Date> date(A&&...) const { return std::nullopt; }
 };
+#ifndef __FTLC_CVPIXELBUFFER_HELPERS__
 inline std::size_t CVPixelBufferGetWidth(const void*) { return 0; }
 inline std::size_t CVPixelBufferGetHeight(const void*) { return 0; }
 inline std::size_t CVPixelBufferGetBytesPerRow(const void*) { return 0; }
@@ -1111,6 +1416,7 @@ inline void* CVPixelBufferGetBaseAddressOfPlane(const void*, std::size_t) { retu
 inline std::size_t CVPixelBufferGetBytesPerRowOfPlane(const void*, std::size_t) { return 0; }
 inline std::size_t CVPixelBufferGetWidthOfPlane(const void*, std::size_t) { return 0; }
 inline std::size_t CVPixelBufferGetHeightOfPlane(const void*, std::size_t) { return 0; }
+#endif
 template <typename... _A> inline std::int32_t CVPixelBufferCreate(_A&&...) { return 0; }
 struct ISO8601DateFormatter : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
@@ -1142,6 +1448,9 @@ struct NumberFormatter : ::ftlc_bridge::ObjCObject {
     mutable std::int64_t maximumIntegerDigits = 42;
     mutable std::int64_t minimumIntegerDigits = 0;
     mutable ::swiftrt::Any locale{};
+    mutable std::optional<std::string> decimalSeparator{};
+    mutable std::optional<std::string> groupingSeparator{};
+    mutable std::string currencySymbol{};
     template <typename... A> std::optional<std::string> string(A&&...) const { return std::nullopt; }
     template <typename... A> std::optional<std::string> editingString(A&&...) const { return std::nullopt; }
     template <typename _S> std::optional<_ParsedNumber> number(const _S& s) const {
@@ -1213,9 +1522,22 @@ struct PersonNameComponents { std::optional<std::string> givenName, familyName; 
 struct PersonNameComponentsFormatter : ::ftlc_bridge::ObjCObject { using ObjCObject::ObjCObject; };
 struct UndoManager : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
+    mutable bool groupsByEvent = true;
+    mutable std::int64_t groupingLevel = 0;
+    mutable bool isUndoing = false;
+    mutable bool isRedoing = false;
+    mutable bool isUndoRegistrationEnabled = true;
+    mutable bool canUndo = false;
+    mutable bool canRedo = false;
     UndoManager(const ::ftlc_bridge::ObjCObject& o) : ObjCObject(o.raw) {}
     void removeAllActions() const {}
     template <typename _T> void removeAllActions(const _T&) const {}
+    void beginUndoGrouping() const {}
+    void endUndoGrouping() const {}
+    void undoNestedGroup() const {}
+    void undo() const {}
+    void redo() const {}
+    template <typename... _UA> void registerUndo(const _UA&...) const {}
 };
 struct FileWrapper : ::ftlc_bridge::ObjCObject { using ObjCObject::ObjCObject; };
 struct InputStream : ::ftlc_bridge::ObjCObject {
@@ -1249,6 +1571,7 @@ struct Decimal {
         char* end = nullptr;
         v = s.empty() ? 0.0 : std::strtod(s.c_str(), &end);
     }
+    template <typename _L> Decimal(const std::string& s, const _L&) : Decimal(s) {}
     operator double() const { return v; }
     bool operator==(const Decimal& o) const { return v == o.v; }
     bool operator<(const Decimal& o) const { return v < o.v; }
@@ -1263,6 +1586,7 @@ struct Scanner : ::ftlc_bridge::ObjCObject {
     std::size_t currentIndex = 0;
     Scanner() = default;
     Scanner(std::string s) : string(std::move(s)) {}
+    template <typename _O> requires (std::is_base_of_v<::ftlc_bridge::ObjCObject, std::decay_t<_O>> && !std::is_same_v<std::decay_t<_O>, Scanner>) Scanner(const _O& o) : ObjCObject(o.raw) {}
     bool isAtEnd() const { return currentIndex >= string.size(); }
     template <typename... A> std::optional<std::int64_t> scanInt(A&&...) const { return std::nullopt; }
     template <typename... A> std::optional<std::int32_t> scanInt32(A&&...) const { return std::nullopt; }
@@ -1278,7 +1602,15 @@ struct Scanner : ::ftlc_bridge::ObjCObject {
     template <typename... A> bool scanUnsignedLongLong(A&&...) const { return false; }
 };
 #endif
-struct AttributedString { std::string str{}; };
+struct AttributedString {
+    std::string str{};
+    struct MarkdownParsingOptions {
+        MarkdownParsingOptions() = default;
+        template <typename... _A> MarkdownParsingOptions(const _A&...) {}
+    };
+    AttributedString() = default;
+    template <typename... _A> AttributedString(const _A&...) {}
+};
 struct AttributedSubstring { std::string str{}; };
 struct JSONEncoder : ::swiftrt::JSONEncoder {};
 struct JSONDecoder : ::swiftrt::JSONDecoder {
@@ -1294,9 +1626,9 @@ struct JSONSerialization : ::ftlc_bridge::ObjCObject {
     static bool isValidJSONObject(const ::swiftrt::Any&) { return true; }
 };
 struct URLComponents {
-    std::optional<std::string> scheme{}, user{}, password{}, host{}, path{}, query{}, fragment{}, string{};
+    std::optional<std::string> scheme{}, user{}, password{}, host{}, query{}, fragment{}, string{};
     std::optional<std::string> percentEncodedQuery{}, percentEncodedHost{};
-    std::string percentEncodedPath{};
+    std::string path{}, percentEncodedPath{};
     std::optional<std::int64_t> port{};
     ::swiftrt::Array<::swiftrt::Any> queryItems{};
     std::optional<::swiftrt::URL> url{};
@@ -1369,6 +1701,8 @@ struct URLSessionConfiguration : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
     static const URLSessionConfiguration default_;
     static const URLSessionConfiguration ephemeral;
+    static URLSessionConfiguration background(const std::string&) { return {}; }
+    mutable std::optional<std::string> identifier{};
     mutable double timeoutIntervalForRequest = 60.0;
     mutable double timeoutIntervalForResource = 604800.0;
 };
@@ -1377,6 +1711,7 @@ inline const URLSessionConfiguration URLSessionConfiguration::ephemeral{};
 struct URLSession : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
     static const URLSession shared;
+    URLSessionConfiguration configuration{};
     template <typename... A> URLSession(A&&...) {}
     template <typename... A> URLSessionDataTask dataTask(A&&...) const { return {}; }
     template <typename... A> URLSessionDownloadTask downloadTask(A&&...) const { return {}; }
@@ -1389,6 +1724,11 @@ struct URLSession : ::ftlc_bridge::ObjCObject {
 };
 inline const URLSession URLSession::shared{};
 struct URLCache : ::ftlc_bridge::ObjCObject { using ObjCObject::ObjCObject; };
+struct URLProtocol : ::ftlc_bridge::ObjCObject {
+    using ObjCObject::ObjCObject;
+    template <typename... A> static bool registerClass(A&&...) { return true; }
+    template <typename... A> static void unregisterClass(A&&...) {}
+};
 struct DCAppAttestService : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
     static const DCAppAttestService shared;
@@ -1418,7 +1758,8 @@ struct URLAuthenticationChallenge : ::ftlc_bridge::ObjCObject {
     std::int64_t previousFailureCount = 0;
     ::swiftrt::Any sender{};
 };
-struct CLLocationCoordinate2D { double latitude = 0.0; double longitude = 0.0; };
+using CLLocationCoordinate2D = ::CLLocationCoordinate2D;
+#ifndef FTLC_UT_CLLocation
 struct CLLocation : ::ftlc_bridge::ObjCObject {
     using ObjCObject::ObjCObject;
     CLLocationCoordinate2D coordinate{};
@@ -1429,6 +1770,7 @@ struct CLLocation : ::ftlc_bridge::ObjCObject {
     double course = 0.0;
     ::swiftrt::Date timestamp{};
 };
+#endif
 namespace Darwin {
 using ::sockaddr;
 using ::sockaddr_un;
@@ -1438,7 +1780,22 @@ using ::sockaddr_storage;
 using ::in_addr;
 using ::in6_addr;
 }  // namespace Darwin
-struct DispatchQoS { enum class QoSClass { background, utility, default_, userInitiated, userInteractive, unspecified }; };
+struct DispatchQoS {
+    enum class QoSClass { background, utility, default_, userInitiated, userInteractive, unspecified };
+    QoSClass qosClass = QoSClass::default_;
+    int relativePriority = 0;
+    constexpr DispatchQoS() = default;
+    constexpr DispatchQoS(QoSClass c, int p = 0) : qosClass(c), relativePriority(p) {}
+    static const DispatchQoS background, utility, default_, userInitiated, userInteractive, unspecified;
+};
+inline const DispatchQoS DispatchQoS::background{DispatchQoS::QoSClass::background};
+inline const DispatchQoS DispatchQoS::utility{DispatchQoS::QoSClass::utility};
+inline const DispatchQoS DispatchQoS::default_{DispatchQoS::QoSClass::default_};
+inline const DispatchQoS DispatchQoS::userInitiated{DispatchQoS::QoSClass::userInitiated};
+inline const DispatchQoS DispatchQoS::userInteractive{DispatchQoS::QoSClass::userInteractive};
+inline const DispatchQoS DispatchQoS::unspecified{DispatchQoS::QoSClass::unspecified};
+template <typename T, typename F> inline decltype(auto) withExtendedLifetime(const T&, F&& f) { return f(); }
+template <typename T, typename F> inline decltype(auto) withExtendedLifetime(const T& x, F&& f) requires requires { f(x); } { return f(x); }
 struct DispatchWorkItem { DispatchWorkItem() = default; template <typename Fn> DispatchWorkItem(Fn&&) {} void cancel() const {} void perform() const {} void operator()() const { perform(); } };
 struct DispatchSourceRead;
 struct DispatchSourceWrite;
@@ -1516,17 +1873,20 @@ struct DispatchIO : ::ftlc_bridge::ObjCObject {
 };
 // POSIX spawn C++ overloads for Swift String & Optional bridging
 using ::free;
+inline void free(const void* p) { if (p) ::free(const_cast<void*>(p)); }
 inline void free(const std::optional<char*>& p) { if (p.has_value() && *p) ::free(*p); }
-template <typename _T> inline int posix_spawnattr_init(_T&) { return 0; }
-template <typename _T> inline int posix_spawnattr_destroy(_T&) { return 0; }
-template <typename _T, typename _F> inline int posix_spawnattr_setflags(_T&, _F) { return 0; }
-template <typename _T> inline int posix_spawn_file_actions_init(_T&) { return 0; }
-template <typename _T> inline int posix_spawn_file_actions_destroy(_T&) { return 0; }
-template <typename _T> inline int posix_spawn_file_actions_addopen(_T&, int, const std::string&, int, int) { return 0; }
-template <typename _T> inline int posix_spawn_file_actions_adddup2(_T&, int, int) { return 0; }
-template <typename _T> inline int posix_spawn_file_actions_addclose(_T&, int) { return 0; }
+inline void free(const ::swiftrt::UnsafeMutableRawPointer& p) { if (p.ptr) ::free(p.ptr); }
+template <typename _T> inline int posix_spawnattr_init(_T&&) { return 0; }
+template <typename _T> inline int posix_spawnattr_destroy(_T&&) { return 0; }
+template <typename _T, typename _F> inline int posix_spawnattr_setflags(_T&&, _F) { return 0; }
+template <typename _T> inline int posix_spawn_file_actions_init(_T&&) { return 0; }
+template <typename _T> inline int posix_spawn_file_actions_destroy(_T&&) { return 0; }
+template <typename _T> inline int posix_spawn_file_actions_addopen(_T&&, int, const std::string&, int, int) { return 0; }
+template <typename _T> inline int posix_spawn_file_actions_adddup2(_T&&, int, int) { return 0; }
+template <typename _T> inline int posix_spawn_file_actions_addclose(_T&&, int) { return 0; }
 template <typename _P, typename _FA, typename _AT, typename _AV, typename _EV>
-inline int posix_spawn(_P&, const std::string&, const _FA&, const _AT&, const _AV&, const _EV&) { return -1; }
+inline int posix_spawn(_P&&, const std::string&, const _FA&, const _AT&, const _AV&, const _EV&) { return -1; }
+using ::waitpid;
 inline pid_t waitpid(pid_t pid, std::int32_t& status, int opts) { int st = 0; pid_t r = ::waitpid(pid, &st, opts); status = st; return r; }
 template <typename T = ::swiftrt::Any> struct DispatchSpecificKey {};
 struct DispatchPredicate {
@@ -1565,6 +1925,7 @@ struct OSSignposter {
     template <typename... A> void endInterval(A&&...) const {}
     template <typename... A> void emitEvent(A&&...) const {}
 };
+#ifndef FTLC_UT_Logger
 struct Logger {
     Logger() = default;
     Logger(const std::string&, const std::string&) {}
@@ -1577,6 +1938,13 @@ struct Logger {
     template <typename... A> void critical(A&&...) const {}
     template <typename... A> void trace(A&&...) const {}
     template <typename... A> void log(A&&...) const {}
+};
+#endif
+struct TranslationSession {
+    struct Configuration : ::swiftrt::Any { using ::swiftrt::Any::Any; template <typename... _A> Configuration(_A&&...) {} };
+    struct Response : ::swiftrt::Any { using ::swiftrt::Any::Any; };
+    TranslationSession() = default;
+    template <typename... _A> TranslationSession(_A&&...) {}
 };
 template <typename State = ::swiftrt::Any>
 struct OSAllocatedUnfairLock {
@@ -1776,12 +2144,70 @@ struct EmptyView { EmptyView() = default; };
 #endif
 struct GeometryProxy { CGSize size{}; };
 struct GeometryReader { GeometryReader() = default; template <typename T> GeometryReader(const T&) {} };
+template <typename RootView = ::swiftrt::Any>
+struct UIHostingController : ::ftlc_bridge::ObjCObject {
+    using ObjCObject::ObjCObject;
+    UIHostingController() = default;
+    template <typename... A> UIHostingController(A&&...) {}
+    template <typename _VC> requires (std::is_base_of_v<::ftlc_bridge::ObjCObject, _VC> && !std::is_same_v<_VC, UIHostingController>)
+    operator _VC() const { return _VC(this->raw); }
+};
+template <typename RootView = ::swiftrt::Any>
+struct NSHostingController : ::ftlc_bridge::ObjCObject {
+    using ObjCObject::ObjCObject;
+    NSHostingController() = default;
+    template <typename... A> NSHostingController(A&&...) {}
+};
+template <typename Scalar = float>
+struct MLShapedArray : ::swiftrt::Any {
+    using ::swiftrt::Any::Any;
+    MLShapedArray() = default;
+    template <typename... A> MLShapedArray(A&&...) {}
+};
+template <typename K = ::swiftrt::Any, typename V = ::swiftrt::Any>
+struct DictionaryIndex : ::swiftrt::Any {
+    using ::swiftrt::Any::Any;
+    DictionaryIndex() = default;
+    template <typename... A> DictionaryIndex(A&&...) {}
+};
+struct PresentationIntent : ::swiftrt::Any {
+    using ::swiftrt::Any::Any;
+    struct TableColumn : ::swiftrt::Any { using ::swiftrt::Any::Any; };
+    struct IntentType : ::swiftrt::Any { using ::swiftrt::Any::Any; };
+    PresentationIntent() = default;
+    template <typename... A> PresentationIntent(A&&...) {}
+};
+struct SKError : ::swiftrt::AnyError {
+    using ::swiftrt::AnyError::AnyError;
+    struct Code {
+        std::int64_t rawValue = 0;
+        static constexpr std::int64_t unknown = 0, clientInvalid = 1, paymentCancelled = 2,
+            paymentInvalid = 3, paymentNotAllowed = 4, storeProductNotAvailable = 5,
+            cloudServicePermissionDenied = 6, cloudServiceNetworkConnectionFailed = 7,
+            cloudServiceRevoked = 8, privacyAcknowledgementRequired = 9, unauthorizedRequestData = 10,
+            invalidOfferIdentifier = 11, invalidSignature = 12, missingOfferParams = 13, invalidOfferPrice = 14;
+        constexpr bool operator==(const Code& o) const { return rawValue == o.rawValue; }
+        constexpr bool operator==(std::int64_t v) const { return rawValue == v; }
+    };
+    Code code{};
+    SKError() = default;
+    template <typename... A> SKError(A&&...) {}
+};
+struct AppStore {
+    static void sync() {}
+    template <typename... A> static void showManageSubscriptions(A&&...) {}
+    template <typename... A> static void presentOfferCodeRedeemSheet(A&&...) {}
+};
 struct EdgeInsets { CGFloat top = 0, leading = 0, bottom = 0, trailing = 0; };
 #ifndef FTLC_UT_Alignment
 struct Alignment {};
 #endif
+#ifndef FTLC_UT_HorizontalAlignment
 struct HorizontalAlignment {};
+#endif
+#ifndef FTLC_UT_VerticalAlignment
 struct VerticalAlignment {};
+#endif
 #ifndef FTLC_UT_Axis
 struct Axis { struct Set {}; };
 #endif
@@ -1848,6 +2274,7 @@ struct SymmetricKey {
     }
 };
 struct AES {
+#undef GCM
     struct GCM {
         struct Nonce {
             Nonce() = default;
@@ -1978,9 +2405,18 @@ struct ProxyConfiguration {
     template <typename... A> ProxyConfiguration(A&&...) {}
 };
 inline std::int32_t TISSelectInputSource(const void*) { return 0; }
-struct NWConnection { NWConnection() = default; template <typename... A> NWConnection(A&&...) {} };
+struct NWConnection {
+    NWConnection() = default;
+    template <typename... A> NWConnection(A&&...) {}
+    mutable ::swiftrt::Any stateUpdateHandler{};
+    template <typename... A> void start(A&&...) const {}
+    template <typename... A> void cancel(A&&...) const {}
+    template <typename... A> void send(A&&...) const {}
+    template <typename... A> void receive(A&&...) const {}
+};
 struct NWListener { NWListener() = default; template <typename... A> NWListener(A&&...) {} };
-struct NWParameters { NWParameters() = default; };
+struct NWParameters { NWParameters() = default; template <typename... A> NWParameters(A&&...) {} };
+struct NWProtocolFramer { struct Definition { Definition() = default; template <typename... A> Definition(A&&...) {} }; };
 struct NWPath {};
 struct NWPathMonitor {};
 struct NWInterface {};
@@ -2054,6 +2490,7 @@ inline int sysctlbyname(const char* name, _OldP oldp, _LenP oldlenp, void* newp,
     return r;
 }
 inline int open(const std::string& p, int flags) { return ::open(p.c_str(), flags); }
+inline int open(const char* p, int flags) { return ::open(p, flags); }
 inline std::string NSHomeDirectory() {
     ::ftlc_objc::id s = ::NSHomeDirectory();
     if (!s) return "";
@@ -2073,6 +2510,7 @@ inline std::string NSUserName() {
     return p ? std::string(p) : std::string();
 }
 inline int open(const std::string& p, int flags, mode_t mode) { return ::open(p.c_str(), flags, mode); }
+inline int open(const char* p, int flags, mode_t mode) { return ::open(p, flags, mode); }
 inline int openat(int fd, const std::string& p, int flags) { return ::openat(fd, p.c_str(), flags); }
 inline int openat(int fd, const std::string& p, int flags, mode_t mode) { return ::openat(fd, p.c_str(), flags, mode); }
 inline int faccessat(int fd, const std::string& p, int m, int fl) { return ::faccessat(fd, p.c_str(), m, fl); }
@@ -2284,9 +2722,9 @@ inline const ::ftlc_bridge::NSStringName kSecCodeInfoIdentifier{"identifier"};
 #ifndef kSecCodeInfoFlags
 inline const ::ftlc_bridge::NSStringName kSecCodeInfoFlags{"flags"};
 #endif
-template <typename _F, typename _O> inline std::int32_t SecCodeCopySelf(_F, _O&) { return -1; }
-template <typename _C, typename _F, typename _O> inline std::int32_t SecCodeCopyStaticCode(const _C&, _F, _O&) { return -1; }
-template <typename _C, typename _F, typename _O> inline std::int32_t SecCodeCopySigningInformation(const _C&, _F, _O&) { return -1; }
+template <typename _F, typename _O> inline std::int32_t SecCodeCopySelf(_F, _O&&) { return -1; }
+template <typename _C, typename _F, typename _O> inline std::int32_t SecCodeCopyStaticCode(const _C&, _F, _O&&) { return -1; }
+template <typename _C, typename _F, typename _O> inline std::int32_t SecCodeCopySigningInformation(const _C&, _F, _O&&) { return -1; }
 template <typename _C, typename _F, typename _R> inline std::int32_t SecCodeCheckValidity(const _C&, _F, const _R&) { return -1; }
 template <typename _C, typename _F, typename _R> inline std::int32_t SecStaticCodeCheckValidity(const _C&, _F, const _R&) { return -1; }
 #ifndef kSecGuestAttributeAudit
@@ -2344,6 +2782,7 @@ inline bool operator==(const void* p, std::nullopt_t) { return p == nullptr; }
 inline bool operator!=(const void* p, std::nullopt_t) { return p != nullptr; }
 inline bool operator==(std::nullopt_t, const void* p) { return p == nullptr; }
 inline bool operator!=(std::nullopt_t, const void* p) { return p != nullptr; }
+inline ::ftlc_objc::SEL NSSelectorFromString(const ::swiftrt::Any&) { return nullptr; }
 using ::operator==;
 using ::operator!=;
 using ::operator<;
@@ -2459,7 +2898,9 @@ template <typename... A> inline void CFRunLoopPerformBlock(A&&...) {}
 template <typename... A> inline void CFRunLoopWakeUp(A&&...) {}
 extern "C" {
 int backtrace(void**, int);
+template <typename _T> requires (!__is_same(_T, void*)) inline int backtrace(_T* p, int n) { return ::backtrace(reinterpret_cast<void**>(p), n); }
 char** backtrace_symbols(void* const*, int);
+template <typename _T> requires (!__is_same(_T, void*) && !__is_same(_T, void* const)) inline char** backtrace_symbols(_T* p, int n) { return ::backtrace_symbols(reinterpret_cast<void* const*>(p), n); }
 }
 inline int timingsafe_bcmp(const void* a, const void* b, std::size_t n) {
     if (!a || !b) return (a == b) ? 0 : 1;
@@ -2490,8 +2931,33 @@ struct CMSampleTimingInfo {
     CMTime decodeTimeStamp{};
     CMSampleTimingInfo() = default;
     CMSampleTimingInfo(CMTime d, CMTime p, CMTime dt) : duration(d), presentationTimeStamp(p), decodeTimeStamp(dt) {}
+    static const CMSampleTimingInfo invalid;
+};
+inline const CMSampleTimingInfo CMSampleTimingInfo::invalid{};
+struct ASCredentialUpdater : ::ftlc_bridge::ObjCObject {
+    using ObjCObject::ObjCObject;
+    template <typename... _A> ASCredentialUpdater(const _A&...) : ObjCObject(nullptr) {}
+    template <typename... _A> void reportUnknownPublicKeyCredential(const _A&...) const {}
+    template <typename... _A> void reportAllAcceptedPublicKeyCredentials(const _A&...) const {}
+    template <typename... _A> void reportUpdatedUserDetails(const _A&...) const {}
+};
+struct WKError : ::swiftrt::AnyError {
+    enum Code : std::int64_t { unknown = 1, webContentProcessTerminated = 2, webViewInvalidated = 3, javaScriptExceptionOccurred = 4, javaScriptResultTypeIsUnsupported = 5, contentRuleListStoreCompileFailed = 6, contentRuleListStoreLookUpFailed = 7, contentRuleListStoreRemoveFailed = 8, contentRuleListStoreVersionMismatch = 9, attributedStringContentFailedToLoad = 10, attributedStringContentLoadTimedOut = 11 };
+    Code code = unknown;
+    WKError() = default;
+    WKError(const ::swiftrt::Any&) {}
 };
 inline const ::ftlc_bridge::NSStringName kCMSampleAttachmentKey_DisplayImmediately{"DisplayImmediately"};
+#ifndef kSecUseAuthenticationContext
+inline const ::ftlc_bridge::NSStringName kSecUseAuthenticationContext{"u_AuthCtx"};
+#endif
+#ifndef kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
+inline const ::ftlc_bridge::NSStringName kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly{"akpu"};
+#endif
+#ifndef kSecAttrAccessControl
+inline const ::ftlc_bridge::NSStringName kSecAttrAccessControl{"accc"};
+#endif
+template <typename _T, typename _F> inline decltype(auto) withTransaction(const _T&, _F&& f) { return f(); }
 template <typename... A> inline std::int32_t CMBlockBufferCopyDataBytes(A&&...) { return 0; }
 template <typename... A> inline std::int32_t CMBlockBufferReplaceDataBytes(A&&...) { return 0; }
 template <typename... A> inline std::int32_t CMVideoFormatDescriptionCreateFromHEVCParameterSets(A&&...) { return 0; }
@@ -2552,3 +3018,60 @@ template <typename... A> inline void* CFAttributedStringCreate(A&&...) { return 
 template <typename... A> inline std::int32_t IOObjectRelease(A&&...) { return 0; }
 template <typename... A> inline void* IORegistryEntryCreateCFProperty(A&&...) { return nullptr; }
 template <typename... A> inline void CTFontManagerRegisterFontDescriptors(A&&...) {}
+#ifndef UNNotificationDefaultActionIdentifier
+inline const std::string UNNotificationDefaultActionIdentifier{"com.apple.UNNotificationDefaultActionIdentifier"};
+#endif
+#ifndef UNNotificationDismissActionIdentifier
+inline const std::string UNNotificationDismissActionIdentifier{"com.apple.UNNotificationDismissActionIdentifier"};
+#endif
+#ifndef CSSearchableItemActionType
+inline const std::string CSSearchableItemActionType{"com.apple.corespotlightitem"};
+#endif
+#ifndef CSSearchableItemActivityIdentifier
+inline const std::string CSSearchableItemActivityIdentifier{"kCSSearchableItemActivityIdentifier"};
+#endif
+#ifndef CNContactSocialProfilesKey
+inline const ::ftlc_bridge::NSStringName CNContactSocialProfilesKey{"socialProfiles"};
+inline const ::ftlc_bridge::NSStringName CNContactInstantMessageAddressesKey{"instantMessageAddresses"};
+inline const ::ftlc_bridge::NSStringName CNContactRelationsKey{"contactRelations"};
+inline const ::ftlc_bridge::NSStringName CNContactImageDataKey{"imageData"};
+inline const ::ftlc_bridge::NSStringName CNContactThumbnailImageDataKey{"thumbnailImageData"};
+inline const ::ftlc_bridge::NSStringName CNContactImageDataAvailableKey{"imageDataAvailable"};
+#endif
+#ifndef FTLC_UT_UIAccessibility
+struct WidgetCenter {
+    static WidgetCenter shared() { return {}; }
+    template <typename... _A> void reloadAllTimelines(const _A&...) const {}
+    template <typename... _A> void reloadTimelines(const _A&...) const {}
+    template <typename... _A> void getCurrentConfigurations(const _A&...) const {}
+};
+struct UIAccessibility {
+    struct Notification {
+        std::uint32_t rawValue = 0;
+        constexpr Notification(std::uint32_t v = 0) : rawValue(v) {}
+        inline static constexpr std::uint32_t screenChanged = 1000, layoutChanged = 1001, announcement = 1008, pageScrolled = 1009, pauseAssistiveTechnology = 1010, resumeAssistiveTechnology = 1011;
+    };
+    inline static bool isVoiceOverRunning = false;
+    inline static bool isReduceMotionEnabled = false;
+    inline static bool isReduceTransparencyEnabled = false;
+    inline static bool isBoldTextEnabled = false;
+    inline static bool isAssistiveTouchRunning = false;
+    inline static const std::string reduceTransparencyStatusDidChangeNotification = "UIAccessibilityReduceTransparencyStatusDidChange";
+    inline static const ::ftlc_bridge::NSStringName reduceMotionStatusDidChangeNotification{"UIAccessibilityReduceMotionStatusDidChangeNotification"};
+    inline static const ::ftlc_bridge::NSStringName voiceOverStatusDidChangeNotification{"UIAccessibilityVoiceOverStatusDidChangeNotification"};
+    inline static const ::ftlc_bridge::NSStringName darkerSystemColorsStatusDidChangeNotification{"UIAccessibilityDarkerSystemColorsStatusDidChangeNotification"};
+    inline static const ::ftlc_bridge::NSStringName elementFocusedNotification{"UIAccessibilityElementFocusedNotification"};
+    inline static const ::ftlc_bridge::NSStringName focusedElementUserInfoKey{"UIAccessibilityFocusedElementKey"};
+    inline static bool isSwitchControlRunning = false;
+    inline static bool isDarkerSystemColorsEnabled = false;
+    inline static bool isSpeakSelectionEnabled = false;
+    inline static bool isSpeakScreenEnabled = false;
+    inline static bool isInvertColorsEnabled = false;
+    inline static bool isClosedCaptioningEnabled = false;
+    inline static bool isGuidedAccessEnabled = false;
+    template <typename... A> static CGRect convertToScreenCoordinates(CGRect r, A&&...) { return r; }
+    template <typename... A> static void post(A&&...) {}
+    inline static bool prefersCrossFadeTransitions = false;
+    template <typename... _A> static void post(const _A&...) {}
+};
+#endif

@@ -13,6 +13,24 @@
 #include <cstring>
 #include <functional>
 #include <sys/mount.h>
+#include <Availability.h>
+#include <os/lock.h>
+#include <libkern/OSAtomic.h>
+#ifndef FOUNDATION_EXPORT
+#define FOUNDATION_EXPORT extern
+#endif
+#ifndef FOUNDATION_EXTERN
+#define FOUNDATION_EXTERN extern
+#endif
+#ifndef UIKIT_EXTERN
+#define UIKIT_EXTERN extern
+#endif
+#ifndef NS_ROOT_CLASS
+#define NS_ROOT_CLASS
+#endif
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 
 // Core macOS Cocoa / AppKit / QuartzCore / Metal / Carbon C types & inline geometry helpers.
 // Framework symbols resolve lazily via RTLD_DEFAULT (zero dead binary slots, zero header-padding cap).
@@ -35,6 +53,71 @@ using UInt32 = std::uint32_t;
 using UInt64 = std::uint64_t;
 using Float32 = float;
 using Float64 = double;
+using CGImagePropertyOrientation = std::uint32_t;
+using CGPathFillRule = std::int64_t;
+using PHImageRequestID = std::int32_t;
+using UIAccessibilityTraits = std::uint64_t;
+using UIRectEdge = NSUInteger;
+using UIRectCorner = NSUInteger;
+using UITextDirection = NSInteger;
+using UITextLayoutDirection = NSInteger;
+using UITextStorageDirection = NSInteger;
+using UITextGranularity = NSInteger;
+using UIBackgroundTaskIdentifier = NSUInteger;
+using compression_algorithm = int;
+using compression_status = int;
+using compression_stream_operation = int;
+using compression_stream_flags = int;
+struct vImage_ARGBToYpCbCr { std::uint8_t opaque[128]{}; };
+struct vImage_YpCbCrToARGB { std::uint8_t opaque[128]{}; };
+struct compression_stream {
+    std::uint8_t* dst_ptr = nullptr;
+    std::size_t dst_size = 0;
+    const std::uint8_t* src_ptr = nullptr;
+    std::size_t src_size = 0;
+    void* state = nullptr;
+};
+struct task_vm_info_data_t {
+    std::uint64_t virtual_size = 0;
+    std::int32_t region_count = 0;
+    std::int32_t page_size = 0;
+    std::uint64_t resident_size = 0;
+    std::uint64_t resident_size_peak = 0;
+    std::uint64_t phys_footprint = 0;
+    std::uint64_t internal = 0;
+    std::uint64_t compressed = 0;
+};
+inline constexpr std::uint32_t TASK_VM_INFO = 22;
+inline constexpr std::uint32_t TASK_VM_INFO_COUNT = sizeof(task_vm_info_data_t) / sizeof(std::uint32_t);
+using CFRunLoopObserverRef = void*;
+using CFRunLoopObserver = CFRunLoopObserverRef;
+using __darwin_ino64_t = std::uint64_t;
+using vImagePixelCount = unsigned long;
+using vImage_Error = long;
+using vImage_Flags = std::uint32_t;
+using Pixel_8 = std::uint8_t;
+using Pixel_8888 = std::uint8_t[4];
+struct vImage_Buffer {
+    void* data = nullptr;
+    vImagePixelCount height = 0;
+    vImagePixelCount width = 0;
+    std::size_t rowBytes = 0;
+};
+using CLLocationDegrees = double;
+using CLLocationAccuracy = double;
+using CLLocationSpeed = double;
+using CLLocationSpeedAccuracy = double;
+using CLLocationDirection = double;
+using CLLocationDirectionAccuracy = double;
+using CLLocationDistance = double;
+struct CLLocationCoordinate2D {
+    CLLocationDegrees latitude = 0;
+    CLLocationDegrees longitude = 0;
+    constexpr bool operator==(const CLLocationCoordinate2D& o) const { return latitude == o.latitude && longitude == o.longitude; }
+    constexpr bool operator!=(const CLLocationCoordinate2D& o) const { return !(*this == o); }
+};
+inline CLLocationCoordinate2D CLLocationCoordinate2DMake(CLLocationDegrees lat, CLLocationDegrees lon) { return CLLocationCoordinate2D{lat, lon}; }
+inline bool CLLocationCoordinate2DIsValid(CLLocationCoordinate2D c) { return c.latitude >= -90.0 && c.latitude <= 90.0 && c.longitude >= -180.0 && c.longitude <= 180.0; }
 using OSStatus = std::int32_t;
 using OSErr = std::int16_t;
 using OSType = std::uint32_t;
@@ -42,6 +125,334 @@ using FourCharCode = std::uint32_t;
 using NSTimeInterval = double;
 using CFTimeInterval = double;
 using CFAbsoluteTime = double;
+constexpr double kCFAbsoluteTimeIntervalSince1970 = 978307200.0;
+constexpr double kCFAbsoluteTimeIntervalSince1904 = 3061152000.0;
+#ifdef __cplusplus
+#ifndef YES
+inline constexpr signed char YES = 1;
+#endif
+#ifndef NO
+inline constexpr signed char NO = 0;
+#endif
+inline unsigned short NSSwapShort(unsigned short inv) { return __builtin_bswap16(inv); }
+inline unsigned int NSSwapInt(unsigned int inv) { return __builtin_bswap32(inv); }
+inline unsigned long NSSwapLong(unsigned long inv) { return sizeof(unsigned long) == 8 ? static_cast<unsigned long>(__builtin_bswap64(inv)) : static_cast<unsigned long>(__builtin_bswap32(static_cast<unsigned int>(inv))); }
+inline unsigned long long NSSwapLongLong(unsigned long long inv) { return __builtin_bswap64(inv); }
+inline unsigned short NSSwapBigShortToHost(unsigned short x) { return NSSwapShort(x); }
+inline unsigned int NSSwapBigIntToHost(unsigned int x) { return NSSwapInt(x); }
+inline unsigned long NSSwapBigLongToHost(unsigned long x) { return NSSwapLong(x); }
+inline unsigned long long NSSwapBigLongLongToHost(unsigned long long x) { return NSSwapLongLong(x); }
+inline unsigned short NSSwapHostShortToBig(unsigned short x) { return NSSwapShort(x); }
+inline unsigned int NSSwapHostIntToBig(unsigned int x) { return NSSwapInt(x); }
+inline unsigned long NSSwapHostLongToBig(unsigned long x) { return NSSwapLong(x); }
+inline unsigned long long NSSwapHostLongLongToBig(unsigned long long x) { return NSSwapLongLong(x); }
+inline unsigned short NSSwapLittleShortToHost(unsigned short x) { return x; }
+inline unsigned int NSSwapLittleIntToHost(unsigned int x) { return x; }
+inline unsigned long NSSwapLittleLongToHost(unsigned long x) { return x; }
+inline unsigned long long NSSwapLittleLongLongToHost(unsigned long long x) { return x; }
+inline unsigned short NSSwapHostShortToLittle(unsigned short x) { return x; }
+inline unsigned int NSSwapHostIntToLittle(unsigned int x) { return x; }
+inline unsigned long NSSwapHostLongToLittle(unsigned long x) { return x; }
+inline unsigned long long NSSwapHostLongLongToLittle(unsigned long long x) { return x; }
+using GLenum = unsigned int;
+using GLboolean = unsigned char;
+using GLbitfield = unsigned int;
+using GLbyte = signed char;
+using GLshort = short;
+using GLint = int;
+using GLsizei = int;
+using GLubyte = unsigned char;
+using GLushort = unsigned short;
+using GLuint = unsigned int;
+using GLfloat = float;
+using GLclampf = float;
+using GLfixed = int;
+using GLchar = char;
+using GLintptr = long;
+using GLsizeiptr = long;
+using CVBufferRef = void*;
+using CVImageBufferRef = void*;
+using CVPixelBufferRef = void*;
+using CVPixelBufferPoolRef = void*;
+using CVMetalTextureRef = void*;
+using CVMetalTextureCacheRef = void*;
+using CMSampleBufferRef = void*;
+inline constexpr std::uint32_t kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment = 1u << 0;
+inline std::size_t CMSampleBufferGetTotalSampleSize(CMSampleBufferRef) { return 0; }
+template <typename... _CMArgs>
+inline std::int32_t CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(_CMArgs&&...) { return 0; }
+using CMFormatDescriptionRef = void*;
+using CMFormatDescription = CMFormatDescriptionRef;
+using CMVideoFormatDescriptionRef = void*;
+using CMVideoFormatDescription = CMVideoFormatDescriptionRef;
+using CMAudioFormatDescriptionRef = void*;
+using CMAudioFormatDescription = CMAudioFormatDescriptionRef;
+using CMBlockBufferRef = void*;
+using CMClockRef = void*;
+using CMClock = CMClockRef;
+using CMTimebaseRef = void*;
+using CMTimebase = CMTimebaseRef;
+using CMVideoCodecType = std::uint32_t;
+struct CMVideoDimensions {
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+};
+using CMTimeValue = std::int64_t;
+using CMTimeScale = std::int32_t;
+using CMTimeEpoch = std::int64_t;
+struct CMTime {
+    CMTimeValue value = 0;
+    CMTimeScale timescale = 0;
+    std::uint32_t flags = 0;
+    CMTimeEpoch epoch = 0;
+    constexpr CMTime() = default;
+    constexpr CMTime(CMTimeValue v, CMTimeScale ts, std::uint32_t fl = 1, CMTimeEpoch ep = 0) : value(v), timescale(ts), flags(fl), epoch(ep) {}
+    template <typename _SwA> requires requires { typename std::decay_t<_SwA>::_is_swiftrt_any; } CMTime(const _SwA&) {}
+    static const CMTime zero;
+    static const CMTime invalid;
+    static const CMTime indefinite;
+    static const CMTime positiveInfinity;
+    static const CMTime negativeInfinity;
+    constexpr bool operator==(const CMTime& o) const { return value == o.value && timescale == o.timescale && flags == o.flags && epoch == o.epoch; }
+    constexpr bool operator!=(const CMTime& o) const { return !(*this == o); }
+};
+inline const CMTime CMTime::zero{0, 1, 1, 0};
+inline const CMTime CMTime::invalid{0, 0, 0, 0};
+inline const CMTime CMTime::indefinite{0, 0, 17, 0};
+inline const CMTime CMTime::positiveInfinity{0, 0, 5, 0};
+inline const CMTime CMTime::negativeInfinity{0, 0, 9, 0};
+struct CMTimeRange {
+    CMTime start{};
+    CMTime duration{};
+    constexpr CMTimeRange() = default;
+    constexpr CMTimeRange(CMTime s, CMTime d) : start(s), duration(d) {}
+    template <typename _A, typename _B> CMTimeRange(const _A&, const _B&) {}
+};
+inline constexpr CMTime kCMTimeZero{0, 1, 1, 0};
+inline constexpr CMTime kCMTimeInvalid{0, 0, 0, 0};
+inline constexpr CMTime kCMTimeIndefinite{0, 0, 17, 0};
+inline constexpr CMTime kCMTimePositiveInfinity{0, 0, 5, 0};
+inline constexpr CMTime kCMTimeNegativeInfinity{0, 0, 9, 0};
+inline CMTime CMTimeMake(CMTimeValue value, CMTimeScale timescale) { return CMTime{value, timescale, 1, 0}; }
+inline CMTime CMTimeMakeWithSeconds(double seconds, CMTimeScale preferredTimescale) { return CMTime{static_cast<CMTimeValue>(seconds * preferredTimescale), preferredTimescale, 1, 0}; }
+inline double CMTimeGetSeconds(CMTime t) { return t.timescale ? static_cast<double>(t.value) / static_cast<double>(t.timescale) : 0.0; }
+using AudioFormatID = std::uint32_t;
+using AudioFormatFlags = std::uint32_t;
+inline constexpr AudioFormatID kAudioFormatLinearPCM = 0x6c70636d;
+inline constexpr AudioFormatID kAudioFormatMPEG4AAC = 0x61616320;
+inline constexpr AudioFormatID kAudioFormatOpus = 0x6f707573;
+extern "C" unsigned int mach_task_self_;
+using AudioComponent = void*;
+using AudioComponentInstance = void*;
+using AudioUnit = AudioComponentInstance;
+using AudioQueueRef = void*;
+using AudioQueueBufferRef = void*;
+using AudioConverterRef = void*;
+using AudioFileID = void*;
+using ExtAudioFileRef = void*;
+using nw_error_t = void*;
+using nw_connection_t = void*;
+using nw_listener_t = void*;
+using nw_parameters_t = void*;
+using nw_endpoint_t = void*;
+using nw_path_t = void*;
+using nw_path_monitor_t = void*;
+using nw_protocol_options_t = void*;
+using nw_protocol_stack_t = void*;
+using nw_interface_t = void*;
+using nw_connection_state_t = int;
+using nw_listener_state_t = int;
+using nw_path_status_t = int;
+using nw_endpoint_type_t = int;
+using nw_interface_type_t = int;
+using nw_error_domain_t = int;
+using nw_content_context_t = void*;
+using nw_protocol_metadata_t = void*;
+using nw_protocol_definition_t = void*;
+using nw_framer_t = void*;
+using nw_framer_message_t = void*;
+#if __has_include(<simd/vector_types.h>)
+#include <simd/vector_types.h>
+#endif
+#ifndef __FTLC_SIMD_TYPES_DEFINED__
+#define __FTLC_SIMD_TYPES_DEFINED__ 1
+using simd_float1 = float;
+using simd_double1 = double;
+using simd_int1 = std::int32_t;
+using simd_uint1 = std::uint32_t;
+struct simd_float2 {
+    float x = 0, y = 0;
+    float& operator[](std::size_t i) { return (&x)[i]; }
+    float operator[](std::size_t i) const { return (&x)[i]; }
+    simd_float2 operator+(const simd_float2& o) const { return {x + o.x, y + o.y}; }
+    simd_float2 operator-(const simd_float2& o) const { return {x - o.x, y - o.y}; }
+    simd_float2 operator*(const simd_float2& o) const { return {x * o.x, y * o.y}; }
+    simd_float2 operator/(const simd_float2& o) const { return {x / o.x, y / o.y}; }
+    simd_float2 operator-() const { return {-x, -y}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float2 operator*(S s) const { return {x * static_cast<float>(s), y * static_cast<float>(s)}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float2 operator/(S s) const { return {x / static_cast<float>(s), y / static_cast<float>(s)}; }
+    simd_float2& operator+=(const simd_float2& o) { x += o.x; y += o.y; return *this; }
+    simd_float2& operator-=(const simd_float2& o) { x -= o.x; y -= o.y; return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float2& operator*=(S s) { x *= static_cast<float>(s); y *= static_cast<float>(s); return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float2& operator/=(S s) { x /= static_cast<float>(s); y /= static_cast<float>(s); return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> friend simd_float2 operator*(S s, const simd_float2& a) { return {static_cast<float>(s) * a.x, static_cast<float>(s) * a.y}; }
+};
+struct simd_float3 {
+    float x = 0, y = 0, z = 0;
+    float& operator[](std::size_t i) { return (&x)[i]; }
+    float operator[](std::size_t i) const { return (&x)[i]; }
+    simd_float3 operator+(const simd_float3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+    simd_float3 operator-(const simd_float3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+    simd_float3 operator*(const simd_float3& o) const { return {x * o.x, y * o.y, z * o.z}; }
+    simd_float3 operator/(const simd_float3& o) const { return {x / o.x, y / o.y, z / o.z}; }
+    simd_float3 operator-() const { return {-x, -y, -z}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float3 operator*(S s) const { return {x * static_cast<float>(s), y * static_cast<float>(s), z * static_cast<float>(s)}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float3 operator/(S s) const { return {x / static_cast<float>(s), y / static_cast<float>(s), z / static_cast<float>(s)}; }
+    simd_float3& operator+=(const simd_float3& o) { x += o.x; y += o.y; z += o.z; return *this; }
+    simd_float3& operator-=(const simd_float3& o) { x -= o.x; y -= o.y; z -= o.z; return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float3& operator*=(S s) { x *= static_cast<float>(s); y *= static_cast<float>(s); z *= static_cast<float>(s); return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> friend simd_float3 operator*(S s, const simd_float3& a) { return {static_cast<float>(s) * a.x, static_cast<float>(s) * a.y, static_cast<float>(s) * a.z}; }
+};
+struct simd_float4 {
+    float x = 0, y = 0, z = 0, w = 0;
+    float& operator[](std::size_t i) { return (&x)[i]; }
+    float operator[](std::size_t i) const { return (&x)[i]; }
+    simd_float4 operator+(const simd_float4& o) const { return {x + o.x, y + o.y, z + o.z, w + o.w}; }
+    simd_float4 operator-(const simd_float4& o) const { return {x - o.x, y - o.y, z - o.z, w - o.w}; }
+    simd_float4 operator*(const simd_float4& o) const { return {x * o.x, y * o.y, z * o.z, w * o.w}; }
+    simd_float4 operator/(const simd_float4& o) const { return {x / o.x, y / o.y, z / o.z, w / o.w}; }
+    simd_float4 operator-() const { return {-x, -y, -z, -w}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float4 operator*(S s) const { return {x * static_cast<float>(s), y * static_cast<float>(s), z * static_cast<float>(s), w * static_cast<float>(s)}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float4 operator/(S s) const { return {x / static_cast<float>(s), y / static_cast<float>(s), z / static_cast<float>(s), w / static_cast<float>(s)}; }
+    simd_float4& operator+=(const simd_float4& o) { x += o.x; y += o.y; z += o.z; w += o.w; return *this; }
+    simd_float4& operator-=(const simd_float4& o) { x -= o.x; y -= o.y; z -= o.z; w -= o.w; return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_float4& operator*=(S s) { x *= static_cast<float>(s); y *= static_cast<float>(s); z *= static_cast<float>(s); w *= static_cast<float>(s); return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> friend simd_float4 operator*(S s, const simd_float4& a) { return {static_cast<float>(s) * a.x, static_cast<float>(s) * a.y, static_cast<float>(s) * a.z, static_cast<float>(s) * a.w}; }
+};
+struct simd_double2 {
+    double x = 0, y = 0;
+    double& operator[](std::size_t i) { return (&x)[i]; }
+    double operator[](std::size_t i) const { return (&x)[i]; }
+    simd_double2 operator+(const simd_double2& o) const { return {x + o.x, y + o.y}; }
+    simd_double2 operator-(const simd_double2& o) const { return {x - o.x, y - o.y}; }
+    simd_double2 operator*(const simd_double2& o) const { return {x * o.x, y * o.y}; }
+    simd_double2 operator/(const simd_double2& o) const { return {x / o.x, y / o.y}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double2 operator*(S s) const { return {x * static_cast<double>(s), y * static_cast<double>(s)}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double2 operator/(S s) const { return {x / static_cast<double>(s), y / static_cast<double>(s)}; }
+    simd_double2& operator+=(const simd_double2& o) { x += o.x; y += o.y; return *this; }
+    simd_double2& operator-=(const simd_double2& o) { x -= o.x; y -= o.y; return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double2& operator*=(S s) { x *= static_cast<double>(s); y *= static_cast<double>(s); return *this; }
+};
+struct simd_double3 {
+    double x = 0, y = 0, z = 0;
+    double& operator[](std::size_t i) { return (&x)[i]; }
+    double operator[](std::size_t i) const { return (&x)[i]; }
+    simd_double3 operator+(const simd_double3& o) const { return {x + o.x, y + o.y, z + o.z}; }
+    simd_double3 operator-(const simd_double3& o) const { return {x - o.x, y - o.y, z - o.z}; }
+    simd_double3 operator*(const simd_double3& o) const { return {x * o.x, y * o.y, z * o.z}; }
+    simd_double3 operator/(const simd_double3& o) const { return {x / o.x, y / o.y, z / o.z}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double3 operator*(S s) const { return {x * static_cast<double>(s), y * static_cast<double>(s), z * static_cast<double>(s)}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double3 operator/(S s) const { return {x / static_cast<double>(s), y / static_cast<double>(s), z / static_cast<double>(s)}; }
+    simd_double3& operator+=(const simd_double3& o) { x += o.x; y += o.y; z += o.z; return *this; }
+    simd_double3& operator-=(const simd_double3& o) { x -= o.x; y -= o.y; z -= o.z; return *this; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double3& operator*=(S s) { x *= static_cast<double>(s); y *= static_cast<double>(s); z *= static_cast<double>(s); return *this; }
+};
+struct simd_double4 {
+    double x = 0, y = 0, z = 0, w = 0;
+    double& operator[](std::size_t i) { return (&x)[i]; }
+    double operator[](std::size_t i) const { return (&x)[i]; }
+    simd_double4 operator+(const simd_double4& o) const { return {x + o.x, y + o.y, z + o.z, w + o.w}; }
+    simd_double4 operator-(const simd_double4& o) const { return {x - o.x, y - o.y, z - o.z, w - o.w}; }
+    simd_double4 operator*(const simd_double4& o) const { return {x * o.x, y * o.y, z * o.z, w * o.w}; }
+    simd_double4 operator/(const simd_double4& o) const { return {x / o.x, y / o.y, z / o.z, w / o.w}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double4 operator*(S s) const { return {x * static_cast<double>(s), y * static_cast<double>(s), z * static_cast<double>(s), w * static_cast<double>(s)}; }
+    template <typename S> requires std::is_arithmetic_v<S> simd_double4 operator/(S s) const { return {x / static_cast<double>(s), y / static_cast<double>(s), z / static_cast<double>(s), w / static_cast<double>(s)}; }
+};
+struct simd_uint2 { std::uint32_t x = 0, y = 0; std::uint32_t& operator[](std::size_t i) { return (&x)[i]; } std::uint32_t operator[](std::size_t i) const { return (&x)[i]; } };
+struct simd_uint3 { std::uint32_t x = 0, y = 0, z = 0; };
+struct simd_uint4 { std::uint32_t x = 0, y = 0, z = 0, w = 0; };
+using vector_uint2 = simd_uint2;
+using vector_uint3 = simd_uint3;
+using vector_uint4 = simd_uint4;
+inline simd_float2 simd_make_float2(float x, float y) { return {x, y}; }
+inline simd_float3 simd_make_float3(float x, float y, float z) { return {x, y, z}; }
+inline simd_float4 simd_make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
+inline simd_float4 simd_mix(simd_float4 a, simd_float4 b, simd_float4 t) { return {a.x + (b.x - a.x) * t.x, a.y + (b.y - a.y) * t.y, a.z + (b.z - a.z) * t.z, a.w + (b.w - a.w) * t.w}; }
+template <typename _S> inline bool simd_equal(const _S& a, const _S& b) { return std::memcmp(&a, &b, sizeof(_S)) == 0; }
+struct simd_float2x2 { simd_float2 columns[2]{}; simd_float2& operator[](std::size_t i) { return columns[i]; } const simd_float2& operator[](std::size_t i) const { return columns[i]; } float& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } float operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+struct simd_float3x3 { simd_float3 columns[3]{}; simd_float3& operator[](std::size_t i) { return columns[i]; } const simd_float3& operator[](std::size_t i) const { return columns[i]; } float& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } float operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+struct simd_float4x4 { simd_float4 columns[4]{}; simd_float4x4() = default; template <typename _C0, typename _C1, typename _C2, typename _C3> simd_float4x4(const std::tuple<_C0, _C1, _C2, _C3>&) {} template <typename _A0, typename... _As> requires (sizeof...(_As) > 0 || (!std::is_same_v<std::decay_t<_A0>, simd_float4x4> && !requires(const _A0& _x) { _x._any_tag; })) simd_float4x4(const _A0&, const _As&...) {} simd_float4& operator[](std::size_t i) { return columns[i]; } const simd_float4& operator[](std::size_t i) const { return columns[i]; } float& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } float operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+#endif
+struct simd_double2x2 { simd_double2 columns[2]{}; simd_double2& operator[](std::size_t i) { return columns[i]; } const simd_double2& operator[](std::size_t i) const { return columns[i]; } double& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } double operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+struct simd_double3x3 { simd_double3 columns[3]{}; simd_double3x3() = default; template <typename _A> simd_double3x3(const _A&) {} simd_double3& operator[](std::size_t i) { return columns[i]; } const simd_double3& operator[](std::size_t i) const { return columns[i]; } double& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } double operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } friend simd_double3x3 operator*(const simd_double3x3& a, const simd_double3x3&) { return a; } friend simd_double3 operator*(const simd_double3x3&, const simd_double3& v) { return v; } };
+struct simd_double4x4 { simd_double4 columns[4]{}; simd_double4& operator[](std::size_t i) { return columns[i]; } const simd_double4& operator[](std::size_t i) const { return columns[i]; } double& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } double operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+struct simd_quatf { simd_float4 vector{}; simd_quatf() = default; template <typename _A0, typename... _As> requires (sizeof...(_As) > 0 || (!std::is_same_v<std::decay_t<_A0>, simd_quatf> && !requires(const _A0& _x) { _x._any_tag; })) explicit simd_quatf(const _A0&, const _As&...) {} friend simd_quatf operator*(const simd_quatf& a, const simd_quatf&) { return a; } };
+struct simd_quatd { simd_double4 vector{}; simd_quatd() = default; template <typename _A0, typename... _As> requires (sizeof...(_As) > 0 || (!std::is_same_v<std::decay_t<_A0>, simd_quatd> && !requires(const _A0& _x) { _x._any_tag; })) explicit simd_quatd(const _A0&, const _As&...) {} simd_quatd conjugate() const { return *this; } friend simd_quatd operator*(const simd_quatd& a, const simd_quatd&) { return a; } };
+using matrix_float2x2 = simd_float2x2;
+using matrix_float3x3 = simd_float3x3;
+using matrix_float4x4 = simd_float4x4;
+using matrix_double2x2 = simd_double2x2;
+using matrix_double3x3 = simd_double3x3;
+using matrix_double4x4 = simd_double4x4;
+using vector_float2 = simd_float2;
+using vector_float3 = simd_float3;
+using vector_float4 = simd_float4;
+using vector_double2 = simd_double2;
+using vector_double3 = simd_double3;
+using vector_double4 = simd_double4;
+struct AudioStreamBasicDescription {
+    Float64 mSampleRate = 0;
+    AudioFormatID mFormatID = 0;
+    AudioFormatFlags mFormatFlags = 0;
+    std::uint32_t mBytesPerPacket = 0;
+    std::uint32_t mFramesPerPacket = 0;
+    std::uint32_t mBytesPerFrame = 0;
+    std::uint32_t mChannelsPerFrame = 0;
+    std::uint32_t mBitsPerChannel = 0;
+    std::uint32_t mReserved = 0;
+};
+struct SMPTETime {
+    std::int16_t mSubframes = 0;
+    std::int16_t mSubframeDivisor = 0;
+    std::uint32_t mCounter = 0;
+    std::uint32_t mType = 0;
+    std::uint32_t mFlags = 0;
+    std::int16_t mHours = 0;
+    std::int16_t mMinutes = 0;
+    std::int16_t mSeconds = 0;
+    std::int16_t mFrames = 0;
+};
+struct AudioTimeStamp {
+    Float64 mSampleTime = 0;
+    std::uint64_t mHostTime = 0;
+    Float64 mRateScalar = 0;
+    std::uint64_t mWordClockTime = 0;
+    SMPTETime mSMPTETime{};
+    std::uint32_t mFlags = 0;
+    std::uint32_t mReserved = 0;
+};
+struct AudioStreamPacketDescription {
+    std::int64_t mStartOffset = 0;
+    std::uint32_t mVariableFramesInPacket = 0;
+    std::uint32_t mDataByteSize = 0;
+};
+struct AudioBuffer {
+    std::uint32_t mNumberChannels = 0;
+    std::uint32_t mDataByteSize = 0;
+    void* mData = nullptr;
+};
+struct AudioBufferList {
+    std::uint32_t mNumberBuffers = 0;
+    AudioBuffer mBuffers[1]{};
+};
+struct AudioComponentDescription {
+    std::uint32_t componentType = 0;
+    std::uint32_t componentSubType = 0;
+    std::uint32_t componentManufacturer = 0;
+    std::uint32_t componentFlags = 0;
+    std::uint32_t componentFlagsMask = 0;
+};
+#endif
 using CFIndex = long;
 using CFOptionFlags = unsigned long;
 using CFTypeID = unsigned long;
@@ -119,8 +530,17 @@ inline constexpr NSUInteger NSUIntegerMax = 0xffffffffffffffffULL;
 #define IBAction void
 #define IBInspectable
 #define IB_DESIGNABLE
+#define NS_ROOT_CLASS
 #define FOUNDATION_EXPORT extern
+#define FOUNDATION_EXTERN extern
+#define UIKIT_EXTERN extern
 #define APPKIT_EXTERN extern
+#include <Availability.h>
+#include <os/lock.h>
+#include <libkern/OSAtomic.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 #define __nullable
 #define __nonnull
 #define __kindof
@@ -144,8 +564,13 @@ struct CGPoint {
     static const CGPoint zero;
     static constexpr CGPoint make() { return CGPoint{0, 0}; }
     static constexpr CGPoint make(CGFloat x_, CGFloat y_) { return CGPoint{x_, y_}; }
+    template <typename _D> static constexpr CGPoint make(const _D&) { return CGPoint{0, 0}; }
     bool operator==(const CGPoint& o) const { return x == o.x && y == o.y; }
     bool operator!=(const CGPoint& o) const { return !(*this == o); }
+    template <typename _T> CGPoint applying(const _T&) const { return *this; }
+    template <typename _S> requires requires(const _S& s) { s.width; s.height; }
+    CGPoint operator*(const _S& s) const { return CGPoint{x * s.width, y * s.height}; }
+    CGPoint operator*(const CGPoint& o) const { return CGPoint{x * o.x, y * o.y}; }
 #endif
 };
 struct CGSize {
@@ -157,6 +582,8 @@ struct CGSize {
     static constexpr CGSize make(CGFloat w_, CGFloat h_) { return CGSize{w_, h_}; }
     bool operator==(const CGSize& o) const { return width == o.width && height == o.height; }
     bool operator!=(const CGSize& o) const { return !(*this == o); }
+    template <typename _T> CGSize applying(const _T&) const { return *this; }
+    template <typename _A> requires requires { typename std::decay_t<_A>::_is_ftlc_dot; } void operator()(const _A&) const {}
 #endif
 };
 struct CGRect {
@@ -166,6 +593,7 @@ struct CGRect {
     using _is_cg_rect = void;
     static const CGRect zero;
     static const CGRect null;
+    static const CGRect infinite;
     static constexpr CGRect make() { return CGRect{CGPoint{0, 0}, CGSize{0, 0}}; }
     static constexpr CGRect make(CGPoint o, CGSize s) { return CGRect{o, s}; }
     template <typename _P> requires std::is_same_v<std::decay_t<_P>, CGPoint>
@@ -183,6 +611,14 @@ struct CGRect {
     bool isNull() const { return false; }
     CGRect offsetBy(CGFloat dx, CGFloat dy) const { return CGRect{CGPoint{origin.x + dx, origin.y + dy}, size}; }
     CGRect insetBy(CGFloat dx, CGFloat dy) const { return CGRect{CGPoint{origin.x + dx, origin.y + dy}, CGSize{size.width - 2 * dx, size.height - 2 * dy}}; }
+    template <typename _T> CGRect applying(const _T&) const { return *this; }
+    template <typename _EI> CGRect inset(const _EI& insets) const {
+        if constexpr (requires { insets.top; insets.left; insets.bottom; insets.right; }) {
+            return CGRect{CGPoint{origin.x + insets.left, origin.y + insets.top}, CGSize{size.width - insets.left - insets.right, size.height - insets.top - insets.bottom}};
+        } else {
+            return *this;
+        }
+    }
     bool contains(CGPoint p) const { return p.x >= minX() && p.x <= maxX() && p.y >= minY() && p.y <= maxY(); }
     bool contains(CGRect r) const { return r.minX() >= minX() && r.maxX() <= maxX() && r.minY() >= minY() && r.maxY() <= maxY(); }
     bool intersects(CGRect r) const { return !(r.maxX() <= minX() || r.minX() >= maxX() || r.maxY() <= minY() || r.minY() >= maxY()); }
@@ -231,11 +667,62 @@ inline const CGPoint CGPoint::zero{0, 0};
 inline const CGSize CGSize::zero{0, 0};
 inline const CGRect CGRect::zero{CGPoint{0, 0}, CGSize{0, 0}};
 inline const CGRect CGRect::null{CGPoint{0, 0}, CGSize{0, 0}};
+inline const CGRect CGRect::infinite{CGPoint{-1e30, -1e30}, CGSize{2e30, 2e30}};
 #endif
 struct CGVector {
     CGFloat dx;
     CGFloat dy;
 };
+struct UIEdgeInsets {
+    CGFloat top;
+    CGFloat left;
+    CGFloat bottom;
+    CGFloat right;
+#ifdef __cplusplus
+    static const UIEdgeInsets zero;
+    friend bool operator==(long, const UIEdgeInsets&) { return false; }
+    friend bool operator!=(long, const UIEdgeInsets&) { return true; }
+    UIEdgeInsets& operator=(long) { return *this; }
+    constexpr bool operator==(const UIEdgeInsets& o) const { return top == o.top && left == o.left && bottom == o.bottom && right == o.right; }
+    constexpr bool operator!=(const UIEdgeInsets& o) const { return !(*this == o); }
+#endif
+};
+#ifdef __cplusplus
+inline const UIEdgeInsets UIEdgeInsets::zero{0, 0, 0, 0};
+#endif
+inline UIEdgeInsets UIEdgeInsetsMake(CGFloat top, CGFloat left, CGFloat bottom, CGFloat right) { return UIEdgeInsets{top, left, bottom, right}; }
+inline bool UIEdgeInsetsEqualToEdgeInsets(UIEdgeInsets a, UIEdgeInsets b) { return a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right; }
+inline const UIEdgeInsets UIEdgeInsetsZero{0, 0, 0, 0};
+struct UIOffset {
+    CGFloat horizontal;
+    CGFloat vertical;
+#ifdef __cplusplus
+    static const UIOffset zero;
+    constexpr bool operator==(const UIOffset& o) const { return horizontal == o.horizontal && vertical == o.vertical; }
+    constexpr bool operator!=(const UIOffset& o) const { return !(*this == o); }
+#endif
+};
+#ifdef __cplusplus
+inline const UIOffset UIOffset::zero{0, 0};
+#endif
+inline UIOffset UIOffsetMake(CGFloat h, CGFloat v) { return UIOffset{h, v}; }
+inline const UIOffset UIOffsetZero{0, 0};
+struct NSDirectionalEdgeInsets {
+    CGFloat top;
+    CGFloat leading;
+    CGFloat bottom;
+    CGFloat trailing;
+#ifdef __cplusplus
+    static const NSDirectionalEdgeInsets zero;
+    constexpr bool operator==(const NSDirectionalEdgeInsets& o) const { return top == o.top && leading == o.leading && bottom == o.bottom && trailing == o.trailing; }
+    constexpr bool operator!=(const NSDirectionalEdgeInsets& o) const { return !(*this == o); }
+#endif
+};
+#ifdef __cplusplus
+inline const NSDirectionalEdgeInsets NSDirectionalEdgeInsets::zero{0, 0, 0, 0};
+#endif
+inline NSDirectionalEdgeInsets NSDirectionalEdgeInsetsMake(CGFloat top, CGFloat leading, CGFloat bottom, CGFloat trailing) { return NSDirectionalEdgeInsets{top, leading, bottom, trailing}; }
+inline const NSDirectionalEdgeInsets NSDirectionalEdgeInsetsZero{0, 0, 0, 0};
 struct CATransform3D {
     CGFloat m11, m12, m13, m14;
     CGFloat m21, m22, m23, m24;
@@ -1105,20 +1592,20 @@ inline NSUInteger NSMaxRange(NSRange r) { return r.location + r.length; }
 inline bool NSLocationInRange(NSUInteger loc, NSRange r) { return loc >= r.location && (loc - r.location) < r.length; }
 inline bool NSEqualRanges(NSRange a, NSRange b) { return a.location == b.location && a.length == b.length; }
 #ifdef FTLC_SWIFT_OBJC_CLASSES
-inline NSRect operator*(const NSRect& r, double s) { return NSRect{{r.origin.x * s, r.origin.y * s}, {r.size.width * s, r.size.height * s}}; }
-inline NSRect operator*(double s, const NSRect& r) { return r * s; }
-inline NSRect operator/(const NSRect& r, double s) { return NSRect{{r.origin.x / s, r.origin.y / s}, {r.size.width / s, r.size.height / s}}; }
-inline NSRect& operator*=(NSRect& r, double s) { r = r * s; return r; }
-inline NSPoint operator*(const NSPoint& p, double s) { return NSPoint{p.x * s, p.y * s}; }
-inline NSPoint operator*(double s, const NSPoint& p) { return p * s; }
-inline NSPoint operator/(const NSPoint& p, double s) { return NSPoint{p.x / s, p.y / s}; }
-inline NSPoint operator+(const NSPoint& a, const NSPoint& b) { return NSPoint{a.x + b.x, a.y + b.y}; }
-inline NSPoint operator-(const NSPoint& a, const NSPoint& b) { return NSPoint{a.x - b.x, a.y - b.y}; }
-inline NSSize operator*(const NSSize& z, double s) { return NSSize{z.width * s, z.height * s}; }
-inline NSSize operator*(double s, const NSSize& z) { return z * s; }
-inline NSSize operator/(const NSSize& z, double s) { return NSSize{z.width / s, z.height / s}; }
-inline NSSize operator+(const NSSize& a, const NSSize& b) { return NSSize{a.width + b.width, a.height + b.height}; }
-inline NSSize operator-(const NSSize& a, const NSSize& b) { return NSSize{a.width - b.width, a.height - b.height}; }
+template <std::same_as<NSRect> _R> inline NSRect operator*(const _R& r, double s) { return NSRect{{r.origin.x * s, r.origin.y * s}, {r.size.width * s, r.size.height * s}}; }
+template <std::same_as<NSRect> _R> inline NSRect operator*(double s, const _R& r) { return r * s; }
+template <std::same_as<NSRect> _R> inline NSRect operator/(const _R& r, double s) { return NSRect{{r.origin.x / s, r.origin.y / s}, {r.size.width / s, r.size.height / s}}; }
+template <std::same_as<NSRect> _R> inline NSRect& operator*=(_R& r, double s) { r = r * s; return r; }
+template <std::same_as<NSPoint> _P> inline NSPoint operator*(const _P& p, double s) { return NSPoint{p.x * s, p.y * s}; }
+template <std::same_as<NSPoint> _P> inline NSPoint operator*(double s, const _P& p) { return p * s; }
+template <std::same_as<NSPoint> _P> inline NSPoint operator/(const _P& p, double s) { return NSPoint{p.x / s, p.y / s}; }
+template <std::same_as<NSPoint> _P> inline NSPoint operator+(const _P& a, const _P& b) { return NSPoint{a.x + b.x, a.y + b.y}; }
+template <std::same_as<NSPoint> _P> inline NSPoint operator-(const _P& a, const _P& b) { return NSPoint{a.x - b.x, a.y - b.y}; }
+template <std::same_as<NSSize> _S> inline NSSize operator*(const _S& z, double s) { return NSSize{z.width * s, z.height * s}; }
+template <std::same_as<NSSize> _S> inline NSSize operator*(double s, const _S& z) { return z * s; }
+template <std::same_as<NSSize> _S> inline NSSize operator/(const _S& z, double s) { return NSSize{z.width / s, z.height / s}; }
+template <std::same_as<NSSize> _S> inline NSSize operator+(const _S& a, const _S& b) { return NSSize{a.width + b.width, a.height + b.height}; }
+template <std::same_as<NSSize> _S> inline NSSize operator-(const _S& a, const _S& b) { return NSSize{a.width - b.width, a.height - b.height}; }
 inline NSPoint abs(const NSPoint& p) { return NSPoint{p.x < 0 ? -p.x : p.x, p.y < 0 ? -p.y : p.y}; }
 inline NSSize abs(const NSSize& z) { return NSSize{z.width < 0 ? -z.width : z.width, z.height < 0 ? -z.height : z.height}; }
 #endif
@@ -1129,6 +1616,459 @@ inline int NSApplicationMain(int argc, const char* argv[]) {
     static auto fn = reinterpret_cast<int (*)(int, const char*[])>(::ftlc_objc::dlsym_default("NSApplicationMain"));
     return fn ? fn(argc, argv) : 1;
 }
+inline int UIApplicationMain(int argc, char* argv[], ::ftlc_objc::id principalClassName, ::ftlc_objc::id delegateClassName) {
+    static auto fn = reinterpret_cast<int (*)(int, char*[], ::ftlc_objc::id, ::ftlc_objc::id)>(::ftlc_objc::dlsym_default("UIApplicationMain"));
+    return fn ? fn(argc, argv, principalClassName, delegateClassName) : 1;
+}
+inline CGContextRef UIGraphicsGetCurrentContext() {
+    static auto fn = reinterpret_cast<CGContextRef (*)()>(::ftlc_objc::dlsym_default("UIGraphicsGetCurrentContext"));
+    return fn ? fn() : nullptr;
+}
+inline void UIGraphicsPushContext(CGContextRef ctx) {
+    static auto fn = reinterpret_cast<void (*)(CGContextRef)>(::ftlc_objc::dlsym_default("UIGraphicsPushContext"));
+    if (fn) fn(ctx);
+}
+inline void UIGraphicsPopContext() {
+    static auto fn = reinterpret_cast<void (*)()>(::ftlc_objc::dlsym_default("UIGraphicsPopContext"));
+    if (fn) fn();
+}
+inline void UIGraphicsBeginImageContext(CGSize size) {
+    static auto fn = reinterpret_cast<void (*)(CGSize)>(::ftlc_objc::dlsym_default("UIGraphicsBeginImageContext"));
+    if (fn) fn(size);
+}
+inline void UIGraphicsBeginImageContextWithOptions(CGSize size, bool opaque, CGFloat scale) {
+    static auto fn = reinterpret_cast<void (*)(CGSize, bool, CGFloat)>(::ftlc_objc::dlsym_default("UIGraphicsBeginImageContextWithOptions"));
+    if (fn) fn(size, opaque, scale);
+}
+inline ::ftlc_objc::id UIGraphicsGetImageFromCurrentImageContext() {
+    static auto fn = reinterpret_cast<::ftlc_objc::id (*)()>(::ftlc_objc::dlsym_default("UIGraphicsGetImageFromCurrentImageContext"));
+    return fn ? fn() : nullptr;
+}
+inline void UIGraphicsEndImageContext() {
+    static auto fn = reinterpret_cast<void (*)()>(::ftlc_objc::dlsym_default("UIGraphicsEndImageContext"));
+    if (fn) fn();
+}
+inline void UIRectFill(CGRect rect) {
+    static auto fn = reinterpret_cast<void (*)(CGRect)>(::ftlc_objc::dlsym_default("UIRectFill"));
+    if (fn) fn(rect);
+}
+inline void UIRectFrame(CGRect rect) {
+    static auto fn = reinterpret_cast<void (*)(CGRect)>(::ftlc_objc::dlsym_default("UIRectFrame"));
+    if (fn) fn(rect);
+}
+inline void UIRectClip(CGRect rect) {
+    static auto fn = reinterpret_cast<void (*)(CGRect)>(::ftlc_objc::dlsym_default("UIRectClip"));
+    if (fn) fn(rect);
+}
+inline ::ftlc_objc::id UIImagePNGRepresentation(::ftlc_objc::id img) {
+    static auto fn = reinterpret_cast<::ftlc_objc::id (*)(::ftlc_objc::id)>(::ftlc_objc::dlsym_default("UIImagePNGRepresentation"));
+    return fn ? fn(img) : nullptr;
+}
+inline ::ftlc_objc::id UIImageJPEGRepresentation(::ftlc_objc::id img, CGFloat q) {
+    static auto fn = reinterpret_cast<::ftlc_objc::id (*)(::ftlc_objc::id, CGFloat)>(::ftlc_objc::dlsym_default("UIImageJPEGRepresentation"));
+    return fn ? fn(img, q) : nullptr;
+}
+#ifndef FTLC_CFSTREAMCLIENTCONTEXT_DEFINED
+#define FTLC_CFSTREAMCLIENTCONTEXT_DEFINED
+typedef void* CFReadStreamRef;
+typedef void* CFWriteStreamRef;
+typedef struct CFStreamClientContext {
+    long version;
+    void* info;
+    void* (*retain)(void* info);
+    void (*release)(void* info);
+    void* (*copyDescription)(void* info);
+} CFStreamClientContext;
+#endif
+#ifndef FTLC_MKMAPRECT_DEFINED
+#define FTLC_MKMAPRECT_DEFINED
+struct MKMapPoint { double x = 0; double y = 0; };
+struct MKMapSize { double width = 0; double height = 0; };
+struct MKCoordinateSpan { double latitudeDelta = 0; double longitudeDelta = 0; };
+struct MKCoordinateRegion {
+    CLLocationCoordinate2D center{};
+    MKCoordinateSpan span{};
+    MKCoordinateRegion() = default;
+    MKCoordinateRegion(CLLocationCoordinate2D c, MKCoordinateSpan s) : center(c), span(s) {}
+    MKCoordinateRegion(CLLocationCoordinate2D c, double latMeters, double lonMeters) : center(c), span{latMeters / 111000.0, lonMeters / 111000.0} {}
+};
+struct MKMapRect {
+    MKMapPoint origin{};
+    MKMapSize size{};
+    MKMapRect() = default;
+    MKMapRect(MKMapPoint o, MKMapSize s) : origin(o), size(s) {}
+    explicit MKMapRect(const MKCoordinateRegion&) {}
+};
+using MKZoomScale = CGFloat;
+#ifndef __FILE_NAME__
+#define __FILE_NAME__ __FILE__
+#endif
+inline std::uint16_t OSReadLittleInt16(const volatile void* base, std::uintptr_t off) {
+    std::uint16_t v = 0; std::memcpy(&v, reinterpret_cast<const char*>(const_cast<const void*>(base)) + off, 2); return v;
+}
+inline std::uint32_t OSReadLittleInt32(const volatile void* base, std::uintptr_t off) {
+    std::uint32_t v = 0; std::memcpy(&v, reinterpret_cast<const char*>(const_cast<const void*>(base)) + off, 4); return v;
+}
+inline std::uint64_t OSReadLittleInt64(const volatile void* base, std::uintptr_t off) {
+    std::uint64_t v = 0; std::memcpy(&v, reinterpret_cast<const char*>(const_cast<const void*>(base)) + off, 8); return v;
+}
+inline std::uint16_t OSReadBigInt16(const volatile void* base, std::uintptr_t off) {
+    return __builtin_bswap16(OSReadLittleInt16(base, off));
+}
+inline std::uint32_t OSReadBigInt32(const volatile void* base, std::uintptr_t off) {
+    return __builtin_bswap32(OSReadLittleInt32(base, off));
+}
+inline std::uint64_t OSReadBigInt64(const volatile void* base, std::uintptr_t off) {
+    return __builtin_bswap64(OSReadLittleInt64(base, off));
+}
+inline void* CGGradientCreateWithColors(CGColorSpaceRef space, CFArrayRef colors, const CGFloat* locs) { (void)space; (void)colors; (void)locs; return nullptr; }
+inline void* CGGradientCreateWithColorComponents(CGColorSpaceRef space, const CGFloat* comps, const CGFloat* locs, std::size_t count) { (void)space; (void)comps; (void)locs; (void)count; return nullptr; }
+inline void CGGradientRelease(const void* g) { (void)g; }
+inline void CGContextDrawLinearGradient(CGContextRef ctx, const void* g, CGPoint s, CGPoint e, std::uint32_t opt) { (void)ctx; (void)g; (void)s; (void)e; (void)opt; }
+inline void CGContextDrawRadialGradient(CGContextRef ctx, const void* g, CGPoint sc, CGFloat sr, CGPoint ec, CGFloat er, std::uint32_t opt) { (void)ctx; (void)g; (void)sc; (void)sr; (void)ec; (void)er; (void)opt; }
+inline void CGContextFillEllipseInRect(CGContextRef ctx, CGRect r) { (void)ctx; (void)r; }
+inline void CGContextStrokeEllipseInRect(CGContextRef ctx, CGRect r) { (void)ctx; (void)r; }
+inline void CGContextAddEllipseInRect(CGContextRef ctx, CGRect r) { (void)ctx; (void)r; }
+#ifndef kNilOptions
+inline constexpr unsigned long kNilOptions = 0;
+#endif
+inline CGAffineTransform CGAffineTransformMakeRotation(CGFloat a) { return CGAffineTransform{std::cos(a), std::sin(a), -std::sin(a), std::cos(a), 0, 0}; }
+inline CGAffineTransform CGAffineTransformMakeScale(CGFloat sx, CGFloat sy) { return CGAffineTransform{sx, 0, 0, sy, 0, 0}; }
+inline CGAffineTransform CGAffineTransformMakeTranslation(CGFloat tx, CGFloat ty) { return CGAffineTransform{1, 0, 0, 1, tx, ty}; }
+inline CGAffineTransform CGAffineTransformRotate(CGAffineTransform t, CGFloat a) { (void)a; return t; }
+inline CGAffineTransform CGAffineTransformScale(CGAffineTransform t, CGFloat sx, CGFloat sy) { t.a *= sx; t.d *= sy; return t; }
+inline CGAffineTransform CGAffineTransformTranslate(CGAffineTransform t, CGFloat tx, CGFloat ty) { t.tx += tx; t.ty += ty; return t; }
+inline CGAffineTransform CGAffineTransformConcat(CGAffineTransform t1, CGAffineTransform t2) { (void)t2; return t1; }
+inline bool CGAffineTransformIsIdentity(CGAffineTransform t) { return t.a == 1 && t.b == 0 && t.c == 0 && t.d == 1 && t.tx == 0 && t.ty == 0; }
+#ifndef UIApplicationDidChangeStatusBarOrientationNotification
+inline ::ftlc_objc::id UIApplicationDidChangeStatusBarOrientationNotification = ::ftlc_objc::ns_string("UIApplicationDidChangeStatusBarOrientationNotification");
+inline ::ftlc_objc::id UIApplicationWillChangeStatusBarOrientationNotification = ::ftlc_objc::ns_string("UIApplicationWillChangeStatusBarOrientationNotification");
+inline ::ftlc_objc::id UIApplicationDidReceiveMemoryWarningNotification = ::ftlc_objc::ns_string("UIApplicationDidReceiveMemoryWarningNotification");
+inline ::ftlc_objc::id UIApplicationDidEnterBackgroundNotification = ::ftlc_objc::ns_string("UIApplicationDidEnterBackgroundNotification");
+inline ::ftlc_objc::id UIApplicationWillEnterForegroundNotification = ::ftlc_objc::ns_string("UIApplicationWillEnterForegroundNotification");
+inline ::ftlc_objc::id UIApplicationDidBecomeActiveNotification = ::ftlc_objc::ns_string("UIApplicationDidBecomeActiveNotification");
+inline ::ftlc_objc::id UIApplicationWillResignActiveNotification = ::ftlc_objc::ns_string("UIApplicationWillResignActiveNotification");
+inline ::ftlc_objc::id UIApplicationWillTerminateNotification = ::ftlc_objc::ns_string("UIApplicationWillTerminateNotification");
+#endif
+#ifndef NSTimeIntervalSince1970
+inline constexpr double NSTimeIntervalSince1970 = 978307200.0;
+#endif
+#ifndef UIInterfaceOrientationMaskPortrait
+inline constexpr unsigned long UIInterfaceOrientationMaskPortrait = (1UL << 1);
+inline constexpr unsigned long UIInterfaceOrientationMaskLandscapeLeft = (1UL << 4);
+inline constexpr unsigned long UIInterfaceOrientationMaskLandscapeRight = (1UL << 3);
+inline constexpr unsigned long UIInterfaceOrientationMaskPortraitUpsideDown = (1UL << 2);
+inline constexpr unsigned long UIInterfaceOrientationMaskLandscape = (UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight);
+inline constexpr unsigned long UIInterfaceOrientationMaskAll = (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight | UIInterfaceOrientationMaskPortraitUpsideDown);
+inline constexpr unsigned long UIInterfaceOrientationMaskAllButUpsideDown = (UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskLandscapeLeft | UIInterfaceOrientationMaskLandscapeRight);
+#endif
+#ifndef UIPopoverArrowDirectionAny
+inline constexpr long long UIPopoverArrowDirectionAny = static_cast<long long>((1UL << 0) | (1UL << 1) | (1UL << 2) | (1UL << 3));
+inline constexpr long long UIPopoverArrowDirectionUnknown = static_cast<long long>(~0UL);
+#endif
+#ifndef FTLC_AUDIOUNIT_SHIMS
+#define FTLC_AUDIOUNIT_SHIMS
+using AudioComponent = void*;
+using AudioComponentInstance = void*;
+using AudioUnit = AudioComponentInstance;
+using AudioUnitPropertyID = std::uint32_t;
+using AudioUnitScope = std::uint32_t;
+using AudioUnitElement = std::uint32_t;
+using AURenderCallback = OSStatus (*)(void*, long*, const AudioTimeStamp*, std::uint32_t, std::uint32_t, AudioBufferList*);
+struct AURenderCallbackStruct {
+    AURenderCallback inputProc = nullptr;
+    void* inputProcRefCon = nullptr;
+};
+inline constexpr std::uint32_t kAudioUnitType_Output = 0x61756F75u;
+inline constexpr std::uint32_t kAudioUnitSubType_RemoteIO = 0x72696F63u;
+inline constexpr std::uint32_t kAudioUnitSubType_VoiceProcessingIO = 0x7670696Fu;
+inline constexpr std::uint32_t kAudioUnitSubType_GenericOutput = 0x67656E72u;
+inline constexpr std::uint32_t kAudioUnitManufacturer_Apple = 0x6170706Cu;
+inline constexpr AudioUnitScope kAudioUnitScope_Global = 0;
+inline constexpr AudioUnitScope kAudioUnitScope_Input = 1;
+inline constexpr AudioUnitScope kAudioUnitScope_Output = 2;
+inline constexpr AudioUnitPropertyID kAudioUnitProperty_StreamFormat = 8;
+inline constexpr AudioUnitPropertyID kAudioUnitProperty_MaximumFramesPerSlice = 14;
+inline constexpr AudioUnitPropertyID kAudioUnitProperty_SetRenderCallback = 23;
+inline constexpr AudioUnitPropertyID kAudioUnitProperty_ShouldAllocateBuffer = 24;
+inline constexpr AudioUnitPropertyID kAudioOutputUnitProperty_EnableIO = 2003;
+inline constexpr AudioUnitPropertyID kAudioOutputUnitProperty_SetInputCallback = 2005;
+inline constexpr AudioUnitPropertyID kAUVoiceIOProperty_BypassVoiceProcessing = 2100;
+inline constexpr AudioUnitPropertyID kAUVoiceIOProperty_VoiceProcessingEnableAGC = 2101;
+inline constexpr AudioUnitPropertyID kAUVoiceIOProperty_MuteOutput = 2104;
+inline constexpr std::uint32_t kAudioFormatFlagIsFloat = (1U << 0);
+inline constexpr std::uint32_t kAudioFormatFlagIsBigEndian = (1U << 1);
+inline constexpr std::uint32_t kAudioFormatFlagIsSignedInteger = (1U << 2);
+inline constexpr std::uint32_t kAudioFormatFlagIsPacked = (1U << 3);
+inline constexpr std::uint32_t kAudioFormatFlagIsAlignedHigh = (1U << 4);
+inline constexpr std::uint32_t kAudioFormatFlagIsNonInterleaved = (1U << 5);
+inline constexpr std::uint32_t kAudioFormatFlagIsNonMixable = (1U << 6);
+inline constexpr std::uint32_t kLinearPCMFormatFlagIsFloat = kAudioFormatFlagIsFloat;
+inline constexpr std::uint32_t kLinearPCMFormatFlagIsBigEndian = kAudioFormatFlagIsBigEndian;
+inline constexpr std::uint32_t kLinearPCMFormatFlagIsSignedInteger = kAudioFormatFlagIsSignedInteger;
+inline constexpr std::uint32_t kLinearPCMFormatFlagIsPacked = kAudioFormatFlagIsPacked;
+inline constexpr std::uint32_t kLinearPCMFormatFlagIsNonInterleaved = kAudioFormatFlagIsNonInterleaved;
+extern "C" AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription*);
+template <typename _C, typename _D> inline AudioComponent AudioComponentFindNext(_C c, const _D& d) {
+    AudioComponent ac = nullptr;
+    if constexpr (!std::is_same_v<std::decay_t<_C>, std::nullopt_t>) ac = static_cast<AudioComponent>(c);
+    if constexpr (std::is_pointer_v<std::decay_t<_D>>) return AudioComponentFindNext(ac, d);
+    else return AudioComponentFindNext(ac, &d);
+}
+extern "C" OSStatus AudioComponentInstanceNew(AudioComponent, AudioComponentInstance*);
+template <typename _I> inline OSStatus AudioComponentInstanceNew(AudioComponent c, _I& out) { return AudioComponentInstanceNew(c, reinterpret_cast<AudioComponentInstance*>(&out)); }
+extern "C" OSStatus AudioComponentInstanceDispose(AudioComponentInstance);
+extern "C" OSStatus AudioUnitSetProperty(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void*, std::uint32_t);
+template <typename _V> requires (!std::is_pointer_v<std::decay_t<_V>>)
+inline OSStatus AudioUnitSetProperty(AudioUnit u, AudioUnitPropertyID p, AudioUnitScope s, AudioUnitElement e, const _V& v, std::uint32_t sz) {
+    return AudioUnitSetProperty(u, p, s, e, static_cast<const void*>(&v), sz);
+}
+extern "C" OSStatus AudioUnitGetProperty(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, void*, std::uint32_t*);
+template <typename _V, typename _S> requires (!std::is_pointer_v<std::decay_t<_V>> || !std::is_pointer_v<std::decay_t<_S>>)
+inline OSStatus AudioUnitGetProperty(AudioUnit u, AudioUnitPropertyID p, AudioUnitScope s, AudioUnitElement e, _V& v, _S& sz) {
+    void* vp = nullptr;
+    if constexpr (std::is_pointer_v<std::decay_t<_V>>) vp = const_cast<void*>(static_cast<const void*>(v));
+    else vp = const_cast<void*>(static_cast<const void*>(&v));
+    std::uint32_t tmp_sz = 0;
+    std::uint32_t* sp = &tmp_sz;
+    if constexpr (std::is_pointer_v<std::decay_t<_S>>) sp = sz;
+    else { tmp_sz = static_cast<std::uint32_t>(sz); }
+    return AudioUnitGetProperty(u, p, s, e, vp, sp);
+}
+extern "C" OSStatus AudioUnitInitialize(AudioUnit);
+extern "C" OSStatus AudioUnitUninitialize(AudioUnit);
+extern "C" OSStatus AudioOutputUnitStart(AudioUnit);
+extern "C" OSStatus AudioOutputUnitStop(AudioUnit);
+extern "C" OSStatus AudioUnitRender(AudioUnit, long*, const AudioTimeStamp*, std::uint32_t, std::uint32_t, AudioBufferList*);
+#endif
+#ifndef IOPOL_TYPE_DISK
+#define IOPOL_TYPE_DISK 0
+#define IOPOL_SCOPE_PROCESS 0
+#define IOPOL_SCOPE_THREAD 1
+#define IOPOL_SCOPE_DARWIN_BG 2
+#define IOPOL_DEFAULT 0
+#define IOPOL_IMPORTANT 1
+#define IOPOL_STANDARD 5
+#define IOPOL_UTILITY 4
+#define IOPOL_THROTTLE 3
+#define IOPOL_PASSIVE 2
+#endif
+extern "C" int setiopolicy_np(int, int, int);
+extern "C" int getiopolicy_np(int, int);
+extern "C" int fclonefileat(int, int, const char*, std::uint32_t);
+extern "C" int clonefile(const char*, const char*, std::uint32_t);
+using copyfile_flags_t = std::uint32_t;
+using copyfile_state_t = void*;
+inline constexpr copyfile_flags_t COPYFILE_ACL = (1u << 0);
+inline constexpr copyfile_flags_t COPYFILE_STAT = (1u << 1);
+inline constexpr copyfile_flags_t COPYFILE_XATTR = (1u << 2);
+inline constexpr copyfile_flags_t COPYFILE_DATA = (1u << 3);
+inline constexpr copyfile_flags_t COPYFILE_SECURITY = (COPYFILE_STAT | COPYFILE_ACL);
+inline constexpr copyfile_flags_t COPYFILE_METADATA = (COPYFILE_SECURITY | COPYFILE_XATTR);
+inline constexpr copyfile_flags_t COPYFILE_ALL = (COPYFILE_METADATA | COPYFILE_DATA);
+extern "C" int fcopyfile(int, int, copyfile_state_t, copyfile_flags_t);
+extern "C" int copyfile(const char*, const char*, copyfile_state_t, copyfile_flags_t);
+using CCCryptorRef = void*;
+using CCOperation = std::uint32_t;
+using CCAlgorithm = std::uint32_t;
+using CCMode = std::uint32_t;
+using CCPadding = std::uint32_t;
+using CCCryptorStatus = std::int32_t;
+using CCOptions = std::uint32_t;
+using CCModeOptions = std::uint32_t;
+inline constexpr CCAlgorithm kCCAlgorithmAES128 = 0;
+inline constexpr CCMode kCCModeECB = 1;
+inline constexpr CCMode kCCModeCBC = 2;
+inline constexpr CCMode kCCModeCFB = 3;
+inline constexpr CCMode kCCModeCTR = 4;
+inline constexpr CCPadding ccNoPadding = 0;
+inline constexpr CCPadding ccPKCS7Padding = 1;
+inline constexpr CCOptions kCCOptionECBMode = 0x0002;
+inline constexpr CCModeOptions kCCModeOptionCTR_BE = 0x0002;
+extern "C" CCCryptorStatus CCCryptorCreate(CCOperation, CCAlgorithm, CCOptions, const void*, std::size_t, const void*, CCCryptorRef*);
+extern "C" CCCryptorStatus CCCryptorCreateWithMode(CCOperation, CCMode, CCAlgorithm, CCPadding, const void*, const void*, std::size_t, const void*, std::size_t, int, CCModeOptions, CCCryptorRef*);
+extern "C" CCCryptorStatus CCCryptorUpdate(CCCryptorRef, const void*, std::size_t, void*, std::size_t, std::size_t*);
+template <typename _M> requires (!std::is_pointer_v<std::decay_t<_M>>)
+inline CCCryptorStatus CCCryptorUpdate(CCCryptorRef c, const void* in, std::size_t inLen, void* out, std::size_t outAvail, _M& moved) {
+    std::size_t tmp = 0;
+    CCCryptorStatus st = CCCryptorUpdate(c, in, inLen, out, outAvail, &tmp);
+    moved = static_cast<_M>(tmp);
+    return st;
+}
+template <typename _M> requires (!std::is_same_v<std::decay_t<_M>, std::size_t>)
+inline CCCryptorStatus CCCryptorUpdate(CCCryptorRef c, const void* in, std::size_t inLen, void* out, std::size_t outAvail, _M* moved) {
+    std::size_t tmp = 0;
+    CCCryptorStatus st = CCCryptorUpdate(c, in, inLen, out, outAvail, &tmp);
+    if (moved) *moved = static_cast<_M>(tmp);
+    return st;
+}
+extern "C" CCCryptorStatus CCCryptorFinal(CCCryptorRef, void*, std::size_t, std::size_t*);
+extern "C" CCCryptorStatus CCCryptorRelease(CCCryptorRef);
+extern "C" CCCryptorStatus CCCryptorReset(CCCryptorRef, const void*);
+#ifndef CLOCK_UPTIME_RAW
+#define CLOCK_UPTIME_RAW 8
+#endif
+#ifndef CLOCK_MONOTONIC_RAW
+#define CLOCK_MONOTONIC_RAW 4
+#endif
+#ifndef F_FULLFSYNC
+#define F_FULLFSYNC 51
+#endif
+extern "C" std::uint64_t clock_gettime_nsec_np(int);
+#ifndef kCFStringTokenizerUnitWord
+inline constexpr unsigned long kCFStringTokenizerUnitWord = 0;
+inline constexpr unsigned long kCFStringTokenizerUnitSentence = 1;
+inline constexpr unsigned long kCFStringTokenizerUnitParagraph = 2;
+inline constexpr unsigned long kCFStringTokenizerUnitLineBreak = 3;
+inline constexpr unsigned long kCFStringTokenizerUnitWordBoundary = 4;
+inline constexpr unsigned long kCFStringTokenizerAttributeLatinTranscription = 1UL << 16;
+inline constexpr unsigned long kCFStringTokenizerAttributeLanguage = 1UL << 17;
+#endif
+using CFStringTokenizerRef = void*;
+using CFStringTokenizerTokenType = unsigned long;
+extern "C" CFStringTokenizerRef CFStringTokenizerCreate(CFAllocatorRef, CFStringRef, std::pair<long, long>, unsigned long, void*);
+extern "C" CFStringTokenizerTokenType CFStringTokenizerAdvanceToNextToken(CFStringTokenizerRef);
+// CFStringTokenizerGetCurrentTokenRange declared after CFRange below
+using CFLocaleRef = void*;
+extern "C" CFLocaleRef CFLocaleCopyCurrent();
+#ifndef OS_SPINLOCK_INIT
+using OSSpinLock = std::int32_t;
+#define OS_SPINLOCK_INIT 0
+#endif
+using DarwinBoolean = bool;
+inline constexpr long kvImageNoError = 0;
+inline constexpr long kvImageNoFlags = 0;
+inline constexpr long kvImageHighQualityResampling = 8;
+inline constexpr long kvImageEdgeExtend = 8;
+inline constexpr long kvImageBackgroundColorFill = 16;
+inline constexpr int COMPRESSION_LZ4 = 0x100;
+inline constexpr int COMPRESSION_ZLIB = 0x205;
+inline constexpr int COMPRESSION_LZMA = 0x306;
+inline constexpr int COMPRESSION_LZFSE = 0x801;
+inline constexpr int COMPRESSION_LZ4_RAW = 0x101;
+inline constexpr int COMPRESSION_STREAM_ENCODE = 0;
+inline constexpr int COMPRESSION_STREAM_DECODE = 1;
+inline constexpr int COMPRESSION_STREAM_OK = 0;
+inline constexpr int COMPRESSION_STREAM_END = 1;
+inline constexpr int COMPRESSION_STREAM_ERROR = -1;
+inline constexpr int COMPRESSION_STREAM_FINALIZE = 1;
+inline constexpr long kLAPolicyDeviceOwnerAuthenticationWithBiometrics = 1;
+inline constexpr long kLAPolicyDeviceOwnerAuthentication = 2;
+inline constexpr std::uint32_t kTimePitchParam_Rate = 0;
+inline constexpr std::uint32_t kTimePitchParam_Pitch = 1;
+inline constexpr std::uint32_t kMultiChannelMixerParam_Volume = 0;
+inline constexpr std::uint32_t kMultiChannelMixerParam_Enable = 1;
+inline constexpr std::uint32_t kMultiChannelMixerParam_Pan = 2;
+using AUGraph = void*;
+using AUNode = std::int32_t;
+extern "C" OSStatus NewAUGraph(AUGraph*);
+extern "C" OSStatus DisposeAUGraph(AUGraph);
+extern "C" OSStatus AUGraphOpen(AUGraph);
+extern "C" OSStatus AUGraphClose(AUGraph);
+extern "C" OSStatus AUGraphInitialize(AUGraph);
+extern "C" OSStatus AUGraphUninitialize(AUGraph);
+extern "C" OSStatus AUGraphStart(AUGraph);
+extern "C" OSStatus AUGraphStop(AUGraph);
+extern "C" OSStatus AUGraphIsRunning(AUGraph, Boolean*);
+template <typename _B> requires (!std::is_pointer_v<std::decay_t<_B>>)
+inline OSStatus AUGraphIsRunning(AUGraph g, _B& out) { Boolean b = 0; OSStatus st = AUGraphIsRunning(g, &b); out = static_cast<_B>(b); return st; }
+extern "C" OSStatus AUGraphAddNode(AUGraph, const AudioComponentDescription*, AUNode*);
+template <typename _N> inline OSStatus AUGraphAddNode(AUGraph g, const AudioComponentDescription& d, _N& n) { AUNode tmp = 0; OSStatus st = AUGraphAddNode(g, &d, &tmp); n = static_cast<_N>(tmp); return st; }
+extern "C" OSStatus AUGraphNodeInfo(AUGraph, AUNode, AudioComponentDescription*, AudioUnit*);
+template <typename _D, typename _U> inline OSStatus AUGraphNodeInfo(AUGraph g, AUNode n, _D&& d, _U& u) {
+    AudioComponentDescription* dp = nullptr;
+    if constexpr (std::is_pointer_v<std::decay_t<_D>>) dp = d;
+    AudioUnit tmp = nullptr;
+    OSStatus st = AUGraphNodeInfo(g, n, dp, &tmp);
+    if constexpr (std::is_assignable_v<_U&, AudioUnit>) u = tmp;
+    return st;
+}
+extern "C" OSStatus AUGraphConnectNodeInput(AUGraph, AUNode, std::uint32_t, AUNode, std::uint32_t);
+extern "C" OSStatus AudioUnitSetParameter(AudioUnit, std::uint32_t, AudioUnitScope, AudioUnitElement, float, std::uint32_t);
+inline constexpr std::uint32_t kAUNBandEQParam_GlobalGain = 0;
+inline constexpr std::uint32_t kAUNBandEQParam_BypassBand = 1000;
+inline constexpr std::uint32_t kAUNBandEQParam_FilterType = 2000;
+inline constexpr std::uint32_t kAUNBandEQParam_Frequency = 3000;
+inline constexpr std::uint32_t kAUNBandEQParam_Gain = 4000;
+inline constexpr std::uint32_t kAUNBandEQParam_Bandwidth = 5000;
+extern "C" std::size_t compression_encode_scratch_buffer_size(int);
+extern "C" std::size_t compression_decode_scratch_buffer_size(int);
+extern "C" std::size_t compression_encode_buffer(std::uint8_t*, std::size_t, const std::uint8_t*, std::size_t, void*, int);
+extern "C" std::size_t compression_decode_buffer(std::uint8_t*, std::size_t, const std::uint8_t*, std::size_t, void*, int);
+inline const std::string CTRadioAccessTechnologyGPRS = "CTRadioAccessTechnologyGPRS";
+inline const std::string CTRadioAccessTechnologyEdge = "CTRadioAccessTechnologyEdge";
+inline const std::string CTRadioAccessTechnologyWCDMA = "CTRadioAccessTechnologyWCDMA";
+inline const std::string CTRadioAccessTechnologyHSDPA = "CTRadioAccessTechnologyHSDPA";
+inline const std::string CTRadioAccessTechnologyHSUPA = "CTRadioAccessTechnologyHSUPA";
+inline const std::string CTRadioAccessTechnologyCDMA1x = "CTRadioAccessTechnologyCDMA1x";
+inline const std::string CTRadioAccessTechnologyCDMAEVDORev0 = "CTRadioAccessTechnologyCDMAEVDORev0";
+inline const std::string CTRadioAccessTechnologyCDMAEVDORevA = "CTRadioAccessTechnologyCDMAEVDORevA";
+inline const std::string CTRadioAccessTechnologyCDMAEVDORevB = "CTRadioAccessTechnologyCDMAEVDORevB";
+inline const std::string CTRadioAccessTechnologyeHRPD = "CTRadioAccessTechnologyeHRPD";
+inline const std::string CTRadioAccessTechnologyLTE = "CTRadioAccessTechnologyLTE";
+inline const std::string CTRadioAccessTechnologyNRNSA = "CTRadioAccessTechnologyNRNSA";
+inline const std::string CTRadioAccessTechnologyNR = "CTRadioAccessTechnologyNR";
+extern "C" void* object_setClass(void* obj, void* cls);
+#ifndef FTLC_COMMONCRYPTO_SHIMS
+#define FTLC_COMMONCRYPTO_SHIMS
+using CCStatus = std::int32_t;
+using CCCryptorStatus = std::int32_t;
+using CC_LONG = std::uint32_t;
+inline constexpr int CC_MD5_DIGEST_LENGTH = 16;
+inline constexpr int CC_SHA512_DIGEST_LENGTH = 64;
+inline constexpr std::uint32_t kCCPRFHmacAlgSHA1 = 1;
+inline constexpr std::uint32_t kCCPRFHmacAlgSHA224 = 2;
+inline constexpr std::uint32_t kCCPRFHmacAlgSHA384 = 4;
+inline constexpr std::uint32_t kCCPRFHmacAlgSHA512 = 5;
+inline unsigned char* CC_MD5(const void* data, CC_LONG len, unsigned char* md) { (void)data; (void)len; if (md) std::memset(md, 0, CC_MD5_DIGEST_LENGTH); return md; }
+inline unsigned char* CC_SHA512(const void* data, CC_LONG len, unsigned char* md) { (void)data; (void)len; if (md) std::memset(md, 0, CC_SHA512_DIGEST_LENGTH); return md; }
+inline CCStatus CCRandomGenerateBytes(void* bytes, std::size_t count) { if (bytes && count) std::memset(bytes, 0, count); return 0; }
+#endif
+#ifndef FTLC_IMAGEIO_SHIMS
+#define FTLC_IMAGEIO_SHIMS
+typedef const void* CGImageSourceRef;
+typedef void* CGImageDestinationRef;
+inline const void* kCGImageSourceShouldCache = nullptr;
+inline const void* kCGImageSourceShouldCacheImmediately = nullptr;
+inline const void* kCGImageSourceShouldAllowFloat = nullptr;
+inline const void* kCGImageSourceCreateThumbnailWithTransform = nullptr;
+inline const void* kCGImageSourceCreateThumbnailFromImageIfAbsent = nullptr;
+inline const void* kCGImageSourceCreateThumbnailFromImageAlways = nullptr;
+inline const void* kCGImageSourceThumbnailMaxPixelSize = nullptr;
+inline const void* kCGImagePropertyPixelWidth = nullptr;
+inline const void* kCGImagePropertyPixelHeight = nullptr;
+inline const void* kCGImagePropertyOrientation = nullptr;
+inline CGImageSourceRef CGImageSourceCreateWithData(const void*, const void*) { return nullptr; }
+template <typename _O = const void*>
+inline CGImageSourceRef CGImageSourceCreateWithURL(const void*, _O) { return nullptr; }
+inline std::size_t CGImageSourceGetCount(CGImageSourceRef) { return 0; }
+inline CGImageRef CGImageSourceCreateImageAtIndex(CGImageSourceRef, std::size_t, const void*) { return nullptr; }
+inline CGImageRef CGImageSourceCreateThumbnailAtIndex(CGImageSourceRef, std::size_t, const void*) { return nullptr; }
+inline CFDictionaryRef CGImageSourceCopyPropertiesAtIndex(CGImageSourceRef, std::size_t, const void*) { return nullptr; }
+#endif
+#ifndef kCMClockRef_DEFINED
+#define kCMClockRef_DEFINED
+inline void* CMClockGetHostTimeClock() { return nullptr; }
+inline CMTime CMClockGetTime(const void*) { return CMTime{}; }
+inline double CMClockGetAnchorTime(const void*, CMTime*, CMTime*) { return 0.0; }
+typedef void* CMTimebaseRef;
+template <typename _A, typename _B, typename _C>
+inline std::int32_t CMTimebaseCreateWithSourceClock(const _A&, const _B&, const _C&) { return 0; }
+template <typename _A, typename _B, typename _C>
+inline std::int32_t CMTimebaseCreateWithMasterClock(const _A&, const _B&, const _C&) { return 0; }
+inline std::int32_t CMTimebaseSetRate(CMTimebaseRef, double) { return 0; }
+inline std::int32_t CMTimebaseSetTime(CMTimebaseRef, CMTime) { return 0; }
+inline CMTime CMTimebaseGetTime(CMTimebaseRef) { return CMTime{}; }
+#endif
+#ifndef kSystemSoundID_Vibrate
+inline constexpr std::uint32_t kSystemSoundID_Vibrate = 4095;
+inline void AudioServicesPlaySystemSound(std::uint32_t sid) { (void)sid; }
+inline void AudioServicesPlayAlertSound(std::uint32_t sid) { (void)sid; }
+inline void AudioServicesPlaySystemSoundWithCompletion(std::uint32_t sid, const auto& cb) { (void)sid; (void)cb; }
+inline std::int32_t AudioServicesCreateSystemSoundID(const void* url, std::uint32_t* out) { (void)url; if (out) *out = 0; return 0; }
+inline std::int32_t AudioServicesDisposeSystemSoundID(std::uint32_t sid) { (void)sid; return 0; }
+#endif
+#endif
 
 inline ::ftlc_objc::id NSStringFromClass(::ftlc_objc::Class cls) {
     static auto fn = reinterpret_cast<::ftlc_objc::id (*)(::ftlc_objc::Class)>(::ftlc_objc::dlsym_default("NSStringFromClass"));
@@ -1357,8 +2297,13 @@ inline ::ftlc_objc::id NSAccessibilityRoleDescriptionForUIElement(::ftlc_objc::i
 }
 
 // CoreFoundation extras
-struct CFRange { CFIndex location; CFIndex length; };
+struct CFRange {
+    CFIndex location;
+    CFIndex length;
+    operator std::pair<long, long>() const { return {static_cast<long>(location), static_cast<long>(length)}; }
+};
 inline CFRange CFRangeMake(CFIndex loc, CFIndex len) { return CFRange{loc, len}; }
+extern "C" CFRange CFStringTokenizerGetCurrentTokenRange(CFStringTokenizerRef);
 using CFPropertyListRef = const void*;
 using CFAttributedStringRef = const void*;
 struct CFDictionaryKeyCallBacks {
@@ -1550,6 +2495,17 @@ inline Boolean CTFontGetGlyphsForCharacters(CTFontRef f, const UniChar* chars, C
     static auto fn = reinterpret_cast<Boolean (*)(CTFontRef, const UniChar*, CGGlyph*, CFIndex)>(::ftlc_objc::dlsym_default("CTFontGetGlyphsForCharacters"));
     return (fn && f) ? fn(f, chars, glyphs, count) : 0;
 }
+template <typename _C, typename _G>
+requires (!std::is_same_v<std::decay_t<_C>, UniChar> || !std::is_same_v<std::decay_t<_G>, CGGlyph>)
+inline Boolean CTFontGetGlyphsForCharacters(CTFontRef f, const _C* chars, _G* glyphs, CFIndex count) {
+    if (!f || !chars || !glyphs || count <= 0) return 0;
+    std::vector<UniChar> u(static_cast<std::size_t>(count));
+    std::vector<CGGlyph> g(static_cast<std::size_t>(count), 0);
+    for (CFIndex i = 0; i < count; ++i) u[static_cast<std::size_t>(i)] = static_cast<UniChar>(chars[i]);
+    Boolean r = CTFontGetGlyphsForCharacters(f, u.data(), g.data(), count);
+    for (CFIndex i = 0; i < count; ++i) glyphs[i] = static_cast<_G>(g[static_cast<std::size_t>(i)]);
+    return r;
+}
 inline CGAffineTransform CTFontGetMatrix(CTFontRef f) {
     static void* fn = ::ftlc_objc::dlsym_default("CTFontGetMatrix");
     return (fn && f) ? ::ftlc_objc::c_call_ffi<CGAffineTransform>(fn, f) : CGAffineTransformIdentity;
@@ -1594,6 +2550,30 @@ inline CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz) 
     static void* fn = ::ftlc_objc::dlsym_default("CATransform3DMakeScale");
     return fn ? ::ftlc_objc::c_call_ffi<CATransform3D>(fn, sx, sy, sz) : CATransform3D{};
 }
+inline CATransform3D CATransform3DTranslate(CATransform3D t, CGFloat tx, CGFloat ty, CGFloat tz) { t.m41 += tx; t.m42 += ty; t.m43 += tz; return t; }
+inline CATransform3D CATransform3DScale(CATransform3D t, CGFloat sx, CGFloat sy, CGFloat sz) { t.m11 *= sx; t.m22 *= sy; t.m33 *= sz; return t; }
+inline CATransform3D CATransform3DRotate(CATransform3D t, CGFloat, CGFloat, CGFloat, CGFloat) { return t; }
+inline CATransform3D CATransform3DInvert(CATransform3D t) { return t; }
+inline bool CATransform3DEqualToTransform(CATransform3D, CATransform3D) { return true; }
+struct vImage_CGImageFormat {
+    std::uint32_t bitsPerComponent = 8;
+    std::uint32_t bitsPerPixel = 32;
+    CGColorSpaceRef colorSpace = nullptr;
+    CGBitmapInfo bitmapInfo = 0;
+    std::uint32_t version = 0;
+    const CGFloat* decode = nullptr;
+    int renderingIntent = 0;
+};
+inline constexpr long kvImageGetTempBufferSize = 1;
+extern "C" CGFloat CTFontGetAscent(CTFontRef);
+extern "C" CGFloat CTFontGetDescent(CTFontRef);
+extern "C" CGFloat CTFontGetLeading(CTFontRef);
+extern "C" CGFloat CTFontGetSize(CTFontRef);
+extern "C" std::int32_t CMTimeCompare(CMTime, CMTime);
+extern "C" CMTime CMTimeAdd(CMTime, CMTime);
+extern "C" CMTime CMTimeSubtract(CMTime, CMTime);
+extern "C" CMTime CMTimeMinimum(CMTime, CMTime);
+extern "C" CMTime CMTimeMaximum(CMTime, CMTime);
 struct CAFrameRateRange { float minimum, maximum, preferred; };
 inline CAFrameRateRange CAFrameRateRangeMake(float mn, float mx, float pref) { return CAFrameRateRange{mn, mx, pref}; }
 #define kCALineCapRound (::ftlc_objc::ns_string("round"))
@@ -1731,6 +2711,12 @@ inline std::int32_t AXUIElementCopyAttributeValue(AXUIElementRef elem, CFStringR
     std::int32_t rc = AXUIElementCopyAttributeValue(elem, attr, &tmp);
     if (tmp) val = tmp;
     return rc;
+}
+template <typename _V>
+requires (!__is_same(__remove_cvref(_V), CFTypeRef*) && !__is_same(__remove_cvref(_V), std::optional<CFTypeRef>))
+inline std::int32_t AXUIElementCopyAttributeValue(AXUIElementRef elem, CFStringRef attr, _V&&) {
+    CFTypeRef tmp = nullptr;
+    return AXUIElementCopyAttributeValue(elem, attr, &tmp);
 }
 using CFMachPortRef = void*;
 using NSToolTipTag = NSInteger;
@@ -1975,6 +2961,8 @@ inline void NSDecimalRound(NSDecimal* result, const NSDecimal* num, NSInteger sc
     static auto fn = reinterpret_cast<void (*)(NSDecimal*, const NSDecimal*, NSInteger, NSUInteger)>(::ftlc_objc::dlsym_default("NSDecimalRound"));
     if (fn) fn(result, num, scale, mode);
 }
+template <typename _D, typename _M> requires (!std::is_same_v<std::decay_t<_D>, NSDecimal>)
+inline void NSDecimalRound(_D*, const _D*, NSInteger, _M) {}
 inline CFStringRef FSEventStreamCopyDescription(ConstFSEventStreamRef s) {
     static auto fn = reinterpret_cast<CFStringRef (*)(ConstFSEventStreamRef)>(::ftlc_objc::dlsym_default("FSEventStreamCopyDescription"));
     return (fn && s) ? fn(s) : nullptr;
@@ -2028,6 +3016,8 @@ inline const UInt8* CFDataGetBytePtr(CFDataRef d) {
     static auto fn = reinterpret_cast<const UInt8* (*)(CFDataRef)>(::ftlc_objc::dlsym_default("CFDataGetBytePtr"));
     return (fn && d) ? fn(d) : nullptr;
 }
+template <typename _A> requires (std::is_same_v<std::decay_t<_A>, ::swiftrt::Any>)
+inline const UInt8* CFDataGetBytePtr(const _A&) { return nullptr; }
 inline CFStringRef CFStringCreateWithCharacters(CFAllocatorRef alloc, const UniChar* chars, CFIndex n) {
     static auto fn = reinterpret_cast<CFStringRef (*)(CFAllocatorRef, const UniChar*, CFIndex)>(::ftlc_objc::dlsym_default("CFStringCreateWithCharacters"));
     return fn ? fn(alloc, chars, n) : nullptr;
@@ -2096,7 +3086,7 @@ inline SecKeyRef SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef attrs, 
     return fn ? fn(keyData, attrs, err) : nullptr;
 }
 template <typename _Err>
-requires (std::is_same_v<std::decay_t<_Err>, std::nullopt_t> || requires(const _Err& e) { e.has_value(); })
+requires (std::is_same_v<std::decay_t<_Err>, std::nullopt_t> || std::is_same_v<std::decay_t<_Err>, void*> || requires(const _Err& e) { e.has_value(); })
 inline SecKeyRef SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef attrs, _Err&&) {
     return SecKeyCreateWithData(keyData, attrs, nullptr);
 }
@@ -2145,6 +3135,22 @@ inline void CTFontDrawGlyphs(CTFontRef f, const CGGlyph* glyphs, const CGPoint* 
     static auto fn = reinterpret_cast<void (*)(CTFontRef, const CGGlyph*, const CGPoint*, std::size_t, CGContextRef)>(::ftlc_objc::dlsym_default("CTFontDrawGlyphs"));
     if (fn && f) fn(f, glyphs, pos, count, ctx);
 }
+template <typename _GA, typename _PA> requires (requires(const _GA& g) { g.items; } || requires(const _PA& p) { p.items; })
+inline void CTFontDrawGlyphs(CTFontRef f, const _GA& glyphs, const _PA& pos, std::size_t count, CGContextRef ctx) {
+    const CGGlyph* gp = nullptr;
+    const CGPoint* pp = nullptr;
+    if constexpr (requires { glyphs.items; }) {
+        if constexpr (std::is_same_v<typename std::decay_t<_GA>::value_type, CGGlyph>) gp = glyphs.items.data();
+    } else if constexpr (std::is_convertible_v<_GA, const CGGlyph*>) {
+        gp = glyphs;
+    }
+    if constexpr (requires { pos.items; }) {
+        if constexpr (std::is_same_v<typename std::decay_t<_PA>::value_type, CGPoint>) pp = pos.items.data();
+    } else if constexpr (std::is_convertible_v<_PA, const CGPoint*>) {
+        pp = pos;
+    }
+    if (gp && pp) CTFontDrawGlyphs(f, gp, pp, count, ctx);
+}
 inline void CTRunGetPositions(CTRunRef run, CFRange r, CGPoint* buf) {
     static void* fn = ::ftlc_objc::dlsym_default("CTRunGetPositions");
     if (fn && run) ::ftlc_objc::c_call_ffi<void>(fn, run, r, buf);
@@ -2161,6 +3167,22 @@ inline CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, std::uint32_t orient,
     static void* fn = ::ftlc_objc::dlsym_default("CTFontGetBoundingRectsForGlyphs");
     return (fn && f) ? ::ftlc_objc::c_call_ffi<CGRect>(fn, f, orient, glyphs, rects, cnt) : CGRectZero;
 }
+template <typename _GA> requires requires(const _GA& g) { g.items; }
+inline CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, std::uint32_t orient, const _GA& glyphs, CGRect* rects, CFIndex cnt) {
+    return CTFontGetBoundingRectsForGlyphs(f, orient, glyphs.items.data(), rects, cnt);
+}
+template <typename _GA> requires requires(const _GA& g) { g.items; }
+inline CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, std::uint32_t orient, const _GA& glyphs, std::nullopt_t, CFIndex cnt) {
+    return CTFontGetBoundingRectsForGlyphs(f, orient, glyphs.items.data(), nullptr, cnt);
+}
+template <typename _O, typename _G, typename _R> requires (!std::is_same_v<std::decay_t<_O>, std::uint32_t> || std::is_same_v<std::decay_t<_R>, std::nullopt_t>)
+inline CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef f, const _O&, const _G& glyphs, const _R& rects, CFIndex cnt) {
+    const CGGlyph* gp = nullptr;
+    if constexpr (requires { glyphs.items; }) gp = glyphs.items.data(); else gp = glyphs;
+    CGRect* rp = nullptr;
+    if constexpr (!std::is_same_v<std::decay_t<_R>, std::nullopt_t> && !std::is_integral_v<std::decay_t<_R>>) rp = rects;
+    return CTFontGetBoundingRectsForGlyphs(f, 0U, gp, rp, cnt);
+}
 inline bool CGRectContainsRect(CGRect a, CGRect b) { return NSContainsRect(a, b); }
 inline CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStringRef type, std::size_t count, CFDictionaryRef opts) {
     static auto fn = reinterpret_cast<CGImageDestinationRef (*)(CFURLRef, CFStringRef, std::size_t, CFDictionaryRef)>(::ftlc_objc::dlsym_default("CGImageDestinationCreateWithURL"));
@@ -2169,6 +3191,9 @@ inline CGImageDestinationRef CGImageDestinationCreateWithURL(CFURLRef url, CFStr
 inline void CGImageDestinationAddImage(CGImageDestinationRef dst, CGImageRef img, CFDictionaryRef props) {
     static auto fn = reinterpret_cast<void (*)(CGImageDestinationRef, CGImageRef, CFDictionaryRef)>(::ftlc_objc::dlsym_default("CGImageDestinationAddImage"));
     if (fn && dst) fn(dst, img, props);
+}
+inline void CGImageDestinationAddImage(CGImageDestinationRef dst, CGImageRef img, std::nullopt_t) {
+    CGImageDestinationAddImage(dst, img, static_cast<CFDictionaryRef>(nullptr));
 }
 inline std::uint32_t CGDisplaySerialNumber(CGDirectDisplayID d) {
     static auto fn = reinterpret_cast<std::uint32_t (*)(CGDirectDisplayID)>(::ftlc_objc::dlsym_default("CGDisplaySerialNumber"));
@@ -2224,6 +3249,14 @@ inline unsigned char* CC_SHA256(const void* data, CC_LONG len, unsigned char* md
 inline int CCKeyDerivationPBKDF(std::uint32_t alg, const char* pass, std::size_t passLen, const std::uint8_t* salt, std::size_t saltLen, std::uint32_t prf, unsigned int rounds, std::uint8_t* derived, std::size_t derivedLen) {
     static auto fn = reinterpret_cast<int (*)(std::uint32_t, const char*, std::size_t, const std::uint8_t*, std::size_t, std::uint32_t, unsigned int, std::uint8_t*, std::size_t)>(::ftlc_objc::dlsym_default("CCKeyDerivationPBKDF"));
     return fn ? fn(alg, pass, passLen, salt, saltLen, prf, rounds, derived, derivedLen) : -1;
+}
+template <typename _SC> requires __is_same(_SC, signed char)
+inline int CCKeyDerivationPBKDF(std::uint32_t alg, const _SC* pass, std::size_t passLen, const std::uint8_t* salt, std::size_t saltLen, std::uint32_t prf, unsigned int rounds, std::uint8_t* derived, std::size_t derivedLen) {
+    return CCKeyDerivationPBKDF(alg, reinterpret_cast<const char*>(pass), passLen, salt, saltLen, prf, rounds, derived, derivedLen);
+}
+inline unsigned int CCCalibratePBKDF(std::uint32_t alg, std::size_t passLen, std::size_t saltLen, std::uint32_t prf, std::size_t derivedLen, std::uint32_t msec) {
+    static auto fn = reinterpret_cast<unsigned int (*)(std::uint32_t, std::size_t, std::size_t, std::uint32_t, std::size_t, std::uint32_t)>(::ftlc_objc::dlsym_default("CCCalibratePBKDF"));
+    return fn ? fn(alg, passLen, saltLen, prf, derivedLen, msec) : 10000U;
 }
 struct AuthorizationRights { std::uint32_t count; AuthorizationItem* items; };
 inline OSStatus AuthorizationCreate(const AuthorizationRights* rights, const void* env, std::uint32_t flags, AuthorizationRef* auth) {
@@ -2494,6 +3527,13 @@ inline std::int32_t CCCrypt(std::uint32_t op, std::uint32_t alg, std::uint32_t o
 inline OSStatus UCKeyTranslate(const UCKeyboardLayout* layout, std::uint16_t vk, std::uint16_t action, std::uint32_t modState, std::uint32_t kbdType, std::uint32_t opts, std::uint32_t* deadState, UniCharCount maxLen, UniCharCount* actualLen, UniChar* unicodeStr) {
     static auto fn = reinterpret_cast<OSStatus (*)(const UCKeyboardLayout*, std::uint16_t, std::uint16_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t*, UniCharCount, UniCharCount*, UniChar*)>(::ftlc_objc::dlsym_default("UCKeyTranslate"));
     return fn ? fn(layout, vk, action, modState, kbdType, opts, deadState, maxLen, actualLen, unicodeStr) : -1;
+}
+template <typename _L> requires __is_same(_L, long)
+inline OSStatus UCKeyTranslate(const UCKeyboardLayout* layout, std::uint16_t vk, std::uint16_t action, std::uint32_t modState, std::uint32_t kbdType, std::uint32_t opts, std::uint32_t* deadState, _L maxLen, _L* actualLen, UniChar* unicodeStr) {
+    UniCharCount alen = actualLen ? static_cast<UniCharCount>(*actualLen) : 0;
+    OSStatus rc = UCKeyTranslate(layout, vk, action, modState, kbdType, opts, deadState, static_cast<UniCharCount>(maxLen), &alen, unicodeStr);
+    if (actualLen) *actualLen = static_cast<long>(alen);
+    return rc;
 }
 template <typename _Len, typename _Buf>
 inline OSStatus UCKeyTranslate(const UCKeyboardLayout* layout, std::uint16_t vk, std::uint16_t action, std::uint32_t modState, std::uint32_t kbdType, std::uint32_t opts, std::uint32_t& deadState, UniCharCount maxLen, _Len& actualLen, _Buf& unicodeStr) {
@@ -2778,13 +3818,21 @@ inline CTFramesetterRef CTFramesetterCreateWithAttributedString(CFAttributedStri
     static auto fn = reinterpret_cast<CTFramesetterRef (*)(CFAttributedStringRef)>(::ftlc_objc::dlsym_default("CTFramesetterCreateWithAttributedString"));
     return (fn && s) ? fn(s) : nullptr;
 }
-inline CGSize CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterRef fs, CFRange range, CFDictionaryRef attrs, CGSize constraints, CFRange* fitRange) {
+template <typename _A = CFDictionaryRef, typename _R = CFRange*>
+inline CGSize CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterRef fs, CFRange range, _A attrs, CGSize constraints, _R fitRange) {
     static void* fn = ::ftlc_objc::dlsym_default("CTFramesetterSuggestFrameSizeWithConstraints");
-    return (fn && fs) ? ::ftlc_objc::c_call_ffi<CGSize>(fn, fs, range, attrs, constraints, fitRange) : CGSize{0, 0};
+    CFDictionaryRef ap = nullptr;
+    CFRange* rp = nullptr;
+    if constexpr (std::is_convertible_v<_A, CFDictionaryRef>) ap = attrs;
+    if constexpr (std::is_convertible_v<_R, CFRange*>) rp = fitRange;
+    return (fn && fs) ? ::ftlc_objc::c_call_ffi<CGSize>(fn, fs, range, ap, constraints, rp) : CGSize{0, 0};
 }
-inline CTFrameRef CTFramesetterCreateFrame(CTFramesetterRef fs, CFRange range, CGPathRef path, CFDictionaryRef attrs) {
+template <typename _A = CFDictionaryRef>
+inline CTFrameRef CTFramesetterCreateFrame(CTFramesetterRef fs, CFRange range, CGPathRef path, _A attrs) {
     static void* fn = ::ftlc_objc::dlsym_default("CTFramesetterCreateFrame");
-    return (fn && fs) ? ::ftlc_objc::c_call_ffi<CTFrameRef>(fn, fs, range, path, attrs) : nullptr;
+    CFDictionaryRef ap = nullptr;
+    if constexpr (std::is_convertible_v<_A, CFDictionaryRef>) ap = attrs;
+    return (fn && fs) ? ::ftlc_objc::c_call_ffi<CTFrameRef>(fn, fs, range, path, ap) : nullptr;
 }
 inline void CTFrameDraw(CTFrameRef frame, CGContextRef ctx) {
     static auto fn = reinterpret_cast<void (*)(CTFrameRef, CGContextRef)>(::ftlc_objc::dlsym_default("CTFrameDraw"));
@@ -2877,6 +3925,7 @@ inline std::uint32_t CGBitmapContextGetBitmapInfo(CGContextRef ctx) {
     return (fn && ctx) ? fn(ctx) : 0;
 }
 namespace ftlc_objc {
+extern "C++" {
 inline id ns_number(CGSize v) {
     static Class cls = get_class("NSValue");
     static SEL s_fn = sel("valueWithSize:");
@@ -2892,6 +3941,7 @@ inline id ns_number(CGPoint v) {
     static SEL s_fn = sel("valueWithPoint:");
     return msg_send<id>(cls, s_fn, v);
 }
+}
 inline id ns_number(NSRange v) {
     static Class cls = get_class("NSValue");
     static SEL s_fn = sel("valueWithRange:");
@@ -2901,5 +3951,746 @@ inline id ns_number(NSRange v) {
 
 inline const CFStringRef kCGWindowOwnerPID = nullptr;
 using OptionBits = std::uint32_t;
+
+inline std::int64_t vImageBoxConvolve_ARGB8888(const void*, const void*, void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, const void*, std::uint32_t) { return 0; }
+template <typename _VB1, typename _VB2>
+inline std::int64_t vImageBoxConvolve_ARGB8888(const _VB1&, const _VB2&, void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, const void*, std::uint32_t) { return 0; }
+using vDSP_Length = std::uint64_t;
+inline constexpr std::uint32_t kAudioFormatFlagsNativeEndian = 0;
+template <typename _A = CGFloat*, typename _D = CGFloat*, typename _L = CGFloat*>
+inline double CTLineGetTypographicBounds(const void* line, _A ascent, _D descent, _L leading) {
+    static auto fn = reinterpret_cast<double (*)(const void*, CGFloat*, CGFloat*, CGFloat*)>(::ftlc_objc::dlsym_default("CTLineGetTypographicBounds"));
+    CGFloat* ap = nullptr; CGFloat* dp = nullptr; CGFloat* lp = nullptr;
+    if constexpr (std::is_convertible_v<_A, CGFloat*>) ap = ascent;
+    if constexpr (std::is_convertible_v<_D, CGFloat*>) dp = descent;
+    if constexpr (std::is_convertible_v<_L, CGFloat*>) lp = leading;
+    return (fn && line) ? fn(line, ap, dp, lp) : 0.0;
+}
+#include <sys/utsname.h>
+template <typename _A = CFAllocatorRef, typename _E = CFDictionaryRef, typename _O = void**>
+inline std::int32_t CMVideoFormatDescriptionCreate(_A, std::uint32_t, std::int32_t, std::int32_t, _E, _O) { return 0; }
+template <typename _A = CFAllocatorRef, typename _I = void*, typename _O = void**>
+inline std::int32_t CMVideoFormatDescriptionCreateForImageBuffer(_A, _I, _O) { return 0; }
+inline CMVideoDimensions CMVideoFormatDescriptionGetDimensions(const void*) { return {0, 0}; }
+template <typename... _A> inline std::int32_t CMSampleBufferCreateReadyWithImageBuffer(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t CMSampleBufferCreateForImageBuffer(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t CVPixelBufferCreateWithBytes(_A&&...) { return 0; }
+#ifndef kCGColorSpaceDisplayP3
+#define kCGColorSpaceDisplayP3 (::ftlc_objc::ns_string("kCGColorSpaceDisplayP3"))
+#endif
+inline void* CMSampleBufferGetImageBuffer(const void*) { return nullptr; }
+inline void* CTTypesetterCreateWithAttributedString(const void*) { return nullptr; }
+inline void* CTTypesetterCreateLine(const void*, CFRange) { return nullptr; }
+inline void* CTTypesetterCreateLineWithOffset(const void*, CFRange, double) { return nullptr; }
+template <typename _T = const void*>
+inline void* CTLineCreateTruncatedLine(const void*, double, std::uint32_t, _T) { return nullptr; }
+inline CFRange CTLineGetStringRange(const void*) { return CFRange{0, 0}; }
+inline CGRect CTLineGetBoundsWithOptions(const void*, unsigned long) { return CGRect{CGPoint{0, 0}, CGSize{0, 0}}; }
+inline double CTLineGetTrailingWhitespaceWidth(const void*) { return 0.0; }
+inline ::CMTime CMTimeConvertScale(::CMTime t, std::int32_t, std::uint32_t) { return t; }
+#ifndef kCGImagePropertyTIFFDictionary
+#define kCGImagePropertyTIFFDictionary (::ftlc_objc::ns_string("TIFF"))
+#define kCGImagePropertyTIFFTileWidth (::ftlc_objc::ns_string("TileWidth"))
+#define kCGImagePropertyTIFFTileLength (::ftlc_objc::ns_string("TileLength"))
+#endif
+template <typename _O = const void*>
+inline CFDictionaryRef CGImageSourceCopyProperties(const void*, _O = nullptr) { return nullptr; }
+inline constexpr int kFFTRadix2 = 0;
+using vDSP_Stride = long;
+inline void* vDSP_create_fftsetup(unsigned long, int) { return nullptr; }
+inline void vDSP_destroy_fftsetup(void*) {}
+template <typename... _A> inline void vDSP_hann_window(_A&&...) {}
+template <typename... _A> inline void vDSP_vadd(_A&&...) {}
+inline const void* kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2 = nullptr;
+template <typename _U, typename _L = CFStringRef>
+inline void* CTFontCreateUIFontForLanguage(_U, CGFloat, _L = nullptr) { return nullptr; }
+#ifndef kCTFontWeightTrait
+#define kCTFontWeightTrait (::ftlc_objc::ns_string("NSCTFontWeightTrait"))
+#endif
+inline constexpr int kNumberSpacingType = 6;
+inline constexpr int kMonospacedNumbersSelector = 0;
+inline constexpr int kProportionalNumbersSelector = 1;
+#ifndef kCTFontOpenTypeFeatureTag
+#define kCTFontOpenTypeFeatureTag (::ftlc_objc::ns_string("CTFeatureOpenTypeTag"))
+#define kCTFontOpenTypeFeatureValue (::ftlc_objc::ns_string("CTFeatureOpenTypeValue"))
+#endif
+#ifndef kCGImagePropertyAPNGDelayTime
+#define kCGImagePropertyAPNGDelayTime (::ftlc_objc::ns_string("DelayTime"))
+#define kCGImagePropertyAPNGUnclampedDelayTime (::ftlc_objc::ns_string("UnclampedDelayTime"))
+#define kCGImagePropertyAPNGLoopCount (::ftlc_objc::ns_string("LoopCount"))
+#endif
+inline constexpr std::uint32_t kCMMediaType_Video = 0x76696465;
+inline constexpr std::uint32_t kCMMediaType_Audio = 0x736f756e;
+inline constexpr std::uint32_t kAudioChannelLayoutTag_Mono = (100U << 16) | 1U;
+inline constexpr std::uint32_t kAudioChannelLayoutTag_Stereo = (101U << 16) | 2U;
+template <typename _F> inline std::uint32_t CMFormatDescriptionGetMediaType(const _F&) { return 0; }
+template <typename... _A> inline std::int32_t CMAudioFormatDescriptionCreate(_A&&...) { return 0; }
+inline constexpr std::uint32_t kAudioUnitType_FormatConverter = 0x61756663;
+inline constexpr std::uint32_t kAudioUnitSubType_AUConverter = 0x636f6e76;
+inline constexpr std::uint32_t kAudioUnitSubType_AUiPodTimeOther = 0x6970746f;
+template <typename... _A> inline std::int32_t AUGraphSetNodeInputCallback(_A&&...) { return 0; }
+inline int statfs(const std::string& p, struct statfs* b) { return ::statfs(p.c_str(), b); }
+using FFTRadix = int;
+inline constexpr std::uint32_t kvImageARGB8888 = 0;
+inline constexpr std::uint32_t kvImage420Yp8_Cb8_Cr8 = 0;
+inline const void* kvImage_YpCbCrToARGBMatrix_ITU_R_709_2 = nullptr;
+template <typename... _A> inline long vImageScale_Planar8(_A&&...) { return 0; }
+template <typename... _A> inline long vImageConvert_420Yp8_Cb8_Cr8ToARGB8888(_A&&...) { return 0; }
+template <typename... _A> inline long vImageUnpremultiplyData_RGBA8888(_A&&...) { return 0; }
+template <typename... _A> inline long vImageUnpremultiplyData_ARGB8888(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t CMSampleBufferCreate(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t CMSampleBufferGetSampleTimingInfoArray(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t CMSampleBufferCreateCopyWithNewTiming(_A&&...) { return 0; }
+#ifndef kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding
+#define kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding (::ftlc_objc::ns_string("ResetDecoderBeforeDecoding"))
+#endif
+#ifndef kCVPixelBufferPoolMinimumBufferCountKey
+#define kCVPixelBufferPoolMinimumBufferCountKey (::ftlc_objc::ns_string("MinimumBufferCount"))
+#define kCVPixelBufferPoolAllocationThresholdKey (::ftlc_objc::ns_string("AllocationThreshold"))
+#endif
+#ifndef kCGImagePropertyAPNGFrameInfoArray
+#define kCGImagePropertyAPNGFrameInfoArray (::ftlc_objc::ns_string("FrameInfo"))
+#endif
+#ifndef kCGImagePropertyMakerAppleDictionary
+#define kCGImagePropertyMakerAppleDictionary (::ftlc_objc::ns_string("{MakerApple}"))
+#endif
+inline void* CTFontDescriptorCreateCopyWithAttributes(const void* d, const void*) { return const_cast<void*>(d); }
+#ifndef kCTFontTraitsAttribute
+#define kCTFontTraitsAttribute (::ftlc_objc::ns_string("NSCTFontTraitsAttribute"))
+#endif
+template <typename... _A> inline long vImageConvert_YpCbCrToARGB_GenerateConversion(_A&&...) { return 0; }
+template <typename... _A> inline long vImageConvert_ARGBToYpCbCr_GenerateConversion(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(_A&&...) { return 0; }
+inline constexpr std::uint32_t kAudioUnitType_Mixer = 0x61756d78;
+inline constexpr std::uint32_t kAudioUnitSubType_MultiChannelMixer = 0x6d636d78;
+inline constexpr std::uint32_t kAudioUnitType_Effect = 0x61756678;
+inline constexpr std::uint32_t kAudioUnitSubType_NBandEQ = 0x6e626571;
+inline constexpr std::int32_t kCVReturnWouldExceedAllocationThreshold = -6689;
+inline constexpr std::uint32_t kAudioConverterPropertyPerformDownmix = 0x646d6978;
+inline constexpr std::uint32_t kConverterPrimeMethod_None = 2;
+inline constexpr std::uint32_t kAudioConverterPrimeMethod = 0x70726d6d;
+template <typename... _A> inline std::int32_t AudioConverterNew(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t AudioConverterDispose(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t AudioConverterSetProperty(_A&&...) { return 0; }
+template <typename... _A> inline std::int32_t AudioConverterFillComplexBuffer(_A&&...) { return 0; }
+inline bool VTIsHardwareDecodeSupported(std::uint32_t) { return true; }
+using CMItemCount = long;
+struct AudioChannelLayout { std::uint32_t mChannelLayoutTag = 0; std::uint32_t mChannelBitmap = 0; std::uint32_t mNumberChannelDescriptions = 0; };
+template <typename... _A> inline std::int32_t CMAudioSampleBufferCreateReadyWithPacketDescriptions(_A&&...) { return 0; }
+inline constexpr double kCLDistanceFilterNone = -1.0;
+using uLong = unsigned long;
+using Bytef = unsigned char;
+inline uLong compressBound(uLong n) { return n + (n >> 12) + (n >> 14) + 11; }
+inline int compress2(Bytef*, uLong*, const Bytef*, uLong, int) { return 0; }
+template <typename _B> inline std::int32_t AUGraphIsRunning(void*, _B* out) { if (out) *out = 0; return 0; }
+#ifndef kCTForegroundColorFromContextAttributeName
+#define kCTForegroundColorFromContextAttributeName (::ftlc_objc::ns_string("CTForegroundColorFromContext"))
+#endif
+inline void CTRunDraw(const void*, CGContextRef, CFRange) {}
+template <typename... _A> inline int compression_stream_init(_A&&...) { return 0; }
+template <typename... _A> inline int compression_stream_process(_A&&...) { return 0; }
+template <typename... _A> inline int compression_stream_destroy(_A&&...) { return 0; }
+inline CFIndex CTTypesetterSuggestLineBreak(const void*, CFIndex, double) { return 0; }
+inline CFIndex CTTypesetterSuggestClusterBreak(const void*, CFIndex, double) { return 0; }
+template <typename _O = void*>
+inline void* CGImageDestinationCreateWithData(void*, CFStringRef, std::size_t, _O = nullptr) { return nullptr; }
+inline constexpr CFIndex kCTRunDelegateVersion1 = 1;
+#ifndef kCTRunDelegateAttributeName
+#define kCTRunDelegateAttributeName (::ftlc_objc::ns_string("CTRunDelegate"))
+#endif
+#ifndef kCGImageDestinationLossyCompressionQuality
+#define kCGImageDestinationLossyCompressionQuality (::ftlc_objc::ns_string("kCGImageDestinationLossyCompressionQuality"))
+#endif
+inline constexpr unsigned long NSHashTableObjectPointerPersonality = 512;
+inline constexpr std::uint32_t kvImageDoNotTile = 16;
+inline constexpr std::uint32_t kvImageTruncateKernel = 8;
+inline constexpr std::uint32_t kCVPixelFormatType_420YpCbCr8BiPlanarFullRange = 0x34323066;
+inline constexpr std::uint32_t kCMVideoCodecType_MPEG4Video = 0x6d703476;
+inline constexpr struct { double latitude; double longitude; } kCLLocationCoordinate2DInvalid{-180.0, -180.0};
+inline double CMTimebaseGetRate(const void*) { return 1.0; }
+template <typename _S = CGFloat*>
+inline double CTLineGetOffsetForStringIndex(const void*, CFIndex, _S) { return 0.0; }
+inline CFIndex CTLineGetStringIndexForPosition(const void*, CGPoint) { return 0; }
+inline constexpr std::uint32_t kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange = 0x34323076;
+inline constexpr std::uint32_t kCVPixelFormatType_420YpCbCr8VideoRange_8A_TriPlanar = 0x76306138;
+struct vImage_YpCbCrPixelRange { int Yp_bias = 0, CbCr_bias = 0, YpRangeMax = 255, CbCrRangeMax = 255, YpMax = 255, YpMin = 0, CbCrMax = 255, CbCrMin = 0; };
+template <typename... A> inline std::int64_t vImagePremultiplyData_Planar8(A&&...) { return 0; }
+template <typename... A> inline std::int64_t vImageMatrixMultiply_ARGB8888(A&&...) { return 0; }
+inline int uname(struct utsname& u) { return ::uname(&u); }
+inline constexpr std::uint32_t kCMVideoCodecType_AV1 = 0x61763031;
+inline constexpr CFIndex kCTRunDelegateCurrentVersion = 1;
+inline const AudioStreamBasicDescription* CMAudioFormatDescriptionGetStreamBasicDescription(const void*) { return nullptr; }
+inline constexpr std::int32_t vDSP_HANN_NORM = 2;
+template <typename... A> inline void vDSP_vsmul(A&&...) {}
+template <typename... A> inline void vDSP_vmul(A&&...) {}
+template <typename... A> inline void vDSP_vflt16(A&&...) {}
+template <typename... A> inline void vDSP_vclr(A&&...) {}
+template <typename... A> inline std::int64_t vImageConvert_ARGB8888To420Yp8_CbCr8(A&&...) { return 0; }
+template <typename... A> inline std::int64_t vImageBuffer_InitWithCGImage(A&&...) { return 0; }
+inline double UIScreenScale() { return 2.0; }
+inline CGAffineTransform CATransform3DGetAffineTransform(CATransform3D t) {
+    return CGAffineTransform{t.m11, t.m12, t.m21, t.m22, t.m41, t.m42};
+}
+inline CATransform3D CATransform3DMakeAffineTransform(CGAffineTransform t) {
+    CATransform3D r = CATransform3DIdentity;
+    r.m11 = t.a; r.m12 = t.b; r.m21 = t.c; r.m22 = t.d; r.m41 = t.tx; r.m42 = t.ty;
+    return r;
+}
+inline bool CATransform3DIsIdentity(CATransform3D t) {
+    return t.m11 == 1 && t.m22 == 1 && t.m33 == 1 && t.m44 == 1 && t.m41 == 0 && t.m42 == 0 && t.m43 == 0;
+}
+using CCHmacAlgorithm = std::uint32_t;
+inline constexpr std::uint32_t kCCHmacAlgSHA1 = 0;
+inline constexpr std::uint32_t kCCHmacAlgMD5 = 1;
+inline constexpr std::uint32_t kCCHmacAlgSHA256 = 2;
+inline constexpr std::uint32_t kCCHmacAlgSHA384 = 3;
+inline constexpr std::uint32_t kCCHmacAlgSHA512 = 4;
+inline constexpr std::uint32_t kCCHmacAlgSHA224 = 5;
+template <typename... A> inline void CCHmac(A&&...) {}
+inline CGPoint CGPointApplyAffineTransform(CGPoint p, CGAffineTransform t) {
+    return CGPoint{t.a * p.x + t.c * p.y + t.tx, t.b * p.x + t.d * p.y + t.ty};
+}
+inline CGSize CGSizeApplyAffineTransform(CGSize s, CGAffineTransform t) {
+    return CGSize{t.a * s.width + t.c * s.height, t.b * s.width + t.d * s.height};
+}
+inline std::uint32_t CGImageGetAlphaInfo(const void* img) {
+    static auto fn = reinterpret_cast<std::uint32_t (*)(const void*)>(::ftlc_objc::dlsym_default("CGImageGetAlphaInfo"));
+    return (fn && img) ? fn(img) : 0;
+}
+inline const CFArrayCallBacks kCFTypeArrayCallBacks{0, nullptr, nullptr, nullptr, nullptr};
+struct CFAllocatorContext {
+    CFIndex version;
+    void* info;
+    const void* (*retain)(const void*);
+    void (*release)(const void*);
+    CFStringRef (*copyDescription)(const void*);
+    void* (*allocate)(CFIndex, CFOptionFlags, void*);
+    void* (*reallocate)(void*, CFIndex, CFOptionFlags, void*);
+    void (*deallocate)(void*, void*);
+    CFIndex (*preferredSize)(CFIndex, CFOptionFlags, void*);
+};
+inline void CFAllocatorGetContext(CFAllocatorRef, CFAllocatorContext*) {}
+inline CFAllocatorRef CFAllocatorCreate(CFAllocatorRef, CFAllocatorContext*) { return nullptr; }
+struct CTRunDelegateCallbacks {
+    CFIndex version = 0;
+    void (*dealloc)(void*) = nullptr;
+    CGFloat (*getAscent)(void*) = nullptr;
+    CGFloat (*getDescent)(void*) = nullptr;
+    CGFloat (*getWidth)(void*) = nullptr;
+    CTRunDelegateCallbacks() = default;
+    template <typename... _A> CTRunDelegateCallbacks(const _A&...) {}
+};
+inline void* CTRunDelegateCreate(const CTRunDelegateCallbacks*, void*) { return nullptr; }
+using SSLConnectionRef = const void*;
+using SSLContextRef = void*;
+using SSLReadFunc = OSStatus (*)(SSLConnectionRef, void*, std::size_t*);
+using SSLWriteFunc = OSStatus (*)(SSLConnectionRef, const void*, std::size_t*);
+inline dispatch_queue_t dispatch_get_current_queue() { return nullptr; }
+template <typename... A> inline Boolean CFReadStreamSetClient(A&&...) { return 0; }
+template <typename... A> inline void CFReadStreamClose(A&&...) {}
+template <typename... A> inline Boolean CFReadStreamOpen(A&&...) { return 0; }
+template <typename... A> inline Boolean CFReadStreamHasBytesAvailable(A&&...) { return 0; }
+template <typename... A> inline CFIndex CFReadStreamRead(A&&...) { return 0; }
+template <typename... A> inline void CFReadStreamScheduleWithRunLoop(A&&...) {}
+template <typename... A> inline void CFReadStreamUnscheduleFromRunLoop(A&&...) {}
+template <typename... A> inline Boolean CFReadStreamSetProperty(A&&...) { return 0; }
+template <typename... A> inline CFTypeRef CFReadStreamCopyProperty(A&&...) { return nullptr; }
+template <typename... A> inline CFIndex CFReadStreamGetStatus(A&&...) { return 0; }
+template <typename... A> inline CFErrorRef CFReadStreamCopyError(A&&...) { return nullptr; }
+template <typename... A> inline Boolean CFWriteStreamSetClient(A&&...) { return 0; }
+template <typename... A> inline void CFWriteStreamClose(A&&...) {}
+template <typename... A> inline Boolean CFWriteStreamOpen(A&&...) { return 0; }
+template <typename... A> inline Boolean CFWriteStreamCanAcceptBytes(A&&...) { return 0; }
+template <typename... A> inline CFIndex CFWriteStreamWrite(A&&...) { return 0; }
+template <typename... A> inline void CFWriteStreamScheduleWithRunLoop(A&&...) {}
+template <typename... A> inline void CFWriteStreamUnscheduleFromRunLoop(A&&...) {}
+template <typename... A> inline Boolean CFWriteStreamSetProperty(A&&...) { return 0; }
+template <typename... A> inline CFTypeRef CFWriteStreamCopyProperty(A&&...) { return nullptr; }
+template <typename... A> inline CFIndex CFWriteStreamGetStatus(A&&...) { return 0; }
+template <typename... A> inline CFErrorRef CFWriteStreamCopyError(A&&...) { return nullptr; }
+template <typename... A> inline void CFStreamCreatePairWithSocket(A&&...) {}
+template <typename... A> inline void CFStreamCreatePairWithSocketToHost(A&&...) {}
+using CFSocketNativeHandle = int;
+inline const CFStringRef kCFStreamSSLAllowsAnyRoot = nullptr;
+inline const CFStringRef kCFStreamSSLAllowsExpiredRoots = nullptr;
+inline const CFStringRef kCFStreamSSLAllowsExpiredCertificates = nullptr;
+inline const CFStringRef kCFStreamSSLValidatesCertificateChain = nullptr;
+inline const CFStringRef kCFStreamSSLPeerName = nullptr;
+inline const CFStringRef kCFStreamSSLCertificates = nullptr;
+inline const CFStringRef kCFStreamSSLIsServer = nullptr;
+inline const CFStringRef kCFStreamSSLLevel = nullptr;
+inline const CFStringRef kCFStreamPropertySSLSettings = nullptr;
+inline const CFStringRef kCFStreamPropertySSLContext = nullptr;
+inline const CFStringRef kCFStreamPropertyShouldCloseNativeSocket = nullptr;
+inline const CFStringRef kCFStreamSocketSecurityLevelNegotiatedSSL = nullptr;
+inline const CFStringRef kCFStreamNetworkServiceType = nullptr;
+inline const CFStringRef kCFStreamNetworkServiceTypeVoIP = nullptr;
+inline constexpr int VM_MEMORY_COREGRAPHICS_DATA = 42;
+#ifndef VM_MAKE_TAG
+#define VM_MAKE_TAG(id) ((int)((unsigned int)(id) << 24))
+#endif
+#ifndef NSFontAttributeName
+#define NSFontAttributeName (::ftlc_objc::ns_string("NSFont"))
+#define NSForegroundColorAttributeName (::ftlc_objc::ns_string("NSColor"))
+#define NSBackgroundColorAttributeName (::ftlc_objc::ns_string("NSBackgroundColor"))
+#define NSParagraphStyleAttributeName (::ftlc_objc::ns_string("NSParagraphStyle"))
+#define NSKernAttributeName (::ftlc_objc::ns_string("NSKern"))
+#define NSUnderlineStyleAttributeName (::ftlc_objc::ns_string("NSUnderline"))
+#define NSStrikethroughStyleAttributeName (::ftlc_objc::ns_string("NSStrikethrough"))
+#define NSLinkAttributeName (::ftlc_objc::ns_string("NSLink"))
+#define NSAttachmentAttributeName (::ftlc_objc::ns_string("NSAttachment"))
+#define NSBaselineOffsetAttributeName (::ftlc_objc::ns_string("NSBaselineOffset"))
+#endif
+inline bool UIInterfaceOrientationIsPortrait(long o) { return o == 1 || o == 2; }
+inline bool UIInterfaceOrientationIsLandscape(long o) { return o == 3 || o == 4; }
+#include "darwin/objc/runtime.h"
+extern "C" void* objc_msgSend(void*, void*, ...);
+inline void CGContextMoveToPoint(CGContextRef, CGFloat, CGFloat) {}
+inline void CGContextAddLineToPoint(CGContextRef, CGFloat, CGFloat) {}
+inline void CGContextAddCurveToPoint(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) {}
+inline void CGContextAddQuadCurveToPoint(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat) {}
+inline void CGContextAddArc(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, int) {}
+inline void CGContextAddArcToPoint(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) {}
+inline void CGContextAddPath(CGContextRef, CGPathRef) {}
+inline void CGContextBeginPath(CGContextRef) {}
+inline void CGContextSetLineJoin(CGContextRef, int) {}
+inline void CGContextSetMiterLimit(CGContextRef, CGFloat) {}
+inline void CGContextClosePath(CGContextRef) {}
+inline CGColorRef CGColorRetain(CGColorRef c) { return c; }
+inline bool CGRectIsInfinite(CGRect) { return false; }
+inline CGRect CGRectStandardize(CGRect r) {
+    if (r.size.width < 0) { r.origin.x += r.size.width; r.size.width = -r.size.width; }
+    if (r.size.height < 0) { r.origin.y += r.size.height; r.size.height = -r.size.height; }
+    return r;
+}
+inline void CGContextEOFillPath(CGContextRef) {}
+inline void CGContextClip(CGContextRef) {}
+inline void CGContextRotateCTM(CGContextRef, CGFloat) {}
+inline void CGContextDrawPath(CGContextRef, int) {}
+inline void CGContextSetLineDash(CGContextRef, CGFloat, const CGFloat*, std::size_t) {}
+inline void CGContextSetShadowWithColor(CGContextRef, CGSize, CGFloat, CGColorRef) {}
+inline void CGContextSetShadow(CGContextRef, CGSize, CGFloat) {}
+inline CGRect CGRectIntegral(CGRect r) { return r; }
+inline void* CGImageGetDataProvider(CGImageRef) { return nullptr; }
+inline std::size_t CGImageGetBytesPerRow(CGImageRef) { return 0; }
+inline std::size_t CGImageGetBitsPerComponent(CGImageRef) { return 8; }
+inline std::size_t CGImageGetBitsPerPixel(CGImageRef) { return 32; }
+inline void* CGDataProviderCopyData(void*) { return nullptr; }
+typedef void* VTSessionRef;
+inline constexpr double UIWindowLevelStatusBar = 1000.0;
+inline constexpr double UIWindowLevelNormal = 0.0;
+inline constexpr double UIWindowLevelAlert = 2000.0;
+inline constexpr double UIFontWeightUltraLight = -0.8;
+inline constexpr double UIFontWeightThin = -0.6;
+inline constexpr double UIFontWeightLight = -0.4;
+inline constexpr double UIFontWeightRegular = 0.0;
+inline constexpr double UIFontWeightMedium = 0.23;
+inline constexpr double UIFontWeightSemibold = 0.3;
+inline constexpr double UIFontWeightBold = 0.4;
+inline constexpr double UIFontWeightHeavy = 0.56;
+inline constexpr double UIFontWeightBlack = 0.62;
+inline void dispatch_set_target_queue(void*, void*) {}
+inline std::int32_t OSAtomicIncrement32(volatile std::int32_t* p) { return __sync_add_and_fetch(p, 1); }
+inline std::int32_t OSAtomicDecrement32(volatile std::int32_t* p) { return __sync_sub_and_fetch(p, 1); }
+inline std::int32_t OSAtomicAdd32(std::int32_t v, volatile std::int32_t* p) { return __sync_add_and_fetch(p, v); }
+inline std::int64_t OSAtomicIncrement64(volatile std::int64_t* p) { return __sync_add_and_fetch(p, 1); }
+inline std::int64_t OSAtomicDecrement64(volatile std::int64_t* p) { return __sync_sub_and_fetch(p, 1); }
+inline std::int64_t OSAtomicAdd64(std::int64_t v, volatile std::int64_t* p) { return __sync_add_and_fetch(p, v); }
+inline ::ftlc_objc::id NSStringFromCGSize(CGSize) { return ::ftlc_objc::ns_string(""); }
+inline ::ftlc_objc::id NSStringFromCGRect(CGRect) { return ::ftlc_objc::ns_string(""); }
+inline ::ftlc_objc::id NSStringFromCGPoint(CGPoint) { return ::ftlc_objc::ns_string(""); }
+inline ::ftlc_objc::id NSStringFromUIEdgeInsets(UIEdgeInsets) { return ::ftlc_objc::ns_string(""); }
+inline CGRect UIEdgeInsetsInsetRect(CGRect r, UIEdgeInsets i) {
+    return CGRect{CGPoint{r.origin.x + i.left, r.origin.y + i.top}, CGSize{r.size.width - i.left - i.right, r.size.height - i.top - i.bottom}};
+}
+#ifndef __FTLC_CVPIXELBUFFER_HELPERS__
+#define __FTLC_CVPIXELBUFFER_HELPERS__ 1
+inline std::uint32_t CVPixelBufferGetPixelFormatType(const void*) { return 0; }
+inline std::size_t CVPixelBufferGetWidth(const void*) { return 0; }
+inline std::size_t CVPixelBufferGetHeight(const void*) { return 0; }
+inline std::size_t CVPixelBufferGetBytesPerRow(const void*) { return 0; }
+inline std::size_t CVPixelBufferGetDataSize(const void*) { return 0; }
+inline std::size_t CVPixelBufferGetWidthOfPlane(const void*, std::size_t) { return 0; }
+inline std::size_t CVPixelBufferGetHeightOfPlane(const void*, std::size_t) { return 0; }
+inline std::size_t CVPixelBufferGetBytesPerRowOfPlane(const void*, std::size_t) { return 0; }
+inline void* CVPixelBufferGetBaseAddress(const void*) { return nullptr; }
+inline void* CVPixelBufferGetBaseAddressOfPlane(const void*, std::size_t) { return nullptr; }
+inline int CVPixelBufferLockBaseAddress(const void*, std::uint64_t) { return 0; }
+inline int CVPixelBufferUnlockBaseAddress(const void*, std::uint64_t) { return 0; }
+inline bool CVPixelBufferIsPlanar(const void*) { return false; }
+inline std::size_t CVPixelBufferGetPlaneCount(const void*) { return 0; }
+inline void CVPixelBufferRelease(const void*) {}
+inline void* CVPixelBufferRetain(void* p) { return p; }
+#ifndef kCVPixelFormatType_32BGRA
+#define kCVPixelFormatType_32BGRA 0x42475241U
+#define kCVPixelFormatType_32ARGB 0x00000020U
+#define kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange 0x34323076U
+#define kCVPixelFormatType_420YpCbCr8BiPlanarFullRange 0x34323066U
+#endif
+#ifndef kCVPixelBufferLock_ReadOnly
+#define kCVPixelBufferLock_ReadOnly 1ULL
+#endif
+#endif
+inline CFStringRef CFURLCreateStringByAddingPercentEscapes(void*, CFStringRef s, CFStringRef, CFStringRef, std::uint32_t) { return s; }
+template <typename... _A> inline void* CFRunLoopObserverCreateWithHandler(_A&&...) { return nullptr; }
+template <typename _M> inline void CFRunLoopAddObserver(void*, void*, const _M&) {}
+template <typename _M> inline void CFRunLoopRemoveObserver(void*, void*, const _M&) {}
+#ifndef AVLayerVideoGravityResizeAspectFill
+#define AVLayerVideoGravityResizeAspectFill (::ftlc_objc::ns_string("AVLayerVideoGravityResizeAspectFill"))
+#define AVLayerVideoGravityResizeAspect (::ftlc_objc::ns_string("AVLayerVideoGravityResizeAspect"))
+#define AVLayerVideoGravityResize (::ftlc_objc::ns_string("AVLayerVideoGravityResize"))
+#define AVCaptureSessionPresetPhoto (::ftlc_objc::ns_string("AVCaptureSessionPresetPhoto"))
+#define AVCaptureSessionPresetHigh (::ftlc_objc::ns_string("AVCaptureSessionPresetHigh"))
+#define AVCaptureSessionPresetMedium (::ftlc_objc::ns_string("AVCaptureSessionPresetMedium"))
+#define AVCaptureSessionPresetLow (::ftlc_objc::ns_string("AVCaptureSessionPresetLow"))
+#define AVCaptureSessionPreset1280x720 (::ftlc_objc::ns_string("AVCaptureSessionPreset1280x720"))
+#define AVCaptureSessionPreset1920x1080 (::ftlc_objc::ns_string("AVCaptureSessionPreset1920x1080"))
+#endif
+#ifndef kCFNull
+#define kCFNull ((void*)nullptr)
+#endif
+#ifndef kCVPixelBufferPixelFormatTypeKey
+#define kCVPixelBufferPixelFormatTypeKey (::ftlc_objc::ns_string("PixelFormatType"))
+#define kCVPixelBufferWidthKey (::ftlc_objc::ns_string("Width"))
+#define kCVPixelBufferHeightKey (::ftlc_objc::ns_string("Height"))
+#define kCVPixelBufferIOSurfacePropertiesKey (::ftlc_objc::ns_string("IOSurfaceProperties"))
+#define kCVPixelBufferMetalCompatibilityKey (::ftlc_objc::ns_string("MetalCompatibility"))
+#define kCVPixelBufferCGImageCompatibilityKey (::ftlc_objc::ns_string("CGImageCompatibility"))
+#define kCVPixelBufferCGBitmapContextCompatibilityKey (::ftlc_objc::ns_string("CGBitmapContextCompatibility"))
+#define kCVPixelBufferBytesPerRowAlignmentKey (::ftlc_objc::ns_string("BytesPerRowAlignment"))
+#endif
+#ifndef UIDeviceOrientationDidChangeNotification
+#define UIDeviceOrientationDidChangeNotification (::ftlc_objc::ns_string("UIDeviceOrientationDidChangeNotification"))
+#endif
+#ifndef UIKeyboardWillChangeFrameNotification
+#define UIKeyboardWillChangeFrameNotification (::ftlc_objc::ns_string("UIKeyboardWillChangeFrameNotification"))
+#define UIKeyboardDidChangeFrameNotification (::ftlc_objc::ns_string("UIKeyboardDidChangeFrameNotification"))
+#define UIKeyboardWillShowNotification (::ftlc_objc::ns_string("UIKeyboardWillShowNotification"))
+#define UIKeyboardWillHideNotification (::ftlc_objc::ns_string("UIKeyboardWillHideNotification"))
+#define UIKeyboardAnimationDurationUserInfoKey (::ftlc_objc::ns_string("UIKeyboardAnimationDurationUserInfoKey"))
+#define UIKeyboardAnimationCurveUserInfoKey (::ftlc_objc::ns_string("UIKeyboardAnimationCurveUserInfoKey"))
+#define UIKeyboardFrameEndUserInfoKey (::ftlc_objc::ns_string("UIKeyboardFrameEndUserInfoKey"))
+#define UIKeyboardFrameBeginUserInfoKey (::ftlc_objc::ns_string("UIKeyboardFrameBeginUserInfoKey"))
+#endif
+inline CGPathRef CGPathCreateCopyByStrokingPath(CGPathRef, const CGAffineTransform*, CGFloat, int, int, CGFloat) { return nullptr; }
+#ifndef __FTLC_UIRETURNKEY_DEFINED__
+#define __FTLC_UIRETURNKEY_DEFINED__ 1
+#define UIReturnKeyNext 4LL
+#define UIReturnKeyDone 9LL
+#define UIReturnKeyGo 1LL
+#define UIReturnKeySend 7LL
+#define UIReturnKeySearch 6LL
+#endif
+#ifndef __FTLC_NSLINEBREAK_DEFINED__
+#define __FTLC_NSLINEBREAK_DEFINED__ 1
+#define NSLineBreakByWordWrapping 0LL
+#define NSLineBreakByCharWrapping 1LL
+#define NSLineBreakByClipping 2LL
+#define NSLineBreakByTruncatingHead 3LL
+#define NSLineBreakByTruncatingTail 4LL
+#define NSLineBreakByTruncatingMiddle 5LL
+#endif
+
+
+inline void objc_removeAssociatedObjects(void* obj) {
+    static auto fn = reinterpret_cast<void (*)(void*)>(::ftlc_objc::dlsym_default("objc_removeAssociatedObjects"));
+    if (fn) fn(obj);
+}
+inline double CTFontGetCapHeight(const void* font) {
+    static auto fn = reinterpret_cast<double (*)(const void*)>(::ftlc_objc::dlsym_default("CTFontGetCapHeight"));
+    return (fn && font) ? fn(font) : 0.0;
+}
+inline CFStringRef CGImageSourceGetType(const void* src) {
+    static auto fn = reinterpret_cast<CFStringRef (*)(const void*)>(::ftlc_objc::dlsym_default("CGImageSourceGetType"));
+    return (fn && src) ? fn(src) : nullptr;
+}
+inline int SecRandomCopyBytes(std::nullopt_t, std::size_t count, void* bytes) {
+    return SecRandomCopyBytes(nullptr, count, bytes);
+}
+template <typename... A> inline void os_log(A&&...) {}
+inline constexpr int COMPRESSION_STATUS_OK = 0;
+inline constexpr int COMPRESSION_STATUS_END = 1;
+inline constexpr int COMPRESSION_STATUS_ERROR = -1;
+inline CFStringRef CTFontCopyPostScriptName(const void* font) {
+    static auto fn = reinterpret_cast<CFStringRef (*)(const void*)>(::ftlc_objc::dlsym_default("CTFontCopyPostScriptName"));
+    return (fn && font) ? fn(font) : nullptr;
+}
+inline double CTFontGetAdvancesForGlyphs(const void* font, int orientation, const void* glyphs, void* advances, long count) {
+    static auto fn = reinterpret_cast<double (*)(const void*, int, const void*, void*, long)>(::ftlc_objc::dlsym_default("CTFontGetAdvancesForGlyphs"));
+    return (fn && font) ? fn(font, orientation, glyphs, advances, count) : 0.0;
+}
+inline double CTFontGetAdvancesForGlyphs(const void* font, int orientation, const void* glyphs, std::nullopt_t, long count) {
+    return CTFontGetAdvancesForGlyphs(font, orientation, glyphs, static_cast<void*>(nullptr), count);
+}
+inline CGPathRef CTFontCreatePathForGlyph(const void* font, std::uint16_t glyph, const CGAffineTransform* matrix) {
+    static auto fn = reinterpret_cast<CGPathRef (*)(const void*, std::uint16_t, const CGAffineTransform*)>(::ftlc_objc::dlsym_default("CTFontCreatePathForGlyph"));
+    return (fn && font) ? fn(font, glyph, matrix) : nullptr;
+}
+inline CTFontRef CTFontCreateWithFontDescriptor(const void* desc, double size, const CGAffineTransform* matrix) {
+    static auto fn = reinterpret_cast<CTFontRef (*)(const void*, double, const CGAffineTransform*)>(::ftlc_objc::dlsym_default("CTFontCreateWithFontDescriptor"));
+    return (fn && desc) ? fn(desc, size, matrix) : nullptr;
+}
+inline CTFontRef CTFontCreateWithFontDescriptor(const void* desc, double size, std::nullopt_t) {
+    return CTFontCreateWithFontDescriptor(desc, size, static_cast<const CGAffineTransform*>(nullptr));
+}
+inline CGPathRef CTFontCreatePathForGlyph(const void* font, std::uint16_t glyph, std::nullopt_t) {
+    return CTFontCreatePathForGlyph(font, glyph, static_cast<const CGAffineTransform*>(nullptr));
+}
+template <typename... _A> inline void vDSP_vfill(_A&&...) {}
+template <typename... _A> inline void vDSP_vsub(_A&&...) {}
+template <typename... _A> inline void vDSP_vclip(_A&&...) {}
+template <typename... _A> inline long vImageConvert_BGRA8888toRGB565(_A&&...) { return 0; }
+template <typename... _A> inline long vImageScale_ARGB8888(_A&&...) { return 0; }
+template <typename... _A> inline long vImageBuffer_Init(_A&&...) { return 0; }
+template <typename... _A> inline int CVMetalTextureCacheCreate(_A&&...) { return 0; }
+template <typename... _A> inline int CVMetalTextureCacheCreateTextureFromImage(_A&&...) { return 0; }
+template <typename... _A> inline void* CVMetalTextureGetTexture(_A&&...) { return nullptr; }
+struct SCNVector3 { float x = 0, y = 0, z = 0; SCNVector3() = default; SCNVector3(float a, float b, float c) : x(a), y(b), z(c) {} };
+#ifndef kCIInputAspectRatioKey
+#define kCIInputAspectRatioKey (::ftlc_objc::ns_string("inputAspectRatio"))
+#endif
+inline void nw_connection_cancel(void*) {}
+inline void mt_stream_closed(void*, std::uint64_t, std::uint64_t) {}
+template <typename... _A> inline std::uint32_t mt_engine_abi_version(_A&&...) { return 0; }
+template <typename... _A> inline void* mt_engine_create(_A&&...) { return nullptr; }
+template <typename... _A> inline void mt_engine_set_route_memory(_A&&...) {}
+template <typename... _A> inline void mt_engine_set_stream_host(_A&&...) {}
+template <typename... _A> inline std::uint64_t mt_engine_next_request_id(_A&&...) { return 0; }
+template <typename... _A> inline std::uint64_t mt_session_create(_A&&...) { return 0; }
+template <typename... _A> inline void mt_session_set_transport(_A&&...) {}
+template <typename... _A> inline void mt_session_set_auth_token_ready(_A&&...) {}
+template <typename... _A> inline void mt_session_set_online(_A&&...) {}
+template <typename... _A> inline void mt_session_await_lead(_A&&...) {}
+template <typename... _A> inline void mt_session_drain(_A&&...) {}
+template <typename... _A> inline void mt_session_cancel(_A&&...) {}
+template <typename... _A> inline void mt_session_decide_retry(_A&&...) {}
+template <typename... _A> inline void mt_session_fail_request(_A&&...) {}
+template <typename... _A> inline void mt_session_set_auth_key(_A&&...) {}
+template <typename... _A> inline void mt_session_offer_temporary_key(_A&&...) {}
+template <typename... _A> inline void mt_session_update_environment(_A&&...) {}
+template <typename... _A> inline void mt_session_set_obfuscation_dc_id(_A&&...) {}
+template <typename... _A> inline void mt_session_invalidate_initialization(_A&&...) {}
+template <typename... _A> inline void mt_session_use_telegram_web(_A&&...) {}
+template <typename... _A> inline void mt_session_destroy(_A&&...) {}
+template <typename... _A> inline std::uint64_t mt_session_send(_A&&...) { return 0; }
+template <typename... _A> inline void mt_session_poll(_A&&...) {}
+template <typename _A, typename _B> inline CMTimeRange CMTimeRangeMake(const _A&, const _B&) { return {}; }
+#if TARGET_OS_IPHONE
+inline constexpr long long CMAttitudeReferenceFrameXArbitraryCorrectedZVertical = 2;
+inline constexpr long long CMAttitudeReferenceFrameXMagneticNorthZVertical = 4;
+inline constexpr long long CMAttitudeReferenceFrameXTrueNorthZVertical = 8;
+inline constexpr unsigned long kCFRunLoopAfterWaiting = 1UL << 6;
+#endif
+template <typename... _A> inline void* vImageCreateCGImageFromBuffer(_A&&...) { return nullptr; }
+inline const char* tinyasr_version() { return "0.0"; }
+template <typename... _A> inline const char* tinyasr_session_lang(_A&&...) { return "en"; }
+template <typename... _A> inline void* tinyasr_session_new(_A&&...) { return nullptr; }
+template <typename... _A> inline int tinyasr_session_finish(_A&&...) { return 0; }
+template <typename... _A> inline int tinyasr_chunk_ms(_A&&...) { return 0; }
+template <typename... _A> inline int tinyasr_lang_count(_A&&...) { return 0; }
+template <typename... _A> inline void tinyasr_set_parallel_for(_A&&...) {}
+template <typename... _A> inline float tinyasr_file_progress(_A&&...) { return 0.0f; }
+template <typename... _A> inline void* tinyasr_file_new(_A&&...) { return nullptr; }
+template <typename... _A> inline void tinyasr_file_free(_A&&...) {}
+template <typename... _A> inline int tinyasr_file_next(_A&&...) { return 0; }
+template <typename... _A> inline void tinyasr_session_free(_A&&...) {}
+template <typename... _A> inline int tinylid_num_languages(_A&&...) { return 0; }
+template <typename... _A> inline const char* tinylid_language(_A&&...) { return "en"; }
+template <typename... _A> inline void* SecAccessControlCreateWithFlags(_A&&...) { return nullptr; }
+inline constexpr std::uint8_t MTFramingAbridged = 0;
+inline constexpr std::uint8_t MTTransportAuto = 0;
+inline constexpr std::uint8_t MTEventKindReleased = 0;
+inline constexpr std::uint8_t MTNetworkUsageCellular = 1;
+inline constexpr std::uint8_t MTProxyKindNone = 0;
+struct MTWebEndpoint { const void* data = nullptr; std::size_t len = 0; MTWebEndpoint() = default; template <typename... _A> MTWebEndpoint(const _A&...) {} };
+template <typename... _A> inline std::size_t mt_buffer_length(_A&&...) { return 0; }
+template <typename... _A> inline const std::uint8_t* mt_buffer_data(_A&&...) { return nullptr; }
+template <typename... _A> inline unsigned int CTFontGetUnitsPerEm(_A&&...) { return 1000; }
+#ifndef AVEncoderBitRatePerChannelKey
+#define AVEncoderBitRatePerChannelKey (::ftlc_objc::ns_string("AVEncoderBitRatePerChannelKey"))
+#endif
+inline constexpr std::uint32_t kCVPixelFormatType_64RGBAHalf = 0x52476841U;
+template <typename... _A> inline Boolean CFDictionaryGetValueIfPresent(_A&&...) { return 0; }
+inline constexpr std::int32_t kCMPersistentTrackID_Invalid = 0;
+inline constexpr std::uint32_t kCMAttachmentMode_ShouldPropagate = 1;
+#ifndef kCVImageBufferColorPrimariesKey
+#define kCVImageBufferColorPrimariesKey (::ftlc_objc::ns_string("CVImageBufferColorPrimaries"))
+#endif
+#ifndef kCVImageBufferColorPrimaries_P3_D65
+#define kCVImageBufferColorPrimaries_P3_D65 (::ftlc_objc::ns_string("P3_D65"))
+#endif
+#ifndef kCVImageBufferYCbCrMatrix_ITU_R_601_4
+#define kCVImageBufferYCbCrMatrix_ITU_R_601_4 (::ftlc_objc::ns_string("ITU_R_601_4"))
+#endif
+#ifndef kCVImageBufferYCbCrMatrix_ITU_R_709_2
+#define kCVImageBufferYCbCrMatrix_ITU_R_709_2 (::ftlc_objc::ns_string("ITU_R_709_2"))
+#endif
+#ifndef kCVImageBufferYCbCrMatrix_ITU_R_2020
+#define kCVImageBufferYCbCrMatrix_ITU_R_2020 (::ftlc_objc::ns_string("ITU_R_2020"))
+#endif
+#ifndef kCVImageBufferTransferFunctionKey
+#define kCVImageBufferTransferFunctionKey (::ftlc_objc::ns_string("CVImageBufferTransferFunction"))
+#endif
+#ifndef kCVBufferPropagatedAttachmentsKey
+#define kCVBufferPropagatedAttachmentsKey (::ftlc_objc::ns_string("PropagatedAttachments"))
+#endif
+#ifndef kCIInputSharpnessKey
+#define kCIInputSharpnessKey (::ftlc_objc::ns_string("inputSharpness"))
+#endif
+#ifndef kCGImagePropertyHEICSUnclampedDelayTime
+#define kCGImagePropertyHEICSUnclampedDelayTime (::ftlc_objc::ns_string("UnclampedDelayTime"))
+#endif
+#ifndef kCGImagePropertyHEICSDelayTime
+#define kCGImagePropertyHEICSDelayTime (::ftlc_objc::ns_string("DelayTime"))
+#endif
+#ifndef kIOSurfaceColorSpace
+#define kIOSurfaceColorSpace (::ftlc_objc::ns_string("IOSurfaceColorSpace"))
+#endif
+#ifndef kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms
+#define kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms (::ftlc_objc::ns_string("SampleDescriptionExtensionAtoms"))
+#endif
+#if TARGET_OS_IPHONE
+inline constexpr unsigned long MTLPixelFormatRG16Float = 65;
+#endif
+struct MPSScaleTransform { double scaleX = 1.0, scaleY = 1.0, translateX = 0.0, translateY = 0.0; MPSScaleTransform() = default; MPSScaleTransform(double sx, double sy, double tx, double ty) : scaleX(sx), scaleY(sy), translateX(tx), translateY(ty) {} };
+#ifndef kCMSampleBufferAttachmentKey_DroppedFrameReason
+#define kCMSampleBufferAttachmentKey_DroppedFrameReason (::ftlc_objc::ns_string("DroppedFrameReason"))
+#endif
+#ifndef kCGImagePropertyHEICSDictionary
+#define kCGImagePropertyHEICSDictionary (::ftlc_objc::ns_string("{HEICS}"))
+#endif
+#ifndef kIOSurfaceHeight
+#define kIOSurfaceHeight (::ftlc_objc::ns_string("IOSurfaceHeight"))
+#define kIOSurfaceBytesPerElement (::ftlc_objc::ns_string("IOSurfaceBytesPerElement"))
+#define kIOSurfaceBytesPerRow (::ftlc_objc::ns_string("IOSurfaceBytesPerRow"))
+#define kIOSurfaceAllocSize (::ftlc_objc::ns_string("IOSurfaceAllocSize"))
+#define kIOSurfacePixelFormat (::ftlc_objc::ns_string("IOSurfacePixelFormat"))
+#endif
+template <typename... _A> inline void mt_session_destroy(_A&&...) {}
+template <typename... _A> inline void mt_engine_set_network(_A&&...) {}
+template <typename... _A> inline void mt_engine_set_network_available(_A&&...) {}
+template <typename... _A> inline void mt_engine_reset_connections(_A&&...) {}
+template <typename... _A> inline std::uint64_t mt_session_send(_A&&...) { return 0; }
+template <typename... _A> inline void mt_session_set_addresses(_A&&...) {}
+template <typename... _A> inline void mt_session_set_proxy(_A&&...) {}
+template <typename... _A> inline void mt_session_set_paused(_A&&...) {}
+template <typename... _A> inline void mt_stream_opened(_A&&...) {}
+template <typename... _A> inline void mt_session_set_web_endpoint(_A&&...) {}
+template <typename... _A> inline void mt_buffer_free(_A&&...) {}
+inline constexpr std::int32_t MTProxyKindWeb = 2;
+inline constexpr std::int32_t MTProxyKindMTProxy = 1;
+inline constexpr std::int32_t MTProxyKindSocks5 = 0;
+template <typename... _A> inline void* VTCompressionSessionGetPixelBufferPool(_A&&...) { return nullptr; }
+template <typename... _A> inline void IOSurfaceSetValue(_A&&...) {}
+template <typename... _A> inline CMTime CMSampleBufferGetDecodeTimeStamp(_A&&...) { return CMTime{}; }
+template <typename... _A> inline std::int32_t CMSampleBufferCopyPCMDataIntoAudioBufferList(_A&&...) { return 0; }
+template <typename _Q, typename _V> inline _V simd_act(const _Q&, const _V& v) { return v; }
+template <typename _V> inline float simd_dot(const _V&, const _V&) { return 0.0f; }
+template <typename... _A> inline bool CGColorSpaceUsesITUR_2100TF(_A&&...) { return false; }
+#ifndef kCVImageBufferYCbCrMatrixKey
+#define kCVImageBufferYCbCrMatrixKey (::ftlc_objc::ns_string("CVImageBufferYCbCrMatrix"))
+#endif
+template <typename... _A> inline bool CTFontManagerRegisterGraphicsFont(_A&&...) { return true; }
+template <typename... _A> inline CTFontRef CTFontCreateWithGraphicsFont(_A&&...) { return nullptr; }
+inline constexpr int kVTCouldNotFindVideoEncoderErr = -12908;
+template <typename... _A> inline int VTCreateCGImageFromCVPixelBuffer(_A&&...) { return 0; }
+template <typename... _A> inline CGPoint VNImagePointForNormalizedPoint(_A&&...) { return CGPoint{0, 0}; }
+template <typename... _A> inline std::uint32_t CMFormatDescriptionGetMediaSubType(_A&&...) { return 0; }
+template <typename... _A> inline CFDictionaryRef CMFormatDescriptionGetExtensions(_A&&...) { return nullptr; }
+template <typename... _A> inline CFPropertyListRef CMFormatDescriptionGetExtension(_A&&...) { return nullptr; }
+template <typename... _A> inline bool CMFormatDescriptionEqual(_A&&...) { return false; }
+template <typename... _A> inline const AudioChannelLayout* CMAudioFormatDescriptionGetChannelLayout(_A&&...) { return nullptr; }
+template <typename... _A> inline long vImageCopyBuffer(_A&&...) { return 0; }
+template <typename... _A> inline long vImageFloodFill_Planar8(_A&&...) { return 0; }
+#ifndef kCIInputContrastKey
+#define kCIInputContrastKey (::ftlc_objc::ns_string("inputContrast"))
+#define kCIInputMaskImageKey (::ftlc_objc::ns_string("inputMaskImage"))
+#endif
+#ifndef kIOSurfaceWidth
+#define kIOSurfaceWidth (::ftlc_objc::ns_string("IOSurfaceWidth"))
+#endif
+#if TARGET_OS_IPHONE
+inline constexpr std::uint64_t MTLPixelFormatRGBA8Unorm = 70;
+#endif
+#ifndef _SYS_NAMELEN
+#define _SYS_NAMELEN 256
+#endif
+template <typename... _A> inline void* tinylid_load(_A&&...) { return nullptr; }
+template <typename... _A> inline const char* tinyasr_file_lang(_A&&...) { return nullptr; }
+inline const simd_double3x3 matrix_identity_double3x3{};
+inline const simd_float4x4 matrix_identity_float4x4{};
+using CCPBKDFAlgorithm = std::uint32_t;
+using CCPseudoRandomAlgorithm = std::uint32_t;
+struct SCNMatrix4 { float m[16]{}; };
+template <typename... _A> inline SCNMatrix4 SCNMatrix4Translate(_A&&...) { return {}; }
+template <typename... _A> inline SCNMatrix4 SCNMatrix4Scale(_A&&...) { return {}; }
+template <typename... _A> inline SCNMatrix4 SCNMatrix4Rotate(_A&&...) { return {}; }
+template <typename... _A> inline void debugPrint(_A&&...) {}
+#ifndef AVChannelLayoutKey
+#define AVChannelLayoutKey (::ftlc_objc::ns_string("AVChannelLayoutKey"))
+#endif
+template <typename... _A> inline void CFRunLoopAddTimer(_A&&...) {}
+template <typename... _A> inline CTFontRef CTFontCreateForString(_A&&...) { return nullptr; }
+template <typename... _A> inline long vImageConvert_ARGB8888To420Yp8_Cb8_Cr8(_A&&...) { return 0; }
+template <typename... _A> inline long vImageExtractChannel_ARGB8888(_A&&...) { return 0; }
+template <typename... _A> inline void CVMetalTextureCacheFlush(_A&&...) {}
+template <typename... _A> inline int VTCopySupportedPropertyDictionaryForEncoder(_A&&...) { return 0; }
+template <typename... _A> inline CGRect VNImageRectForNormalizedRect(_A&&...) { return CGRect{0, 0, 0, 0}; }
+struct SCNVector4 { float x = 0, y = 0, z = 0, w = 0; };
+inline SCNVector4 SCNVector4Make(float x, float y, float z, float w) { return {x, y, z, w}; }
+struct MPSImageHistogramInfo { std::uint32_t numberOfHistogramEntries = 256; bool histogramForAlpha = false; simd_float4 minPixelValue{}; simd_float4 maxPixelValue{}; };
+#ifndef kCIInputBackgroundImageKey
+#define kCIInputBackgroundImageKey (::ftlc_objc::ns_string("inputBackgroundImage"))
+#endif
+#ifndef kVTProfileLevel_HEVC_Main_AutoLevel
+#define kVTProfileLevel_HEVC_Main_AutoLevel (::ftlc_objc::ns_string("HEVC_Main_AutoLevel"))
+#endif
+struct nw_parameters_configure_protocol_block_t {
+    nw_parameters_configure_protocol_block_t() = default;
+    template <typename _F> nw_parameters_configure_protocol_block_t(const _F&) {}
+    template <typename... _A> void operator()(_A&&...) const {}
+};
+using __DispatchData = void*;
+inline void* _nw_content_context_default_message = nullptr;
+inline constexpr int nw_connection_state_waiting = 1;
+inline constexpr int nw_connection_state_preparing = 2;
+inline constexpr int nw_connection_state_ready = 3;
+inline constexpr int nw_connection_state_failed = 4;
+inline constexpr int nw_connection_state_cancelled = 5;
+template <typename... _A> inline void* nw_parameters_create(_A&&...) { return nullptr; }
+template <typename... _A> inline void* nw_parameters_create_secure_tcp(_A&&...) { return nullptr; }
+template <typename... _A> inline void* nw_connection_create(_A&&...) { return nullptr; }
+template <typename... _A> inline void nw_connection_set_queue(_A&&...) {}
+template <typename... _A> inline void nw_connection_set_state_changed_handler(_A&&...) {}
+template <typename... _A> inline void nw_connection_start(_A&&...) {}
+template <typename... _A> inline void* nw_tcp_create_options(_A&&...) { return nullptr; }
+template <typename... _A> inline void* nw_parameters_copy_default_protocol_stack(_A&&...) { return nullptr; }
+template <typename... _A> inline void nw_protocol_stack_set_transport_protocol(_A&&...) {}
+template <typename... _A> inline void* nw_endpoint_create_host(_A&&...) { return nullptr; }
+template <typename... _A> inline void nw_connection_send(_A&&...) {}
+template <typename... _A> inline void nw_connection_receive(_A&&...) {}
+template <typename... _A> inline void* nw_error_copy_cf_error(_A&&...) { return nullptr; }
+template <typename... _A> inline int nw_error_get_error_domain(_A&&...) { return 0; }
+template <typename... _A> inline int nw_error_get_error_code(_A&&...) { return 0; }
+template <typename... _A> inline std::string CFErrorCopyDescription(_A&&...) { return {}; }
+template <typename... _A> inline std::int64_t CFDataGetLength(_A&&...) { return 0; }
+template <typename... _A> inline std::uint32_t notify_get_state(_A&&...) { return 0; }
+inline constexpr std::uint32_t kvImageNoAllocate = 16;
+template <typename... _A> inline CMTime CMClockMakeHostTimeFromSystemUnits(_A&&...) { return {}; }
+template <typename... _A> inline void* CVBufferCopyAttachment(_A&&...) { return nullptr; }
+inline const void* kCVImageBufferCGColorSpaceKey = nullptr;
+template <typename... _A> inline CGColorSpaceRef CGColorSpaceCreateExtended(_A&&...) { return nullptr; }
+inline const char* zlibVersion() { return "1.2.12"; }
+template <typename... _A> inline OSStatus CMSampleBufferGetSampleTimingInfo(_A&&...) { return 0; }
+inline constexpr std::uint32_t kCVPixelFormatType_OneComponent8 = 0x4C303038U;
+inline constexpr std::uint32_t kAudioConverterPropertyChannelMixMap = 0x63686D78U;
+inline constexpr int NOTIFY_TOKEN_INVALID = -1;
+inline float UIAnimationDragCoefficient() { return 1.0f; }
+inline constexpr std::int64_t UIKeyboardTypeASCIICapableNumberPad = 11;
+#ifndef MKLaunchOptionsDirectionsModeWalking
+inline const std::string MKLaunchOptionsDirectionsModeWalking{"MKLaunchOptionsDirectionsModeWalking"};
+inline const std::string MKLaunchOptionsDirectionsModeTransit{"MKLaunchOptionsDirectionsModeTransit"};
+inline const std::string MKLaunchOptionsDirectionsModeDriving{"MKLaunchOptionsDirectionsModeDriving"};
+#endif
 
 #endif  // FTLC_FW_COCOA_HPP

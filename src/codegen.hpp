@@ -18,6 +18,8 @@ struct ObjCEnumDef {
 
 struct CodegenOptions {
     bool debug_build = false;
+    bool target_ios = false;
+    bool allow_external_types = false;
     std::string objc_bridging_proxies;
     std::string objc_swift_exports;
     // Optional: include Apple SDK + transpiled bridging C declarations header in Swift output

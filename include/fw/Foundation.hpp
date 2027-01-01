@@ -14,7 +14,7 @@
 #define NS_ENUM(_type, _name) enum _name : _type _name; enum _name : _type
 #endif
 #ifndef NS_OPTIONS
-#define NS_OPTIONS(_type, _name) enum _name : _type _name; enum _name : _type
+#define NS_OPTIONS(_type, _name) _type _name; enum : _type
 #endif
 using dispatch_once_t = long;
 template <typename F>
@@ -105,6 +105,10 @@ struct NSRange {
     static constexpr NSRange make(const _R& r, const _S&) {
         return NSRange{static_cast<NSUInteger>(r.lowerBound),
                        r.upperBound > r.lowerBound ? static_cast<NSUInteger>(r.upperBound - r.lowerBound) : 0};
+    }
+    template <typename _R, typename _S> requires (!std::is_arithmetic_v<std::decay_t<_R>> && !requires(_R r) { r.lowerBound; r.upperBound; })
+    static constexpr NSRange make(const _R&, const _S&) {
+        return NSRange{0, 0};
     }
     static constexpr NSRange make(const NSRange& r) { return r; }
     constexpr NSUInteger lowerBound() const { return location; }

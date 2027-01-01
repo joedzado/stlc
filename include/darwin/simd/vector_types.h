@@ -1,6 +1,14 @@
 #pragma once
 #include <cstdint>
 
+#ifndef __FTLC_SIMD_TYPES_DEFINED__
+#define __FTLC_SIMD_TYPES_DEFINED__ 1
+
+using simd_float1 = float;
+using simd_double1 = double;
+using simd_int1 = std::int32_t;
+using simd_uint1 = std::uint32_t;
+
 struct alignas(8) simd_float2 {
     float x = 0, y = 0;
     float& operator[](int i) { return (&x)[i]; }
@@ -72,8 +80,9 @@ struct alignas(16) simd_int4 { std::int32_t x = 0, y = 0, z = 0, w = 0; };
 struct alignas(8) simd_uint2 { std::uint32_t x = 0, y = 0; };
 struct alignas(16) simd_uint3 { std::uint32_t x = 0, y = 0, z = 0, _pad = 0; };
 struct alignas(16) simd_uint4 { std::uint32_t x = 0, y = 0, z = 0, w = 0; };
-struct alignas(16) simd_double2 { double x = 0, y = 0; };
-struct alignas(16) simd_double4 { double x = 0, y = 0, z = 0, w = 0; };
+struct alignas(16) simd_double2 { double x = 0, y = 0; double& operator[](int i) { return (&x)[i]; } double operator[](int i) const { return (&x)[i]; } };
+struct alignas(32) simd_double3 { double x = 0, y = 0, z = 0; double& operator[](int i) { return (&x)[i]; } double operator[](int i) const { return (&x)[i]; } };
+struct alignas(16) simd_double4 { double x = 0, y = 0, z = 0, w = 0; double& operator[](int i) { return (&x)[i]; } double operator[](int i) const { return (&x)[i]; } };
 struct alignas(4) simd_uchar4 { std::uint8_t x = 0, y = 0, z = 0, w = 0; };
 
 using vector_float2 = simd_float2;
@@ -98,9 +107,19 @@ inline simd_float4 simd_mix(simd_float4 a, simd_float4 b, simd_float4 t) { retur
 inline simd_float3 simd_mix(simd_float3 a, simd_float3 b, simd_float3 t) { return {a.x + (b.x - a.x) * t.x, a.y + (b.y - a.y) * t.y, a.z + (b.z - a.z) * t.z}; }
 inline simd_float2 simd_mix(simd_float2 a, simd_float2 b, simd_float2 t) { return {a.x + (b.x - a.x) * t.x, a.y + (b.y - a.y) * t.y}; }
 
-struct alignas(16) simd_float2x2 { simd_float2 columns[2]; };
-struct alignas(16) simd_float3x3 { simd_float3 columns[3]; };
-struct alignas(16) simd_float4x4 { simd_float4 columns[4]; };
+struct alignas(16) simd_float2x2 { simd_float2 columns[2]{}; simd_float2& operator[](std::size_t i) { return columns[i]; } const simd_float2& operator[](std::size_t i) const { return columns[i]; } float& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } float operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+struct alignas(16) simd_float3x3 { simd_float3 columns[3]{}; simd_float3& operator[](std::size_t i) { return columns[i]; } const simd_float3& operator[](std::size_t i) const { return columns[i]; } float& operator[](std::size_t c, std::size_t r) { return columns[c][r]; } float operator[](std::size_t c, std::size_t r) const { return columns[c][r]; } };
+struct alignas(16) simd_float4x4 {
+    simd_float4 columns[4]{};
+    simd_float4x4() = default;
+    template <typename _A0, typename... _As>
+    requires (sizeof...(_As) > 0 || (!__is_same(std::decay_t<_A0>, simd_float4x4) && !requires(const _A0& _x) { _x._any_tag; }))
+    simd_float4x4(const _A0&, const _As&...) {}
+    simd_float4& operator[](std::size_t i) { return columns[i]; }
+    const simd_float4& operator[](std::size_t i) const { return columns[i]; }
+    float& operator[](std::size_t c, std::size_t r) { return columns[c][r]; }
+    float operator[](std::size_t c, std::size_t r) const { return columns[c][r]; }
+};
 using matrix_float2x2 = simd_float2x2;
 using matrix_float3x3 = simd_float3x3;
 using matrix_float4x4 = simd_float4x4;
@@ -151,3 +170,5 @@ inline bool simd_equal(simd_float3 a, simd_float3 b) { return a.x == b.x && a.y 
 inline bool simd_equal(simd_float4 a, simd_float4 b) { return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w; }
 inline bool simd_equal(simd_uint2 a, simd_uint2 b) { return a.x == b.x && a.y == b.y; }
 inline bool simd_equal(simd_int2 a, simd_int2 b) { return a.x == b.x && a.y == b.y; }
+
+#endif  // __FTLC_SIMD_TYPES_DEFINED__

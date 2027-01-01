@@ -233,7 +233,11 @@ int openpty(int*, int*, char*, struct termios*, struct winsize*);
 #define NS_ASSUME_NONNULL_END
 #endif
 #ifndef NS_ENUM
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define NS_ENUM(_type, _name) enum _name : _type _name; enum _name : _type
+#else
 #define NS_ENUM(_type, _name) _type _name; enum : _type
+#endif
 #endif
 #ifndef NS_OPTIONS
 #define NS_OPTIONS(_type, _name) _type _name; enum : _type
@@ -283,12 +287,54 @@ int openpty(int*, int*, char*, struct termios*, struct winsize*);
 #ifndef restrict
 #define restrict __restrict__
 #endif
+#ifndef _Thread_local
+#define _Thread_local thread_local
+#endif
+#ifndef __auto_type
+#define __auto_type auto
+#endif
+#ifndef FOUNDATION_EXPORT
+#define FOUNDATION_EXPORT extern
+#endif
+#ifndef __builtin_available
+#define __builtin_available(...) 1
+#endif
+#ifndef CF_RETURNS_RETAINED
+#define CF_RETURNS_RETAINED
+#define CF_RETURNS_NOT_RETAINED
+#define CF_CONSUMED
+#endif
+#ifndef __Check_Compile_Time
+#define __Check_Compile_Time(expr) static_assert(expr, #expr)
+#endif
+#ifndef sin_len
+#define sin_len sin_zero[0]
+#define sin6_len sin6_flowinfo
+#endif
+#ifdef __cplusplus
+extern "C" int pthread_main_np(void);
+#else
+int pthread_main_np(void);
+#endif
 #ifndef htonll
 #define htonll(x) __builtin_bswap64((uint64_t)(x))
 #define ntohll(x) __builtin_bswap64((uint64_t)(x))
 #endif
 #ifdef __cplusplus
+#include <memory>
 #include <type_traits>
+template <typename T> inline bool operator==(long, const std::shared_ptr<T>& p) { return !p; }
+template <typename T> inline bool operator!=(long, const std::shared_ptr<T>& p) { return static_cast<bool>(p); }
+template <typename T> inline bool operator==(const std::shared_ptr<T>& p, long) { return !p; }
+template <typename T> inline bool operator!=(const std::shared_ptr<T>& p, long) { return static_cast<bool>(p); }
+template <typename T, typename U> requires (!std::is_class_v<T>)
+inline T atomic_fetch_or(T* obj, U val) { return __atomic_fetch_or(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
+template <typename T, typename U> requires (!std::is_class_v<T>)
+inline T atomic_fetch_and(T* obj, U val) { return __atomic_fetch_and(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
+template <typename T, typename U> requires (!std::is_class_v<T>)
+inline T atomic_fetch_add(T* obj, U val) { return __atomic_fetch_add(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
+template <typename T, typename U> requires (!std::is_class_v<T>)
+inline T atomic_fetch_sub(T* obj, U val) { return __atomic_fetch_sub(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
 template <typename T, typename U> requires (!std::is_class_v<T>)
 inline bool atomic_compare_exchange_strong(T* obj, T* expected, U desired) {
     T des = static_cast<T>(desired);
@@ -321,10 +367,6 @@ template <typename T, typename U> requires (!std::is_class_v<T>)
 inline T atomic_exchange(T* obj, U val) { return __atomic_exchange_n(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
 template <typename T, typename U, typename M> requires (!std::is_class_v<T>)
 inline T atomic_exchange_explicit(T* obj, U val, M order) { return __atomic_exchange_n(obj, static_cast<T>(val), static_cast<int>(order)); }
-template <typename T, typename U> requires (!std::is_class_v<T>)
-inline T atomic_fetch_add(T* obj, U val) { return __atomic_fetch_add(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
-template <typename T, typename U> requires (!std::is_class_v<T>)
-inline T atomic_fetch_sub(T* obj, U val) { return __atomic_fetch_sub(obj, static_cast<T>(val), __ATOMIC_SEQ_CST); }
 template <typename T, typename U, typename M> requires (!std::is_class_v<T>)
 inline T atomic_fetch_add_explicit(T* obj, U val, M order) { return __atomic_fetch_add(obj, static_cast<T>(val), static_cast<int>(order)); }
 template <typename T, typename U, typename M> requires (!std::is_class_v<T>)
@@ -383,6 +425,7 @@ inline T atomic_fetch_sub_explicit(T* obj, U val, M order) { return __atomic_fet
 extern "C" {
 #endif
 void __assert_rtn(const char*, const char*, int, const char*) __attribute__((noreturn));
+int task_info(unsigned int, int, void*, unsigned int*);
 #ifdef __cplusplus
 }
 #endif

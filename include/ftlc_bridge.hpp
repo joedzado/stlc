@@ -77,6 +77,13 @@ struct ObjCObject {
               !std::is_same_v<std::decay_t<_T>, std::nullptr_t> && !std::is_same_v<std::decay_t<_T>, std::nullopt_t> &&
               !::swiftrt::is_optional_v<std::decay_t<_T>>)
     explicit ObjCObject(const _T&) : raw(nullptr) {}
+    template <typename _T>
+    requires (!std::is_same_v<std::decay_t<_T>, ObjCObject> && !std::is_base_of_v<ObjCObject, std::decay_t<_T>> &&
+              !std::is_same_v<std::decay_t<_T>, ::swiftrt::Any> && !std::is_same_v<std::decay_t<_T>, ::ftlc_objc::id> &&
+              !std::is_same_v<std::decay_t<_T>, std::nullptr_t> && !std::is_same_v<std::decay_t<_T>, std::nullopt_t> &&
+              !::swiftrt::is_optional_v<std::decay_t<_T>> && !std::is_arithmetic_v<std::decay_t<_T>> &&
+              !std::is_same_v<std::decay_t<_T>, std::string> && !requires { typename std::decay_t<_T>::_is_ftlc_dot; })
+    ObjCObject& operator=(const _T&) { raw = nullptr; return *this; }
     template <typename _A0, typename _A1, typename... _As>
     ObjCObject(const _A0&, const _A1&, const _As&...) : raw(nullptr) {}
     operator ::ftlc_objc::id() const { return raw; }
@@ -138,6 +145,17 @@ struct NSStringName {
         }
     }
     NSStringName(const ::swiftrt::Any&) {}
+    static inline const char* round = "round";
+    static inline const char* butt = "butt";
+    static inline const char* square = "square";
+    static inline const char* miter = "miter";
+    static inline const char* bevel = "bevel";
+    static inline const char* evenOdd = "even-odd";
+    static inline const char* nonZero = "non-zero";
+    static inline const char* rotateZ = "transform.rotation.z";
+    static inline const char* resize = "resize";
+    static inline const char* resizeAspect = "resizeAspect";
+    static inline const char* resizeAspectFill = "resizeAspectFill";
     template <typename _D> requires requires { typename std::decay_t<_D>::_is_ftlc_dot; }
     NSStringName(const _D&) {}
     operator ::ftlc_objc::id() const { return to_objc(rawValue); }
@@ -151,6 +169,28 @@ struct NSStringName {
     static const NSStringName deviceRGB;
     static const NSStringName sRGB;
     static const NSStringName genericRGB;
+    static const NSStringName heic;
+    static const NSStringName featureSettings;
+    static const NSStringName localOnly;
+    static const NSStringName traits;
+    static const NSStringName weight;
+    static const NSStringName quickTimeMetadataKeyContentIdentifier;
+    static const NSStringName resize;
+    static const NSStringName resizeAspect;
+    static const NSStringName resizeAspectFill;
+    static const NSStringName both;
+    static const NSStringName forwards;
+    static const NSStringName backwards;
+    static const NSStringName removed;
+    static const NSStringName commonKeyArtwork;
+    static const NSStringName commonKeyTitle;
+    static const NSStringName commonKeyArtist;
+    static const NSStringName blinn;
+    static const NSStringName width;
+    static const NSStringName internalInconsistencyException;
+    static const NSStringName IDInlineTextBoldAttributeName;
+    static const NSStringName IDInlineTextItalicAttributeName;
+    static const NSStringName topLeft;
     std::string takeUnretainedValue() const { return rawValue; }
     bool operator==(const NSStringName& o) const { return rawValue == o.rawValue; }
     bool operator!=(const NSStringName& o) const { return rawValue != o.rawValue; }
@@ -171,6 +211,28 @@ inline const NSStringName NSStringName::calibratedRGB{"NSCalibratedRGBColorSpace
 inline const NSStringName NSStringName::deviceRGB{"NSDeviceRGBColorSpace"};
 inline const NSStringName NSStringName::sRGB{"kCGColorSpaceSRGB"};
 inline const NSStringName NSStringName::genericRGB{"NSGenericRGBColorSpace"};
+inline const NSStringName NSStringName::heic{"public.heic"};
+inline const NSStringName NSStringName::featureSettings{"NSFontFeatureSettingsAttribute"};
+inline const NSStringName NSStringName::localOnly{"UIPasteboardOptionLocalOnly"};
+inline const NSStringName NSStringName::traits{"NSFontTraitsAttribute"};
+inline const NSStringName NSStringName::weight{"NSFontWeightTrait"};
+inline const NSStringName NSStringName::quickTimeMetadataKeyContentIdentifier{"com.apple.quicktime.content.identifier"};
+inline const NSStringName NSStringName::resize{"resize"};
+inline const NSStringName NSStringName::resizeAspect{"resizeAspect"};
+inline const NSStringName NSStringName::resizeAspectFill{"resizeAspectFill"};
+inline const NSStringName NSStringName::both{"both"};
+inline const NSStringName NSStringName::forwards{"forwards"};
+inline const NSStringName NSStringName::backwards{"backwards"};
+inline const NSStringName NSStringName::removed{"removed"};
+inline const NSStringName NSStringName::commonKeyArtwork{"artwork"};
+inline const NSStringName NSStringName::commonKeyTitle{"title"};
+inline const NSStringName NSStringName::commonKeyArtist{"artist"};
+inline const NSStringName NSStringName::blinn{"SCNLightingModelBlinn"};
+inline const NSStringName NSStringName::width{"NSFontWidthTrait"};
+inline const NSStringName NSStringName::internalInconsistencyException{"NSInternalInconsistencyException"};
+inline const NSStringName NSStringName::IDInlineTextBoldAttributeName{"IDInlineTextBoldAttributeName"};
+inline const NSStringName NSStringName::IDInlineTextItalicAttributeName{"IDInlineTextItalicAttributeName"};
+inline const NSStringName NSStringName::topLeft{"topLeft"};
 inline ::ftlc_objc::id to_objc(const ::swiftrt::EmptyInit&) { return nullptr; }
 inline ::ftlc_objc::id to_objc(const NSStringName& n) { return to_objc(n.rawValue); }
 inline ::ftlc_objc::id to_objc(const ::swiftrt::Data& d) {
