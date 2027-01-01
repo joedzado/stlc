@@ -7857,6 +7857,7 @@ struct Codegen {
             if (e->lhs && e->lhs->kind == Expr::Kind::Ident &&
                 (is_c_decl_fn || is_posix_cstr_fn || c_struct_types_set.contains(fn_name) || (!fn_name.empty() && c_func_param_types_map.contains(fn_name))) &&
                 !local_var_types.contains(fn_name) && !current_param_names.contains(fn_name) &&
+                !free_func_names.contains(fn_name) &&
                 !instance_method_names.contains({current_type, fn_name}) &&
                 !func_param_types.contains({current_type, fn_name, 0}) &&
                 !(arg_ex && arg_ex->kind == Expr::Kind::Unary && arg_ex->text == "&")) {

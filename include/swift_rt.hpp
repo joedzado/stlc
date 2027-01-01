@@ -2457,7 +2457,8 @@ struct Fn<Ret(Args...)> : _FnTag, _FnBase {
         using DG = std::decay_t<G>;
         if constexpr (sizeof(DG) <= 32 && alignof(DG) <= 8 && std::is_trivially_copyable_v<DG>) {
             _box = nullptr;
-            std::memcpy(_sbo, &g, sizeof(DG));
+            DG dg = std::forward<G>(g);
+            std::memcpy(_sbo, &dg, sizeof(DG));
             _inv = &_sbo_call<DG>;
         } else {
             using M = _FnModel<DG, Ret, Args...>;
