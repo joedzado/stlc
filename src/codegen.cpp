@@ -425,6 +425,9 @@ struct Codegen {
     std::unordered_set<std::string> objc_c_enum_type_names;
     std::unordered_set<std::string> shared_ptr_field_names;
     std::unordered_set<std::string> all_ref_field_names;
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> emitted_field_types;
+    std::unordered_map<std::pair<std::string, std::string>, std::string, KeyHash> emitted_prop_ret_types;
+    std::unordered_map<std::string, std::string> inferred_var_types;
     std::size_t sreg_seq = 0;
     std::unordered_set<std::string> leading_dot_names;
 
@@ -567,7 +570,6 @@ struct Codegen {
             if (rx->lhs->kind == Expr::Kind::Ident) {
                 const std::string& fn = rx->lhs->text;
                 if (is_c_geom_struct(fn) || defined_types.contains(fn) || objc_proxy_types.contains(fn)) return fn;
-                if (auto rit = free_func_ret_types.find(fn); rit != free_func_ret_types.end()) return rit->second;
             } else if (rx->lhs->kind == Expr::Kind::Member && rx->lhs->lhs) {
                 if (rx->lhs->lhs->kind == Expr::Kind::Ident && is_c_geom_struct(rx->lhs->lhs->text)) {
                     return rx->lhs->lhs->text;
@@ -594,6 +596,262 @@ struct Codegen {
             return std::string(sv);
         }
         return "";
+    }
+
+    static std::string strip_cvref_str(std::string_view sv) {
+        while (sv.starts_with("const ")) sv.remove_prefix(6);
+        while (sv.ends_with(' ') || sv.ends_with('&')) sv.remove_suffix(1);
+        return std::string(sv);
+    }
+
+    static std::string unwrap_ref_str(std::string_view sv, bool& is_ref) {
+        sv = std::string_view(sv);
+        while (sv.starts_with("const ")) sv.remove_prefix(6);
+        while (sv.ends_with(' ') || sv.ends_with('&')) sv.remove_suffix(1);
+        if (sv.starts_with("swiftrt::Ref<") && sv.ends_with('>')) {
+            is_ref = true;
+            sv.remove_prefix(13);
+            sv.remove_suffix(1);
+        } else {
+            is_ref = false;
+        }
+        return std::string(sv);
+    }
+
+    bool has_direct_method(const std::string& bt, const std::string& mn, std::size_t nargs) const {
+        if (mn == "withUpdated" || mn == "requestMessageUpdate") return false;
+        std::string cur = bt;
+        for (int d = 0; d < 12; ++d) {
+            if (stored_fields.contains({cur, mn}) || computed_props.contains({cur, mn})) return false;
+            if (auto fovit = func_param_overloads.find({cur, mn}); fovit != func_param_overloads.end()) {
+                if (fovit->second.size() != 1) return false;
+                const auto& ov = fovit->second[0];
+                return nargs == ov.size();
+            }
+            if (instance_method_names.contains({cur, mn})) return false;
+            auto sit = class_super.find(cur);
+            if (sit == class_super.end() || sit->second.empty() || sit->second == cur) break;
+            cur = sit->second;
+        }
+        return false;
+    }
+
+    bool is_concrete_infer_type(const std::string& s) const {
+        if (s.empty() || s.ends_with('*') || s.contains('<') || s.contains("::") ||
+            s == "void" || s == "auto" || s == "Any" || s == "URLComponents" || s == "NSURLComponents" ||
+            s == "CMSampleBuffer")
+            return false;
+        if (is_c_geom_struct(s)) return true;
+        if (s == "AccountContext") return true;
+        if (auto tit = all_types_map.find(s); tit != all_types_map.end() && tit->second) {
+            return tit->second->kind != Decl::Kind::Protocol && tit->second->generic_params.empty();
+        }
+        if (objc_proxy_types.contains(s)) return true;
+        return false;
+    }
+
+    std::string objc_prop_ret_type(const std::string& cls, const std::string& prop) const {
+        if (cls == "AccountContext") {
+            if (prop == "sharedContext") return "SharedAccountContext";
+            if (prop == "account") return "Account";
+            if (prop == "engine") return "TelegramEngine";
+        }
+        std::string cur = cls;
+        for (int d = 0; d < 12; ++d) {
+            if (cur == "ASScrollNode" && prop == "view") return "UIScrollView";
+            if (cur == "ASDisplayNode") {
+                if (prop == "view") return "UIView";
+                if (prop == "layer") return "CALayer";
+                if (prop == "frame" || prop == "bounds") return "CGRect";
+                if (prop == "position") return "CGPoint";
+                if (prop == "alpha" || prop == "cornerRadius") return "double";
+                if (prop == "isHidden" || prop == "clipsToBounds" || prop == "isUserInteractionEnabled" || prop == "displaysAsynchronously") return "bool";
+            } else if (cur == "UIScrollView") {
+                if (prop == "contentSize") return "CGSize";
+                if (prop == "contentOffset") return "CGPoint";
+                if (prop == "contentInset") return "UIEdgeInsets";
+            } else if (cur == "UIVisualEffectView") {
+                if (prop == "contentView") return "UIView";
+            } else if (cur == "UIImage") {
+                if (prop == "size") return "CGSize";
+                if (prop == "scale") return "double";
+            } else if (cur == "UIView") {
+                if (prop == "layer") return "CALayer";
+                if (prop == "superview") return "UIView";
+                if (prop == "frame" || prop == "bounds") return "CGRect";
+                if (prop == "center") return "CGPoint";
+                if (prop == "alpha") return "double";
+                if (prop == "isHidden" || prop == "clipsToBounds" || prop == "isUserInteractionEnabled") return "bool";
+            } else if (cur == "CALayer") {
+                if (prop == "frame" || prop == "bounds") return "CGRect";
+                if (prop == "position" || prop == "anchorPoint") return "CGPoint";
+                if (prop == "superlayer") return "CALayer";
+                if (prop == "cornerRadius") return "double";
+                if (prop == "isHidden") return "bool";
+            } else if (cur == "UIViewController") {
+                if (prop == "view") return "UIView";
+            }
+            auto it = class_super.find(cur);
+            if (it == class_super.end() || it->second.empty() || it->second == cur) break;
+            cur = it->second;
+        }
+        return "";
+    }
+
+    std::string infer_swift_type(const Expr* rx, int depth = 0) const {
+        if (!rx || depth > 8) return "";
+        if (rx->kind == Expr::Kind::IntLit) return "std::int64_t";
+        if (rx->kind == Expr::Kind::FloatLit) return "double";
+        if (rx->kind == Expr::Kind::StringLit) return "std::string";
+        if (rx->kind == Expr::Kind::BoolLit) return "bool";
+        if (rx->kind == Expr::Kind::Cast && rx->type_ref && rx->text == "as") {
+            return lower_type(rx->type_ref.get());
+        }
+        if (rx->kind == Expr::Kind::Unary && rx->text == "!" && rx->lhs) {
+            std::string t = strip_cvref_str(infer_swift_type(rx->lhs.get(), depth + 1));
+            if (t.starts_with("std::optional<") && t.ends_with('>')) return t.substr(14, t.size() - 15);
+            return "";
+        }
+        if (rx->kind == Expr::Kind::Ident) {
+            if (rx->text == "self") {
+                if (!in_static_member && !in_ext_self && !current_type.empty() && current_generic_params.empty())
+                    return current_type;
+                return "";
+            }
+            if (auto it = inferred_var_types.find(rx->text); it != inferred_var_types.end()) {
+                return it->second;
+            }
+            if (auto it = local_var_types.find(rx->text); it != local_var_types.end()) {
+                return it->second;
+            }
+            if (!current_param_names.contains(rx->text) && !current_type.empty()) {
+                std::string cur = current_type;
+                for (int d = 0; d < 12; ++d) {
+                    if (computed_props.contains({cur, rx->text}) || instance_method_names.contains({cur, rx->text}) || has_inherited_prop(cur, rx->text) || static_method_ret_types.contains({cur, rx->text})) break;
+                    if (auto efit = emitted_field_types.find({cur, rx->text}); efit != emitted_field_types.end()) {
+                        return efit->second;
+                    }
+                    auto sit = class_super.find(cur);
+                    if (sit == class_super.end() || sit->second.empty() || sit->second == cur) break;
+                    cur = sit->second;
+                }
+            }
+            return "";
+        }
+        if (rx->kind == Expr::Kind::Member && rx->lhs) {
+            std::string br = infer_swift_type(rx->lhs.get(), depth + 1);
+            if (br.empty()) return "";
+            bool is_ref = false;
+            std::string bt = unwrap_ref_str(br, is_ref);
+            if (!is_concrete_infer_type(bt)) return "";
+            if ((bt == "CGRect" || bt == "NSRect") && rx->text == "origin") return "CGPoint";
+            if ((bt == "CGRect" || bt == "NSRect") && rx->text == "size") return "CGSize";
+            if ((bt == "CGRect" || bt == "NSRect") && (rx->text == "width" || rx->text == "height" ||
+                rx->text == "minX" || rx->text == "maxX" || rx->text == "midX" ||
+                rx->text == "minY" || rx->text == "maxY" || rx->text == "midY")) return "double";
+            if ((bt == "CGSize" || bt == "NSSize") && (rx->text == "width" || rx->text == "height")) return "double";
+            if ((bt == "CGPoint" || bt == "NSPoint") && (rx->text == "x" || rx->text == "y")) return "double";
+            if (bt == "UIEdgeInsets" && (rx->text == "top" || rx->text == "bottom" || rx->text == "left" || rx->text == "right")) return "double";
+            std::string cur = bt;
+            for (int d = 0; d < 12; ++d) {
+                if (auto epit = emitted_prop_ret_types.find({cur, rx->text}); epit != emitted_prop_ret_types.end()) {
+                    if (!epit->second.empty() && !epit->second.contains("Any") && epit->second != "auto") return epit->second;
+                    break;
+                }
+                if (computed_props.contains({cur, rx->text}) || instance_method_names.contains({cur, rx->text}) || has_inherited_prop(cur, rx->text) || static_method_ret_types.contains({cur, rx->text})) break;
+                if (auto efit = emitted_field_types.find({cur, rx->text}); efit != emitted_field_types.end()) {
+                    return efit->second;
+                }
+                auto sit = class_super.find(cur);
+                if (sit == class_super.end() || sit->second.empty() || sit->second == cur) break;
+                cur = sit->second;
+            }
+            if (std::string ort = objc_prop_ret_type(bt, rx->text); !ort.empty()) return ort;
+            return "";
+        }
+        if (rx->kind == Expr::Kind::Call && rx->lhs) {
+            if (rx->lhs->kind == Expr::Kind::Ident) {
+                const std::string& fn = rx->lhs->text;
+                if (is_c_geom_struct(fn) || defined_types.contains(fn) || objc_proxy_types.contains(fn)) return fn;
+            } else if (rx->lhs->kind == Expr::Kind::Member && rx->lhs->lhs) {
+                if (rx->lhs->lhs->kind == Expr::Kind::Ident) {
+                    if (is_c_geom_struct(rx->lhs->lhs->text)) return rx->lhs->lhs->text;
+                    if (is_type_name(rx->lhs->lhs->text)) {
+                        if (auto sit = static_method_ret_types.find({rx->lhs->lhs->text, rx->lhs->text});
+                            sit != static_method_ret_types.end() && is_concrete_infer_type(sit->second)) {
+                            return sit->second;
+                        }
+                    }
+                }
+                std::string br = infer_swift_type(rx->lhs->lhs.get(), depth + 1);
+                bool is_ref = false;
+                std::string bt = unwrap_ref_str(br, is_ref);
+                if (is_concrete_infer_type(bt)) {
+                    const std::string& mn = rx->lhs->text;
+                    if (mn == "velocity" || mn == "translation" || mn == "location") return "CGPoint";
+                    if (mn == "sizeThatFits") return "CGSize";
+                }
+            }
+        }
+        return "";
+    }
+
+    std::string emit_to_opt_expr(const Expr* ex) {
+        std::string e = lower_expr(ex);
+        if (in_unit_body && ex && ex->kind != Expr::Kind::NilLit && !e.contains("_ftlc_mem::")) {
+            if (ex->kind == Expr::Kind::Cast && e.starts_with("swiftrt::as_opt<")) return e;
+            if (ex->kind == Expr::Kind::Member && e.starts_with("this->") && !e.ends_with("()") &&
+                ex->lhs && ex->lhs->kind == Expr::Kind::Ident && ex->lhs->text == "self" && !current_type.empty() &&
+                !shared_ptr_field_names.contains(ex->text) &&
+                !computed_props.contains({current_type, ex->text}) && !instance_method_names.contains({current_type, ex->text})) {
+                if (auto efit = emitted_field_types.find({current_type, ex->text}); efit != emitted_field_types.end() &&
+                    efit->second.starts_with("std::optional<") && efit->second.ends_with('>') && !efit->second.contains("swiftrt::Ref<")) {
+                    return e;
+                }
+            }
+        }
+        return "swiftrt::to_opt(" + e + ")";
+    }
+
+    std::string unwrap_swift_opt(const Expr* rx) const {
+        if (!rx) return "";
+        if (rx->kind == Expr::Kind::Cast && rx->type_ref && rx->text == "as") return lower_type(rx->type_ref.get());
+        if (rx->kind == Expr::Kind::Ident && rx->text == "self" && !current_type.empty() && current_generic_params.empty())
+            return current_type;
+        std::string t = strip_cvref_str(infer_swift_type(rx));
+        if (t.starts_with("std::optional<") && t.ends_with('>')) return t.substr(14, t.size() - 15);
+        if (t.starts_with("swiftrt::Ref<") && t.ends_with('>')) return t.substr(13, t.size() - 14);
+        return "";
+    }
+
+    static std::vector<std::string> extract_fn_param_types(std::string_view expected) {
+        std::vector<std::string> out;
+        while (expected.starts_with("const ")) expected.remove_prefix(6);
+        while (expected.ends_with(' ') || expected.ends_with('&')) expected.remove_suffix(1);
+        if (expected.starts_with("std::optional<") && expected.ends_with('>')) {
+            expected.remove_prefix(14); expected.remove_suffix(1);
+        }
+        auto fn_pos = expected.find("swiftrt::Fn<");
+        if (fn_pos == std::string_view::npos) return out;
+        std::size_t lp = expected.find('(', fn_pos + 12);
+        std::size_t rp = expected.rfind(')');
+        if (lp == std::string_view::npos || rp == std::string_view::npos || rp <= lp + 1) return out;
+        std::string_view plist = expected.substr(lp + 1, rp - lp - 1);
+        int ang = 0, par = 0;
+        std::size_t st = 0;
+        for (std::size_t i = 0; i <= plist.size(); ++i) {
+            if (i == plist.size() || (plist[i] == ',' && ang == 0 && par == 0)) {
+                std::string_view tok = plist.substr(st, i - st);
+                while (!tok.empty() && tok.front() == ' ') tok.remove_prefix(1);
+                while (!tok.empty() && tok.back() == ' ') tok.remove_suffix(1);
+                out.emplace_back(tok);
+                st = i + 1;
+            } else if (plist[i] == '<') ++ang;
+            else if (plist[i] == '>') --ang;
+            else if (plist[i] == '(') ++par;
+            else if (plist[i] == ')') --par;
+        }
+        return out;
     }
 
     std::string known_concrete_type(const Expr* rx, int depth = 0) const {
@@ -1931,6 +2189,21 @@ struct Codegen {
                         s += "return _a; })()";
                         return s;
                     }
+                    if (!elem_ty.empty()) {
+                        auto has_unbound_gen = [&](const std::string& ts) -> bool {
+                            std::size_t i = 0;
+                            while (i < ts.size()) {
+                                if (std::isalpha(static_cast<unsigned char>(ts[i])) || ts[i] == '_') {
+                                    std::size_t j = i;
+                                    while (j < ts.size() && (std::isalnum(static_cast<unsigned char>(ts[j])) || ts[j] == '_')) ++j;
+                                    if (j - i == 1 && std::isupper(static_cast<unsigned char>(ts[i])) && !current_generic_params.contains(ts.substr(i, 1))) return true;
+                                    i = j;
+                                } else ++i;
+                            }
+                            return false;
+                        };
+                        if (has_unbound_gen(elem_ty)) elem_ty.clear();
+                    }
                     std::string s = elem_ty.empty()
                                         ? "swiftrt::make_array_v("
                                         : ("swiftrt::make_array_typed<" + elem_ty + ">(");
@@ -2878,7 +3151,19 @@ struct Codegen {
                     if (ex->kind == Expr::Kind::Call) return self(ex->lhs.get(), self);
                     return false;
                 };
+                bool known_via_ref = false;
                 std::string known_ct = known_concrete_type(e->lhs.get());
+                if (known_ct.empty() && !is_callee && in_unit_body) {
+                    std::string inf = infer_swift_type(e->lhs.get());
+                    if (!inf.empty()) {
+                        std::string u = unwrap_ref_str(inf, known_via_ref);
+                        if (is_concrete_infer_type(u)) {
+                            known_ct = std::move(u);
+                        } else {
+                            known_via_ref = false;
+                        }
+                    }
+                }
                 auto resolve_param_ct = [&](const Expr* px) -> std::string {
                     if (!px || px->kind != Expr::Kind::Ident ||
                         !current_param_names.contains(px->text) || local_ref_vars.contains(px->text)) return "";
@@ -2920,41 +3205,53 @@ struct Codegen {
                     }
                 }
                 if (!is_callee && !known_ct.empty() && !opts.swift_c_decls_include.empty()) {
+                    const std::string lhs_emitted = lower_expr(e->lhs.get());
+                    if (known_via_ref && (lhs_emitted.ends_with("()") || lhs_emitted.starts_with("swiftrt::deref_if_ptr(") || lhs_emitted.starts_with("_ftlc_mem::_g_")))
+                        known_via_ref = false;
+                    const std::string mem_op = known_via_ref ? "->" : ".";
                     if ((known_ct == "CGRect" || known_ct == "NSRect") && (e->text == "width" || e->text == "height")) {
-                        return "(" + lower_expr(e->lhs.get()) + ".size." + e->text + ")";
+                        return "(" + lhs_emitted + mem_op + "size." + e->text + ")";
                     }
-                    if ((known_ct == "CGRect" || known_ct == "NSRect") && e->lhs->kind == Expr::Kind::Ident) {
-                        const std::string rv = lower_expr(e->lhs.get());
-                        if (e->text == "minX") return "(" + rv + ".origin.x)";
-                        if (e->text == "maxX") return "(" + rv + ".origin.x + " + rv + ".size.width)";
-                        if (e->text == "midX") return "(" + rv + ".origin.x + " + rv + ".size.width * 0.5)";
-                        if (e->text == "minY") return "(" + rv + ".origin.y)";
-                        if (e->text == "maxY") return "(" + rv + ".origin.y + " + rv + ".size.height)";
-                        if (e->text == "midY") return "(" + rv + ".origin.y + " + rv + ".size.height * 0.5)";
+                    if ((known_ct == "CGRect" || known_ct == "NSRect") && e->lhs->kind == Expr::Kind::Ident && !known_via_ref) {
+                        if (e->text == "minX") return "(" + lhs_emitted + ".origin.x)";
+                        if (e->text == "maxX") return "(" + lhs_emitted + ".origin.x + " + lhs_emitted + ".size.width)";
+                        if (e->text == "midX") return "(" + lhs_emitted + ".origin.x + " + lhs_emitted + ".size.width * 0.5)";
+                        if (e->text == "minY") return "(" + lhs_emitted + ".origin.y)";
+                        if (e->text == "maxY") return "(" + lhs_emitted + ".origin.y + " + lhs_emitted + ".size.height)";
+                        if (e->text == "midY") return "(" + lhs_emitted + ".origin.y + " + lhs_emitted + ".size.height * 0.5)";
                     }
                     if (((known_ct == "CGRect" || known_ct == "NSRect") && (e->text == "origin" || e->text == "size")) ||
                         ((known_ct == "CGSize" || known_ct == "NSSize") && (e->text == "width" || e->text == "height")) ||
                         ((known_ct == "CGPoint" || known_ct == "NSPoint") && (e->text == "x" || e->text == "y")) ||
                         (known_ct == "UIEdgeInsets" && (e->text == "top" || e->text == "bottom" || e->text == "left" || e->text == "right"))) {
-                        return lower_expr(e->lhs.get()) + "." + e->text;
+                        return lhs_emitted + mem_op + e->text;
                     }
                     const std::string sm = sanitize_ident(e->text);
-                    if (instance_field_method_collisions.contains({known_ct, e->text})) {
-                        return lower_expr(e->lhs.get()) + "._fld_" + sm;
+                    if (known_ct == "AccountContext") {
+                        if (e->text == "sharedContext" || e->text == "account" || e->text == "engine")
+                            return lhs_emitted + mem_op + sm + "()";
+                        // Other AccountContext protocol members may be fields or methods; let _ftlc_mem dispatch safely
+                        known_ct.clear();
                     }
-                    if (stored_fields.contains({known_ct, e->text}) && !computed_props.contains({known_ct, e->text}) &&
+                    if (!known_ct.empty() && instance_field_method_collisions.contains({known_ct, e->text})) {
+                        return lhs_emitted + mem_op + "_fld_" + sm;
+                    }
+                    if (!known_ct.empty() && stored_fields.contains({known_ct, e->text}) && !computed_props.contains({known_ct, e->text}) &&
                         !(all_types_map.contains(known_ct) && all_types_map[known_ct]->kind == Decl::Kind::Enum) &&
                         !has_inherited_prop(known_ct, e->text) && !has_inherited_objc_prop(known_ct, e->text)) {
-                        return lower_expr(e->lhs.get()) + "." + sm;
+                        return lhs_emitted + mem_op + sm;
                     }
-                    if ((computed_props.contains({known_ct, e->text}) || has_inherited_objc_prop(known_ct, e->text)) &&
+                    if (!known_ct.empty() && (computed_props.contains({known_ct, e->text}) || has_inherited_objc_prop(known_ct, e->text)) &&
                         !stored_fields.contains({known_ct, e->text}) && !instance_stored_fields.contains({known_ct, e->text}) &&
                         !ext_instance_props.contains(e->text)) {
-                        if (in_unit_body) {
+                        const bool is_emitted_prop = emitted_prop_ret_types.contains({known_ct, e->text}) &&
+                            !emitted_field_types.contains({known_ct, e->text});
+                        const bool safe_objc_prop = !objc_prop_ret_type(known_ct, e->text).empty();
+                        if (in_unit_body && !is_emitted_prop && !safe_objc_prop) {
                             mem_get_helpers.try_emplace(sm, std::make_pair(std::string{}, std::string{}));
-                            return "_ftlc_mem::_g_" + sm + "(" + lower_expr(e->lhs.get()) + ")";
+                            return "_ftlc_mem::_g_" + sm + "(" + lhs_emitted + ")";
                         }
-                        return lower_expr(e->lhs.get()) + "." + sm + "()";
+                        return lhs_emitted + mem_op + sm + "()";
                     }
                 }
                 const bool base_may_be_ptr = known_ct.empty() &&
@@ -3296,10 +3593,18 @@ struct Codegen {
                     return "(" + ls + " = (" + ls + " && " + lower_expr(e->rhs.get()) + "))";
                 }
                 if (e->text == "??") {
-                    auto is_pure_val = [](const Expr* rx) {
-                        return rx && (rx->kind == Expr::Kind::IntLit || rx->kind == Expr::Kind::FloatLit ||
-                                      rx->kind == Expr::Kind::BoolLit || rx->kind == Expr::Kind::StringLit ||
-                                      rx->kind == Expr::Kind::NilLit);
+                    auto is_pure_val = [&](const Expr* rx, auto& self) -> bool {
+                        if (!rx) return false;
+                        if (rx->kind == Expr::Kind::IntLit || rx->kind == Expr::Kind::FloatLit ||
+                            rx->kind == Expr::Kind::BoolLit || rx->kind == Expr::Kind::StringLit ||
+                            rx->kind == Expr::Kind::NilLit || rx->kind == Expr::Kind::Ident) return true;
+                        if (rx->kind == Expr::Kind::Unary && rx->text == "-" && rx->lhs) return self(rx->lhs.get(), self);
+                        if (rx->kind == Expr::Kind::Member && !rx->lhs) return true;
+                        if (rx->kind == Expr::Kind::Call && rx->lhs && rx->lhs->kind == Expr::Kind::Ident && is_c_geom_struct(rx->lhs->text)) {
+                            for (const auto& a : rx->args) if (!self(a.value.get(), self)) return false;
+                            return true;
+                        }
+                        return false;
                     };
                     if (e->lhs && e->lhs->kind == Expr::Kind::Call && e->lhs->args.size() == 1 &&
                         e->lhs->lhs && e->lhs->lhs->kind == Expr::Kind::Member && e->lhs->lhs->text == "map" &&
@@ -3311,14 +3616,14 @@ struct Codegen {
                         if (ma0 && (ma0->kind == Expr::Kind::Ident || ma0->kind == Expr::Kind::Member)) {
                             ma0_s = "[&](auto&& _fm_a) -> decltype(auto) { return " + ma0_s + "(std::forward<decltype(_fm_a)>(_fm_a)); }";
                         }
-                        if (is_pure_val(e->rhs.get())) {
+                        if (is_pure_val(e->rhs.get(), is_pure_val)) {
                             return "swiftrt::nil_coalesce_val(swiftrt::opt_map(" + lower_expr(e->lhs->lhs->lhs.get()) + ", " +
                                    ma0_s + "), " + lower_expr(e->rhs.get()) + ")";
                         }
                         return "swiftrt::nil_coalesce(swiftrt::opt_map(" + lower_expr(e->lhs->lhs->lhs.get()) + ", " +
                                ma0_s + "), [&]() { return " + lower_expr(e->rhs.get()) + "; })";
                     }
-                    if (is_pure_val(e->rhs.get())) {
+                    if (is_pure_val(e->rhs.get(), is_pure_val)) {
                         return "swiftrt::nil_coalesce_val(" + lower_expr(e->lhs.get()) + ", " + lower_expr(e->rhs.get()) + ")";
                     }
                     return "swiftrt::nil_coalesce(" + lower_expr(e->lhs.get()) +
@@ -3459,11 +3764,14 @@ struct Codegen {
                                                    : lower_expr(e->lhs->lhs->lhs.get());
                         std::string recv_s = recv_ptr ? ("swiftrt::deref_if_ptr(" + recv_raw + ")") : recv_raw;
                         if (in_unit_body && (pm == "origin" || pm == "size") &&
-                            e->lhs->lhs->lhs->kind == Expr::Kind::Ident &&
-                            known_concrete_type(e->lhs->lhs->lhs.get()) == "CGRect" &&
+                            e->lhs->lhs->lhs->kind == Expr::Kind::Ident && !recv_ptr &&
+                            (known_concrete_type(e->lhs->lhs->lhs.get()) == "CGRect" || infer_swift_type(e->lhs->lhs->lhs.get()) == "CGRect") &&
                             ((pm == "origin" && (fm == "x" || fm == "y")) ||
                              (pm == "size" && (fm == "width" || fm == "height")))) {
                             return recv_s + "." + pm + "." + fm + " = " + lower_expr(e->rhs.get(), expected);
+                        }
+                        if (in_unit_body && ((pm == "origin" && (fm == "x" || fm == "y")) || (pm == "size" && (fm == "width" || fm == "height")))) {
+                            return "swiftrt::_set_" + pm + "_" + fm + "(" + recv_s + ", " + lower_expr(e->rhs.get(), expected) + ")";
                         }
                         if (split_units &&
                             (pm == "layer" || pm == "view" || pm.ends_with("View") || pm.ends_with("Node") ||
@@ -3498,11 +3806,24 @@ struct Codegen {
                     if (!opts.swift_c_decls_include.empty() && e->lhs && e->lhs->kind == Expr::Kind::Member &&
                         e->lhs->lhs && !is_type_chain(e->lhs->lhs.get())) {
                         const std::string sm = sanitize_ident(e->lhs->text);
-                        const std::string w_ct = known_concrete_type(e->lhs->lhs.get());
+                        bool w_via_ref = false;
+                        std::string w_ct = known_concrete_type(e->lhs->lhs.get());
+                        if (w_ct.empty() && in_unit_body) {
+                            std::string inf = infer_swift_type(e->lhs->lhs.get());
+                            if (!inf.empty()) {
+                                std::string u = unwrap_ref_str(inf, w_via_ref);
+                                if (is_concrete_infer_type(u)) {
+                                    w_ct = std::move(u);
+                                } else {
+                                    w_via_ref = false;
+                                }
+                            }
+                        }
                         const std::string rhs_s = lower_expr(e->rhs.get(), expected);
-                        if (!w_ct.empty() && rhs_s != "{}" && !rhs_s.starts_with("([&]")) {
+                        if (!w_ct.empty() && w_ct != "CGRect" && w_ct != "NSRect" && w_ct != "CMSampleBuffer" && rhs_s != "{}" && !rhs_s.starts_with("([&]")) {
                             const bool is_self_recv = (e->lhs->lhs->kind == Expr::Kind::Ident && e->lhs->lhs->text == "self");
-                            const std::string pfx = is_self_recv ? std::string("this->") : (lower_expr(e->lhs->lhs.get()) + ".");
+                            const std::string pfx = is_self_recv ? std::string("this->") : (lower_expr(e->lhs->lhs.get()) + (w_via_ref ? "->" : "."));
+                            if (!pfx.contains("().")) {
                             if (instance_field_method_collisions.contains({w_ct, e->lhs->text}) &&
                                 !type_prop_setters.contains({w_ct, e->lhs->text}) && !has_inherited_objc_prop(w_ct, e->lhs->text) &&
                                 !objc_prop_setters.contains(e->lhs->text)) {
@@ -3513,6 +3834,7 @@ struct Codegen {
                                 !objc_prop_setters.contains(e->lhs->text) &&
                                 e->lhs->text != "preloadedWalletCard" && e->lhs->text != "validLayout" && e->lhs->text != "scrollView") {
                                 return pfx + sm + " = " + rhs_s;
+                            }
                             }
                             if (has_inherited_objc_prop(w_ct, e->lhs->text) && objc_prop_setters.contains(e->lhs->text) &&
                                 !stored_fields.contains({w_ct, e->lhs->text})) {
@@ -3643,7 +3965,18 @@ struct Codegen {
                     const bool recv_ptr = (e->lhs->lhs->lhs->kind == Expr::Kind::Ident && shared_ptr_field_names.contains(e->lhs->lhs->lhs->text)) ||
                                           (e->lhs->lhs->lhs->kind == Expr::Kind::Member && shared_ptr_field_names.contains(e->lhs->lhs->lhs->text));
                     std::string recv_s = lower_expr(e->lhs->lhs->lhs.get());
+                    if (in_unit_body && (pm == "origin" || pm == "size") &&
+                        e->lhs->lhs->lhs->kind == Expr::Kind::Ident && !recv_ptr &&
+                        (known_concrete_type(e->lhs->lhs->lhs.get()) == "CGRect" || infer_swift_type(e->lhs->lhs->lhs.get()) == "CGRect") &&
+                        ((pm == "origin" && (fm == "x" || fm == "y")) ||
+                         (pm == "size" && (fm == "width" || fm == "height")))) {
+                        return recv_s + "." + pm + "." + fm + " " + op + " " + lower_expr(e->rhs.get());
+                    }
                     if (recv_ptr) recv_s = "swiftrt::deref_if_ptr(" + recv_s + ")";
+                    if (in_unit_body && (op == "+=" || op == "-=") &&
+                        ((pm == "origin" && (fm == "x" || fm == "y")) || (pm == "size" && (fm == "width" || fm == "height")))) {
+                        return std::string(op == "+=" ? "swiftrt::_add_" : "swiftrt::_sub_") + pm + "_" + fm + "(" + recv_s + ", " + lower_expr(e->rhs.get()) + ")";
+                    }
                     return "([&](auto&& _r, auto&& _v) { if constexpr (requires { _r." + pm + "().set_" + fm +
                            "(_r." + pm + "()." + fm + "() " + op.substr(0, 1) + " _v); }) { _r." + pm + "().set_" + fm +
                            "(_r." + pm + "()." + fm + "() " + op.substr(0, 1) + " _v); } else if constexpr (requires { _r.set_" + pm + "(_r." + pm +
@@ -3659,7 +3992,13 @@ struct Codegen {
                     !is_type_chain(e->lhs->lhs.get())) {
                     const std::string sm = sanitize_ident(e->lhs->text);
                     const std::string bin = op.substr(0, 1);
-                    const std::string ca_ct = known_concrete_type(e->lhs->lhs.get());
+                    std::string ca_ct = known_concrete_type(e->lhs->lhs.get());
+                    if (ca_ct.empty() && in_unit_body) {
+                        std::string inf = infer_swift_type(e->lhs->lhs.get());
+                        bool ca_ref = false;
+                        std::string u = unwrap_ref_str(inf, ca_ref);
+                        if (!ca_ref) ca_ct = std::move(u);
+                    }
                     if (in_unit_body && !ca_ct.empty() &&
                         ((ca_ct == "CGSize" && (sm == "width" || sm == "height")) ||
                          (ca_ct == "CGPoint" && (sm == "x" || sm == "y")) ||
@@ -3786,10 +4125,23 @@ struct Codegen {
                                a->lhs && b->lhs && a->lhs->kind == Expr::Kind::Ident && b->lhs->kind == Expr::Kind::Ident &&
                                a->lhs->text == b->lhs->text && is_c_geom_struct(a->lhs->text);
                     };
+                    auto same_inferred_ternary = [&]() -> bool {
+                        if (!in_unit_body) return false;
+                        std::string tr = strip_cvref_str(infer_swift_type(e->rhs.get()));
+                        std::string tt = strip_cvref_str(infer_swift_type(e->third.get()));
+                        if (tr.empty() || tt.empty() || tr.contains("Any") || tt.contains("Any") ||
+                            tr.starts_with("swiftrt::Ref<") || tt.starts_with("swiftrt::Ref<")) return false;
+                        if (tr == tt) return true;
+                        auto is_num_ty = [](const std::string& t) {
+                            return t == "double" || t == "CGFloat" || t == "float" || t == "std::int64_t" || t == "std::int32_t" || t == "int";
+                        };
+                        return is_num_ty(tr) && is_num_ty(tt);
+                    };
                     if ((is_num_lit(e->rhs.get()) && is_num_lit(e->third.get())) ||
                         (e->rhs->kind == Expr::Kind::BoolLit && e->third->kind == Expr::Kind::BoolLit) ||
                         (e->rhs->kind == Expr::Kind::StringLit && e->third->kind == Expr::Kind::StringLit) ||
-                        is_same_geom_ctor(e->rhs.get(), e->third.get())) {
+                        is_same_geom_ctor(e->rhs.get(), e->third.get()) ||
+                        same_inferred_ternary()) {
                         return "(" + lower_expr(e->lhs.get()) + " ? " + lower_expr(e->rhs.get(), expected_type) +
                                " : " + lower_expr(e->third.get(), expected_type) + ")";
                     }
@@ -3992,17 +4344,19 @@ struct Codegen {
                     }
                     if (has_ob_or_cb) {
                         auto saved_lvt = local_var_types;
+                        auto saved_ivt = inferred_var_types;
                         int open_braces = 0;
                         indent(); out += "{\n"; ++indent_level; ++open_braces;
                         for (const auto& ci : ie->conditions) {
                             if (ci.kind == ConditionItem::Kind::OptionalBinding) {
                                 const std::string tmp = "_iopt_" + std::to_string(++temp_counter);
                                 indent();
-                                out += "if (const auto& " + tmp + " = swiftrt::to_opt(" + lower_expr(ci.expr.get()) + "); " + tmp + ".has_value()) {\n";
+                                out += "if (const auto& " + tmp + " = " + emit_to_opt_expr(ci.expr.get()) + "; " + tmp + ".has_value()) {\n";
                                 ++indent_level; ++open_braces;
                                 indent();
                                 out += "const auto& " + sanitize_ident(ci.binding_name) + " = *" + tmp + ";\n";
                                 if (!local_var_types.contains(ci.binding_name)) local_var_types[ci.binding_name] = "";
+                                inferred_var_types[ci.binding_name] = unwrap_swift_opt(ci.expr.get());
                             } else if (ci.kind == ConditionItem::Kind::CaseBinding) {
                                 indent(); out += "if (true) {\n";
                                 ++indent_level; ++open_braces;
@@ -4010,6 +4364,7 @@ struct Codegen {
                                     indent();
                                     out += "swiftrt::Any " + sanitize_ident(cb) + "{};\n";
                                     if (!local_var_types.contains(cb)) local_var_types[cb] = "";
+                                    inferred_var_types[cb] = "";
                                 }
                             } else if (ci.kind == ConditionItem::Kind::Expr && ci.expr) {
                                 indent();
@@ -4019,6 +4374,7 @@ struct Codegen {
                         }
                         emit_stmt_list(ie->then_stmts, true);
                         local_var_types = std::move(saved_lvt);
+                        inferred_var_types = std::move(saved_ivt);
                         while (open_braces-- > 0) {
                             --indent_level;
                             indent(); out += "}\n";
@@ -4214,6 +4570,7 @@ struct Codegen {
                                        "(); else return swiftrt::Any{}; }();\n";
                             }
                             local_var_types[bn] = "";
+                            inferred_var_types[bn] = "";
                         }
                         emit_stmt_list(cs.stmts, true);
                         local_var_types = std::move(saved_sw_lvt);
@@ -6635,7 +6992,26 @@ struct Codegen {
                             }
                         }
                         if (!ok) continue;
-                        if (!skipped_mid && !(ovs.size() >= 2 && any_lbl && e->args.size() == 1)) { exact_pos_match = true; return ""; }
+                        if (!skipped_mid) {
+                            bool need_dot_disambig = false;
+                            if (ovs.size() >= 2 && any_lbl) {
+                                if (e->args.size() == 1) need_dot_disambig = true;
+                                else {
+                                    for (const auto& ca : e->args) {
+                                        const Expr* av = ca.value.get();
+                                        if (!av) continue;
+                                        if ((av->kind == Expr::Kind::Member && !av->lhs) ||
+                                            (av->kind == Expr::Kind::Call && av->lhs && av->lhs->kind == Expr::Kind::Member && !av->lhs->lhs) ||
+                                            av->kind == Expr::Kind::NilLit) {
+                                            need_dot_disambig = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!need_dot_disambig) exact_pos_match = true;
+                            return "";
+                        }
                         if (match_count == 0) {
                             best_ov = &ov;
                             best_map = std::move(pmap);
@@ -6740,6 +7116,22 @@ struct Codegen {
                             std::string meth_part = head.substr(dot_p + 1);
                             if (recv_part != "(*this)" && !meth_part.empty() &&
                                 (std::isalpha(static_cast<unsigned char>(meth_part[0])) || meth_part[0] == '_')) {
+                                bool direct_ok = false;
+                                bool direct_ref = false;
+                                if (e->lhs && e->lhs->kind == Expr::Kind::Member && e->lhs->lhs &&
+                                    meth_part != "index" && !recv_part.starts_with("swiftrt::deref_if_ptr(") && !recv_part.starts_with("_ftlc_mem::_g_")) {
+                                    std::string inf = infer_swift_type(e->lhs->lhs.get());
+                                    if (!inf.empty()) {
+                                        std::string bt = unwrap_ref_str(inf, direct_ref);
+                                        if (direct_ref && recv_part.ends_with("()")) direct_ref = false;
+                                        if (is_concrete_infer_type(bt) && has_direct_method(bt, e->lhs->text, e->args.size())) {
+                                            direct_ok = true;
+                                        }
+                                    }
+                                }
+                                if (direct_ok) {
+                                    return recv_part + (direct_ref ? "->" : ".") + meth_part + "(" + filled + ")";
+                                }
                                 mem_mcall_helpers.insert(meth_part);
                                 return "_ftlc_mem::_mc_" + meth_part + "(" + recv_part + (filled.empty() ? "" : (", " + filled)) + ")";
                             }
@@ -6863,7 +7255,7 @@ struct Codegen {
                                             !pinfo.type_str.contains('*') && !pinfo.type_str.contains("Pointer")) {
                                             av = av->lhs.get();
                                         }
-                                        std::string aval = lower_expr(av, pinfo.type_str);
+                                        std::string aval = lower_expr(av, has_bare_generic_tok(pinfo.type_str) ? std::string{} : pinfo.type_str);
                                         bool diff_at_pi = false;
                                         for (const auto& cand : dovit->second) {
                                             if (&cand == best_ov) continue;
@@ -7461,7 +7853,7 @@ struct Codegen {
                 "realloc", "free", "freeifaddrs"
             };
             const bool is_posix_cstr_fn = !fn_name.empty() &&
-                ((kPosixCstrFns.contains(fn_name) && !(fn_name == "truncate" && !current_type.empty())) || fn_name.starts_with("sqlite3_"));
+                (kPosixCstrFns.contains(fn_name) || fn_name.starts_with("sqlite3_"));
             if (e->lhs && e->lhs->kind == Expr::Kind::Ident &&
                 (is_c_decl_fn || is_posix_cstr_fn || c_struct_types_set.contains(fn_name) || (!fn_name.empty() && c_func_param_types_map.contains(fn_name))) &&
                 !local_var_types.contains(fn_name) && !current_param_names.contains(fn_name) &&
@@ -7554,7 +7946,23 @@ struct Codegen {
                                 (defined_types.contains(e->lhs->lhs->lhs->text) && !class_types.contains(e->lhs->lhs->lhs->text)))) {
                         known_concrete = true;
                     }
-                    if (meth_part == "index" || s.starts_with("swiftrt::deref_if_ptr(")) known_concrete = false;
+                    if (in_unit_body && !known_concrete && !known_ref && meth_part != "index" &&
+                        !recv_part.starts_with("swiftrt::deref_if_ptr(") && !recv_part.starts_with("_ftlc_mem::_g_")) {
+                        std::string inf = infer_swift_type(e->lhs->lhs.get());
+                        if (!inf.empty()) {
+                            bool inf_ref = false;
+                            std::string bt = unwrap_ref_str(inf, inf_ref);
+                            if (inf_ref && recv_part.ends_with("()")) inf_ref = false;
+                            if (is_concrete_infer_type(bt) && has_direct_method(bt, e->lhs->text, e->args.size())) {
+                                if (inf_ref) known_ref = true;
+                                else known_concrete = true;
+                            }
+                        }
+                    }
+                    if (meth_part == "index" || s.starts_with("swiftrt::deref_if_ptr(") || recv_part.starts_with("swiftrt::deref_if_ptr(")) {
+                        known_concrete = false;
+                        known_ref = false;
+                    }
                     if (ok_meth && known_ref) {
                         return recv_part + "->" + meth_part + "(" + arg_body + ")";
                     }
@@ -7630,6 +8038,7 @@ struct Codegen {
         std::string s = "[&";
         auto saved_params = current_param_names;
         auto saved_lvt = local_var_types;
+        auto saved_ivt = inferred_var_types;
         bool saved_in_init = in_init_body;
         in_init_body = false;
         for (const auto& cc : e->closure_captures) {
@@ -7640,6 +8049,7 @@ struct Codegen {
             }
         }
         s += "](";
+        const auto exp_cparams = extract_fn_param_types(expected_type);
         if (!e->closure_params.empty()) {
             for (std::size_t i = 0; i < e->closure_params.size(); ++i) {
                 if (i) s += ", ";
@@ -7649,6 +8059,17 @@ struct Codegen {
                 current_param_names.insert(pname);
                 if (!e->closure_params[i].name.empty() && e->closure_params[i].name != "_") {
                     local_var_types[e->closure_params[i].name] = "";
+                    std::string ipt;
+                    if (e->closure_params[i].type) {
+                        ipt = lower_type(e->closure_params[i].type.get());
+                    } else if (i < exp_cparams.size() && !exp_cparams[i].empty()) {
+                        std::string cand = strip_cvref_str(exp_cparams[i]);
+                        if (is_concrete_infer_type(cand) ||
+                            (cand.starts_with("std::optional<") && cand.ends_with('>') && is_concrete_infer_type(cand.substr(14, cand.size() - 15)))) {
+                            ipt = std::move(cand);
+                        }
+                    }
+                    inferred_var_types[e->closure_params[i].name] = std::move(ipt);
                 }
                 s += (first_param_inout && i == 0 ? "auto& " : "auto ") + pname;
             }
@@ -8025,6 +8446,7 @@ struct Codegen {
         }
         current_param_names = saved_params;
         local_var_types = std::move(saved_lvt);
+        inferred_var_types = std::move(saved_ivt);
         in_init_body = saved_in_init;
         s += "}";
         return s;
@@ -8055,8 +8477,6 @@ struct Codegen {
             auto p1 = raw_cb.find('@', 1);
             auto p2 = (p1 != std::string::npos) ? raw_cb.find('@', p1 + 1) : std::string::npos;
             if (p2 != std::string::npos) {
-                std::string icase = raw_cb.substr(1, p1 - 1);
-                std::size_t iidx = static_cast<std::size_t>(std::stoul(raw_cb.substr(p1 + 1, p2 - p1 - 1)));
                 out_name = raw_cb.substr(p2 + 1);
                 if (out_name == "range") {
                     out_ty = "swiftrt::ClosedRange<std::int64_t>";
@@ -8360,7 +8780,7 @@ struct Codegen {
                     if (cond.kind == ConditionItem::Kind::OptionalBinding) {
                         const std::string tmp = "_opt_" + std::to_string(++temp_counter);
                         indent();
-                        out += "const auto& " + tmp + " = swiftrt::to_opt(" + lower_expr(cond.expr.get()) + ");\n";
+                        out += "const auto& " + tmp + " = " + emit_to_opt_expr(cond.expr.get()) + ";\n";
                         indent();
                         out += "if (!" + tmp + ".has_value()) {\n";
                         ++indent_level;
@@ -8388,6 +8808,7 @@ struct Codegen {
                                     out += (cond.is_let ? "const auto " : "auto ") + sanitize_ident(part) +
                                            " = swiftrt::tuple_or_index<" + std::to_string(idx) + ">(*" + tmp + ");\n";
                                     if (!local_var_types.contains(part)) local_var_types[part] = "";
+                                    inferred_var_types[part] = "";
                                 }
                                 ++idx;
                                 if (cm == std::string::npos) break;
@@ -8403,6 +8824,7 @@ struct Codegen {
                             } else if (!local_var_types.contains(cond.binding_name)) {
                                 local_var_types[cond.binding_name] = "";
                             }
+                            inferred_var_types[cond.binding_name] = unwrap_swift_opt(cond.expr.get());
                         }
                         if (false) {
                             std::string inner = cond.binding_name.substr(1, cond.binding_name.size() - 2);
@@ -8443,8 +8865,8 @@ struct Codegen {
                                 indent();
                                 out += rty + " " + sanitize_ident(rname) + "{};\n";
                                 current_param_names.insert(sanitize_ident(rname));
-                                if (rty != "swiftrt::Any") local_var_types[rname] = rty;
-                                else if (!local_var_types.contains(rname)) local_var_types[rname] = "";
+                                if (rty != "swiftrt::Any") { local_var_types[rname] = rty; inferred_var_types[rname] = rty; }
+                                else { if (!local_var_types.contains(rname)) local_var_types[rname] = ""; inferred_var_types[rname] = ""; }
                             }
                         };
                         emit_case_binds(cond);
@@ -8491,6 +8913,7 @@ struct Codegen {
                             const std::string sn = sanitize_ident(elems[ei]);
                             current_param_names.erase(sn);
                             local_var_types[elems[ei]] = "";
+                            inferred_var_types[elems[ei]] = "";
                             indent();
                             if (st->decl->is_let) out += "const ";
                             out += "auto " + sn + " = swiftrt::tuple_or_index<" + std::to_string(ei) + ">(" + sh_tmp + ");\n";
@@ -8520,8 +8943,8 @@ struct Codegen {
                     indent();
                     if (st->decl->is_let && b.init) out += "const ";
                     out += ty + " " + vn + " = std::move(" + sh_tmp + ");\n";
-                    if (b.type) local_var_types[b.name] = ty;
-                    else local_var_types[b.name] = "";
+                    if (b.type) { local_var_types[b.name] = ty; inferred_var_types[b.name] = ty; }
+                    else { local_var_types[b.name] = ""; inferred_var_types[b.name] = b.init ? infer_swift_type(b.init.get()) : ""; }
                     current_param_names.erase(vn);
                     continue;
                 }
@@ -9159,6 +9582,7 @@ struct Codegen {
                              (b.init->kind == Expr::Kind::Ident && (shared_ptr_field_names.contains(b.init->text) || local_ref_vars.contains(b.init->text))))) {
                             local_ref_vars.insert(b.name);
                         }
+                        inferred_var_types.erase(b.name);
                         if (b.type) local_var_types[b.name] = ty;
                         else if (b.init && b.init->kind == Expr::Kind::IntLit) local_var_types[b.name] = "std::int64_t";
                         else if (b.init && b.init->kind == Expr::Kind::StringLit) local_var_types[b.name] = "std::string";
@@ -9187,12 +9611,14 @@ struct Codegen {
                             } else if (!local_var_types.contains(b.name)) {
                                 local_var_types[b.name] = "";
                             }
-                        } else if (b.init && (b.init->kind == Expr::Kind::Member || b.init->kind == Expr::Kind::Call)) {
-                            std::string mt = raw_expr_type(b.init.get());
+                        } else if (b.init && b.init->kind == Expr::Kind::Member && b.init->lhs) {
+                            std::string mt = known_concrete_type(b.init.get());
                             if (!mt.empty()) local_var_types[b.name] = mt;
                             else if (!local_var_types.contains(b.name)) local_var_types[b.name] = "";
-                        } else if (!local_var_types.contains(b.name)) {
-                            local_var_types[b.name] = "";
+                            inferred_var_types[b.name] = infer_swift_type(b.init.get());
+                        } else {
+                            if (!local_var_types.contains(b.name)) local_var_types[b.name] = "";
+                            inferred_var_types[b.name] = b.init ? infer_swift_type(b.init.get()) : "";
                         }
                         out += ty + " " + vname;
                         if (b.init) {
@@ -9242,7 +9668,7 @@ struct Codegen {
                     if (cond.kind == ConditionItem::Kind::OptionalBinding) {
                         const std::string tmp = "_opt_" + std::to_string(++temp_counter);
                         indent();
-                        out += "const auto& " + tmp + " = swiftrt::to_opt(" + lower_expr(cond.expr.get()) + ");\n";
+                        out += "const auto& " + tmp + " = " + emit_to_opt_expr(cond.expr.get()) + ";\n";
                         indent();
                         out += "if (!" + tmp + ".has_value()) {\n";
                         ++indent_level;
@@ -9265,6 +9691,7 @@ struct Codegen {
                                     out += (cond.is_let ? "const auto " : "auto ") + sanitize_ident(part) +
                                            " = swiftrt::tuple_or_index<" + std::to_string(idx) + ">(*" + tmp + ");\n";
                                     if (!local_var_types.contains(part)) local_var_types[part] = "";
+                                    inferred_var_types[part] = "";
                                 }
                                 ++idx;
                                 if (cm == std::string::npos) break;
@@ -9280,6 +9707,7 @@ struct Codegen {
                             } else if (!local_var_types.contains(cond.binding_name)) {
                                 local_var_types[cond.binding_name] = "";
                             }
+                            inferred_var_types[cond.binding_name] = unwrap_swift_opt(cond.expr.get());
                         }
                         if (false) {
                             std::string inner = cond.binding_name.substr(1, cond.binding_name.size() - 2);
@@ -9315,8 +9743,8 @@ struct Codegen {
                                 indent();
                                 out += rty + " " + sanitize_ident(rname) + "{};\n";
                                 current_param_names.insert(sanitize_ident(rname));
-                                if (rty != "swiftrt::Any") local_var_types[rname] = rty;
-                                else if (!local_var_types.contains(rname)) local_var_types[rname] = "";
+                                if (rty != "swiftrt::Any") { local_var_types[rname] = rty; inferred_var_types[rname] = rty; }
+                                else { if (!local_var_types.contains(rname)) local_var_types[rname] = ""; inferred_var_types[rname] = ""; }
                             }
                         };
                         emit_case_binds(cond);
@@ -9345,13 +9773,14 @@ struct Codegen {
                     const auto& c = s->conditions[0];
                     const std::string tmp = "_opt_" + std::to_string(++temp_counter);
                     indent();
-                    out += "if (const auto& " + tmp + " = swiftrt::to_opt(" + lower_expr(c.expr.get()) +
-                           "); " + tmp + ".has_value()) {\n";
+                    out += "if (const auto& " + tmp + " = " + emit_to_opt_expr(c.expr.get()) +
+                           "; " + tmp + ".has_value()) {\n";
                     ++indent_level;
                     indent();
                     std::string bname = c.binding_name;
                     const bool is_tup_b = (bname.size() >= 2 && bname.front() == '(' && bname.back() == ')');
                     auto saved_single_lvt = local_var_types;
+                    auto saved_single_ivt = inferred_var_types;
                     auto saved_single_pn = current_param_names;
                     if (is_tup_b) {
                         std::string inner = c.binding_name.substr(1, c.binding_name.size() - 2);
@@ -9366,6 +9795,7 @@ struct Codegen {
                                 out += (c.is_let ? "const auto " : "auto ") + sanitize_ident(el) +
                                        " = swiftrt::tuple_or_index<" + std::to_string(idx) + ">(*" + tmp + ");\n";
                                 local_var_types[el] = "";
+                                inferred_var_types[el] = "";
                                 current_param_names.insert(sanitize_ident(el));
                             }
                             ++idx;
@@ -9382,6 +9812,7 @@ struct Codegen {
                         } else if (!local_var_types.contains(c.binding_name)) {
                             local_var_types[c.binding_name] = "";
                         }
+                        inferred_var_types[c.binding_name] = unwrap_swift_opt(c.expr.get());
                     }
                     if (false) {
                         std::string inner = c.binding_name.substr(1, c.binding_name.size() - 2);
@@ -9402,6 +9833,7 @@ struct Codegen {
                     --indent_level;
                     indent(); out += "}\n";
                     local_var_types = std::move(saved_single_lvt);
+                    inferred_var_types = std::move(saved_single_ivt);
                     current_param_names = std::move(saved_single_pn);
                     --indent_level;
                     indent(); out += "}";
@@ -9413,13 +9845,14 @@ struct Codegen {
                     }
                     int opened = 0;
                     auto saved_multi_lvt = local_var_types;
+                    auto saved_multi_ivt = inferred_var_types;
                     std::unordered_set<std::string> cond_bound_names;
                     for (const auto& c : s->conditions) {
                         if (c.kind == ConditionItem::Kind::OptionalBinding) {
                             const std::string tmp = "_opt_" + std::to_string(++temp_counter);
                             indent();
-                            out += "if (const auto& " + tmp + " = swiftrt::to_opt(" + lower_expr(c.expr.get()) +
-                                   "); " + tmp + ".has_value()) {\n";
+                            out += "if (const auto& " + tmp + " = " + emit_to_opt_expr(c.expr.get()) +
+                                   "; " + tmp + ".has_value()) {\n";
                             ++indent_level;
                             ++opened;
                             indent();
@@ -9438,6 +9871,7 @@ struct Codegen {
                                         out += (c.is_let ? "const auto " : "auto ") + sanitize_ident(el) +
                                                " = swiftrt::tuple_or_index<" + std::to_string(idx) + ">(*" + tmp + ");\n";
                                         local_var_types[el] = "";
+                                        inferred_var_types[el] = "";
                                         current_param_names.insert(sanitize_ident(el));
                                         cond_bound_names.insert(sanitize_ident(el));
                                     }
@@ -9454,6 +9888,7 @@ struct Codegen {
                                 } else if (!local_var_types.contains(c.binding_name)) {
                                     local_var_types[c.binding_name] = "";
                                 }
+                                inferred_var_types[c.binding_name] = unwrap_swift_opt(c.expr.get());
                             }
                             if (false) {
                                 std::string inner = c.binding_name.substr(1, c.binding_name.size() - 2);
@@ -9484,7 +9919,8 @@ struct Codegen {
                                 if (!cond_bound_names.insert(sanitize_ident(rname)).second) continue;
                                 indent();
                                 out += bty + " " + sanitize_ident(rname) + "{};\n";
-                                if (!local_var_types.contains(rname)) local_var_types[rname] = bty;
+                                local_var_types[rname] = (bty != "swiftrt::Any") ? bty : "";
+                                inferred_var_types[rname] = (bty != "swiftrt::Any") ? bty : "";
                             }
                         } else if (c.kind == ConditionItem::Kind::Expr) {
                             indent();
@@ -9505,6 +9941,7 @@ struct Codegen {
                     indent();
                     out += "}\n";
                     local_var_types = std::move(saved_multi_lvt);
+                    inferred_var_types = std::move(saved_multi_ivt);
                     while (opened-- > 0) {
                         --indent_level;
                         indent(); out += "}\n";
@@ -9584,6 +10021,7 @@ struct Codegen {
                                     out += rty + " " + sanitize_ident(rname) + "{};\n";
                                     current_param_names.insert(sanitize_ident(rname));
                                     local_var_types[rname] = rty;
+                                    inferred_var_types[rname] = (rty != "swiftrt::Any") ? rty : "";
                                 }
                             }
                         }
@@ -9676,6 +10114,7 @@ struct Codegen {
 
             case Stmt::Kind::ForIn: {
                 auto saved_for_lvt = local_var_types;
+                auto saved_for_ivt = inferred_var_types;
                 indent();
                 if (!s->for_case_name.empty()) {
                     const std::string fi_tmp = "_fi_" + std::to_string(++temp_counter);
@@ -9717,6 +10156,7 @@ struct Codegen {
                         indent();
                         out += bty + " " + sanitize_ident(bn) + "{};\n";
                         local_var_types[bn] = (bty == "swiftrt::Any") ? "" : bty;
+                        inferred_var_types[bn] = (bty == "swiftrt::Any") ? "" : bty;
                     }
                     if (s->where_expr) {
                         indent();
@@ -9726,6 +10166,7 @@ struct Codegen {
                     --indent_level;
                     indent(); out += "}\n";
                     local_var_types = std::move(saved_for_lvt);
+                    inferred_var_types = std::move(saved_for_ivt);
                     break;
                 }
                 if (s->is_for_optional && !s->label.empty() && s->label != "_") {
@@ -9737,6 +10178,7 @@ struct Codegen {
                     indent(); out += "if (!" + opt_tmp + ".has_value()) continue;\n";
                     indent(); out += "const auto& " + sanitize_ident(s->label) + " = *" + opt_tmp + ";\n";
                     local_var_types[s->label] = "";
+                    inferred_var_types[s->label] = "";
                     if (s->where_expr) {
                         indent();
                         out += "if (!(" + lower_expr(s->where_expr.get()) + ")) continue;\n";
@@ -9745,6 +10187,7 @@ struct Codegen {
                     --indent_level;
                     indent(); out += "}\n";
                     local_var_types = std::move(saved_for_lvt);
+                    inferred_var_types = std::move(saved_for_ivt);
                     break;
                 }
                 if (!s->label.empty() && s->label.front() == '(' && s->label.back() == ')') {
@@ -9798,6 +10241,7 @@ struct Codegen {
                             std::string raw_id = (id_end > 0) ? part.substr(0, id_end) : "";
                             if (raw_id.empty()) continue;
                             local_var_types[raw_id] = "";
+                            inferred_var_types[raw_id] = "";
                             indent();
                             out += "const auto& " + sanitize_ident(raw_id) + " = swiftrt::tuple_or_index<" + std::to_string(bi) + ">(" + src_expr + ");\n";
                         }
@@ -9813,7 +10257,7 @@ struct Codegen {
                         if (!in_unit_body && cty == "InstantPageTextItem") cty = "swiftrt::Any";
                         const std::string raw_v = "_fc_" + std::to_string(++temp_counter);
                         const std::string opt_v = "_fco_" + std::to_string(++temp_counter);
-                        if (!s->label.empty() && s->label != "_") local_var_types[s->label] = cty;
+                        if (!s->label.empty() && s->label != "_") { local_var_types[s->label] = cty; inferred_var_types[s->label] = cty; }
                         out += "for (auto " + raw_v + " : " + lower_expr(s->expr.get()) + ") {\n";
                         ++indent_level;
                         indent();
@@ -9826,6 +10270,18 @@ struct Codegen {
                     } else {
                         if (!s->label.empty() && s->label != "_") {
                             local_var_types[s->label] = "";
+                            std::string ety;
+                            if (in_unit_body && s->expr) {
+                                std::string st = strip_cvref_str(infer_swift_type(s->expr.get()));
+                                if (st.starts_with("swiftrt::Array<") && st.ends_with('>')) {
+                                    std::string inn = st.substr(15, st.size() - 16);
+                                    if (is_concrete_infer_type(inn)) ety = std::move(inn);
+                                } else if (st.starts_with("Set<") && st.ends_with('>')) {
+                                    std::string inn = st.substr(4, st.size() - 5);
+                                    if (is_concrete_infer_type(inn)) ety = std::move(inn);
+                                }
+                            }
+                            inferred_var_types[s->label] = std::move(ety);
                         }
                         out += "for (auto " + var + " : " + lower_expr(s->expr.get()) + ") {\n";
                     }
@@ -9841,6 +10297,7 @@ struct Codegen {
                 indent(); out += "}\n";
                 --in_loop;
                 local_var_types = std::move(saved_for_lvt);
+                inferred_var_types = std::move(saved_for_ivt);
                 --indent_level;
                 indent(); out += "}\n";
                 break;
@@ -9921,6 +10378,7 @@ struct Codegen {
                                    subj + "._val_" + cn + "(); }) return " + subj + "._val_" + cn +
                                    "(); else return swiftrt::Any{}; }();\n";
                             local_var_types[bn] = "";
+                            inferred_var_types[bn] = "";
                         }
                         emit_stmt_list(cs.stmts, implicit_return);
                         local_var_types = std::move(saved_elvt);
@@ -9951,6 +10409,7 @@ struct Codegen {
                         const std::string tmp = "_swo_" + std::to_string(++temp_counter);
                         auto saved_blvt = local_var_types;
                         local_var_types[cs.patterns[0]->lhs->text] = "";
+                        inferred_var_types[cs.patterns[0]->lhs->text] = "";
                         indent();
                         out += std::string(first_c ? "if (" : "else if (") + "const auto& " + tmp + " = swiftrt::to_opt(" + subj + "); " +
                                tmp + ".has_value()) {\n";
@@ -10059,7 +10518,7 @@ struct Codegen {
                         if (c.kind == ConditionItem::Kind::OptionalBinding) {
                             const std::string tmp = "_wopt_" + std::to_string(++temp_counter);
                             indent();
-                            out += "const auto& " + tmp + " = swiftrt::to_opt(" + lower_expr(c.expr.get()) + ");\n";
+                            out += "const auto& " + tmp + " = " + emit_to_opt_expr(c.expr.get()) + ";\n";
                             indent();
                             out += "if (!" + tmp + ".has_value()) break;\n";
                             indent();
@@ -10088,6 +10547,7 @@ struct Codegen {
                                 out += bty + " " + sanitize_ident(rname) + "{};\n";
                                 current_param_names.insert(sanitize_ident(rname));
                                 local_var_types[rname] = (bty != "swiftrt::Any") ? bty : "";
+                                inferred_var_types[rname] = (bty != "swiftrt::Any") ? bty : "";
                             }
                         } else if (c.kind == ConditionItem::Kind::Expr && c.expr) {
                             indent();
@@ -10287,6 +10747,7 @@ struct Codegen {
                             std::string prop_sig = qualified_current_struct(struct_name) + "::" + sanitize_ident(b.name) + "()";
                             if (!emitted_method_sigs.insert(prop_sig).second) continue;
                             computed_props.insert({struct_name, b.name});
+                            if (!d->is_static) emitted_prop_ret_types[{struct_name, b.name}] = ret;
                         }
                         const bool emit_prop_unit = split_units && !struct_name.empty() &&
                                                     !any_enclosing_generic(struct_name) && ret != "auto";
@@ -10353,7 +10814,7 @@ struct Codegen {
                             auto saved_pnames = current_param_names;
                             auto saved_lvars = local_var_types;
                             current_param_names.clear();
-                            local_var_types.clear();
+                            local_var_types.clear(); inferred_var_types.clear();
                             in_static_member = d->is_static;
                             current_ret_type = (ret == "auto" || ret == "void") ? "" : ret;
                             bool prev_ub = in_unit_body;
@@ -10400,7 +10861,7 @@ struct Codegen {
                         auto saved_pnames = current_param_names;
                         auto saved_lvars = local_var_types;
                         current_param_names.clear();
-                        local_var_types.clear();
+                        local_var_types.clear(); inferred_var_types.clear();
                         in_static_member = d->is_static;
                         current_ret_type = (ret == "auto" || ret == "void") ? "" : ret;
                         emit_stmt_list(b.getter_body, ret != "void");
@@ -11155,6 +11616,7 @@ struct Codegen {
                         if (!is_nng) ty += "<>";
                     }
                     const bool is_fm_coll = !struct_name.empty() && instance_field_method_collisions.contains({struct_name, b.name});
+                    if (!struct_name.empty()) emitted_field_types[{struct_name, b.name}] = ty;
                     const std::string fld_cpp = is_fm_coll ? ("_fld_" + sanitize_ident(b.name)) : sanitize_ident(b.name);
                     indent();
                     if (!struct_name.empty() && (class_types.contains(struct_name) || actor_types.contains(struct_name) || is_fm_coll || current_type_has_subscript)) out += "mutable ";
@@ -11296,7 +11758,7 @@ struct Codegen {
                 }
                 indent();
                 current_param_names.clear();
-                local_var_types.clear();
+                local_var_types.clear(); inferred_var_types.clear();
                 local_type_names.clear();
                 std::string init_sig_no_def;
                 std::string init_params_out;
@@ -11747,7 +12209,7 @@ struct Codegen {
                     out += emit_ret + " " + fn_cpp_name + "(";
                 }
                 current_param_names.clear();
-                local_var_types.clear();
+                local_var_types.clear(); inferred_var_types.clear();
                 local_type_names.clear();
                 std::string fn_sig_no_def;
                 bool fn_has_auto_param = false;
@@ -12443,7 +12905,7 @@ struct Codegen {
                     auto saved_pnames = current_param_names;
                     auto saved_lvars = local_var_types;
                     current_param_names.clear();
-                    local_var_types.clear();
+                    local_var_types.clear(); inferred_var_types.clear();
                     for (std::size_t pi = 0; pi < d->params.size(); ++pi) {
                         current_param_names.insert(sanitize_ident(d->params[pi].name));
                         local_var_types[d->params[pi].name] = lower_type(d->params[pi].type.get());
@@ -13031,6 +13493,7 @@ struct Codegen {
 
         bool pre_has_zero_arg_init = false;
         bool pre_has_id_arg_init = false;
+        bool pre_has_cgrect_init = false;
         bool pre_has_any_or_gen_1arg_init = !mt.generic_params.empty();
         bool pre_has_single_auto_init = false;
         for (const Decl* m : mt.members) {
@@ -13051,11 +13514,20 @@ struct Codegen {
                         }
                     }
                 }
-                if (m->params.size() == 1 && m->params[0].type) {
+                if (!m->params.empty() && m->params[0].type) {
                     const std::string& pn = m->params[0].type->name;
-                    if (pn == "id" || pn == "NSUserInterfaceItemIdentifier" || pn == "NSNotificationName" ||
+                    if (pn == "CGRect" || pn == "NSRect") {
+                        bool rest_def = true;
+                        for (std::size_t pi = 1; pi < m->params.size(); ++pi) {
+                            if (!m->params[pi].default_val) {
+                                rest_def = false; break;
+                            }
+                        }
+                        if (rest_def) pre_has_cgrect_init = true;
+                    }
+                    if (m->params.size() == 1 && (pn == "id" || pn == "NSUserInterfaceItemIdentifier" || pn == "NSNotificationName" ||
                         pn == "NSAttributedStringKey" || pn == "NSAppearanceName" || pn == "NSPasteboardType" ||
-                        pn.ends_with(".Name") || pn.ends_with(".Key") || pn.ends_with(".Identifier")) {
+                        pn.ends_with(".Name") || pn.ends_with(".Key") || pn.ends_with(".Identifier"))) {
                         pre_has_id_arg_init = true;
                     }
                 }
@@ -13070,9 +13542,12 @@ struct Codegen {
             }
             if (!pre_has_id_arg_init) {
                 indent(); out += "template <_SwIdT _SwId> " + mt.name + "(_SwId r) : " + class_base + "(swiftrt::unwrap_id(r)) {}\n";
-                indent(); out += "template <typename _SwF> requires (__is_same(__remove_cvref(_SwF), CGRect) || (std::is_convertible_v<_SwF, CGRect> && !__is_same(__remove_cvref(_SwF), swiftrt::Any))) explicit " + mt.name + "(_SwF _f) : " + class_base + "(nullptr) { (void)_f; }\n";
+                if (!pre_has_cgrect_init) {
+                    indent(); out += "explicit " + mt.name + "(CGRect) : " + class_base + "(nullptr) {}\n";
+                    emitted_method_sigs.insert(mt.name + "::init(CGRect)");
+                }
                 if (!mt.is_objc_proxy && !pre_has_single_auto_init) {
-                    indent(); out += "template <typename _SwO> requires (!__is_same(__remove_cvref(_SwO), " + mt.name + ") && !__is_base_of(" + mt.name + ", __remove_cvref(_SwO)) && __is_base_of(::ftlc_bridge::ObjCObject, __remove_cvref(_SwO))) explicit " + mt.name + "(const _SwO& _o) : " + class_base + "(_o.raw) {}\n";
+                    indent(); out += "explicit " + mt.name + "(const ::ftlc_bridge::ObjCObject& _o) : " + class_base + "(_o.raw) {}\n";
                 }
             }
             if (!mt.is_objc_proxy && !class_base.empty()) {
@@ -15943,7 +16418,7 @@ struct Codegen {
                 out += mt.name + "& operator=(std::nullopt_t) { return *this; }\n";
             }
             indent();
-            out += "template <typename _SwOptT = " + mt.name + "> requires __is_same(_SwOptT, " + mt.name + ") " + mt.name + "& operator=(const std::optional<_SwOptT>& _o) { if (_o) *this = *_o; return *this; }\n";
+            out += mt.name + "& operator=(const std::optional<" + mt.name + ">& _o) { if (_o) *this = *_o; return *this; }\n";
         }
         if (!mt.generic_params.empty() && !mt.is_objc_proxy && !opts.swift_c_decls_include.empty()) {
             std::vector<std::string> copy_flds;
@@ -20084,6 +20559,9 @@ struct Codegen {
             if (opts.allow_external_types && !known_ext.contains("MessageWidgetExtensionHost")) {
                 ext_stubs.insert("MessageWidgetExtensionHost");
             }
+            if (!ext_stubs.empty()) {
+                out += "struct _FtlcExtStub : swiftrt::Any { using swiftrt::Any::Any; template <typename _A0, typename... _A> requires (sizeof...(_A) > 0 || !__is_same(__remove_cvref(_A0), swiftrt::Any)) _FtlcExtStub(_A0&&, _A&&...) {} template <typename _P> operator _P*() const { return nullptr; } };\n";
+            }
             for (const auto& es : ext_stubs) {
                 out += "#ifndef FTLC_EXT_" + es + "\n#define FTLC_EXT_" + es + "\n";
                 std::size_t ar = ext_stub_arity[es];
@@ -20095,8 +20573,7 @@ struct Codegen {
                     }
                     out += "> ";
                 }
-                out += "struct " + es +
-                       " : swiftrt::Any { using swiftrt::Any::Any; template <typename _A0, typename... _A> requires (sizeof...(_A) > 0 || !std::is_same_v<std::decay_t<_A0>, swiftrt::Any>) " + es + "(_A0&&, _A&&...) {} template <typename _P> operator _P*() const { return nullptr; } };\n#endif\n";
+                out += "struct " + es + " : _FtlcExtStub { using _FtlcExtStub::_FtlcExtStub; };\n#endif\n";
             }
         }
         if (!ordered.empty()) out += "\n";
@@ -20359,7 +20836,22 @@ struct Codegen {
                         for (std::size_t mi = 0; mi < first_def; ++mi) {
                             if (!fn->params[mi].default_val) ++wrapper_req_params;
                         }
-                        if (wrapper_req_params < first_def) {
+                        bool ambig_tail = false;
+                        if (first_def < fn->params.size()) {
+                            std::vector<std::string> orig_pts, wrap_pts;
+                            for (std::size_t mi = 0; mi < fn->params.size(); ++mi) {
+                                std::string pt = param_type_cpp(fn->params[mi].type.get());
+                                orig_pts.push_back(pt);
+                                if (!(mi < first_def && fn->params[mi].default_val)) wrap_pts.push_back(pt);
+                            }
+                            if (wrap_pts.size() >= first_def) {
+                                bool prefix_match = true;
+                                for (std::size_t k = 0; k < first_def && k < wrap_pts.size(); ++k)
+                                    if (wrap_pts[k] != orig_pts[k]) { prefix_match = false; break; }
+                                if (prefix_match) ambig_tail = true;
+                            }
+                        }
+                        if (wrapper_req_params < first_def && !ambig_tail) {
                         std::string mkey = fn_cpp + "(";
                         bool fk = true;
                         for (std::size_t mi = 0; mi < fn->params.size(); ++mi) {
@@ -20780,6 +21272,10 @@ struct Codegen {
                         for (const auto& k : mem_oc_helpers) put_str(k);
                         put_u32(static_cast<std::uint32_t>(mem_omc_helpers.size()));
                         for (const auto& k : mem_omc_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(emitted_field_types.size()));
+                        for (const auto& [k, v] : emitted_field_types) { put_str(k.first); put_str(k.second); put_str(v); }
+                        put_u32(static_cast<std::uint32_t>(emitted_prop_ret_types.size()));
+                        for (const auto& [k, v] : emitted_prop_ret_types) { put_str(k.first); put_str(k.second); put_str(v); }
                         std::size_t off = 0;
                         while (off < payload.size()) {
                             ssize_t n = ::write(pfds[w][1], payload.data() + off, payload.size() - off);
@@ -20878,6 +21374,16 @@ struct Codegen {
                         for (std::uint32_t j = 0; j < noc; ++j) mem_oc_helpers.insert(rd.get_str());
                         std::uint32_t nomc = rd.get_u32();
                         for (std::uint32_t j = 0; j < nomc; ++j) mem_omc_helpers.insert(rd.get_str());
+                        std::uint32_t neft = rd.get_u32();
+                        for (std::uint32_t j = 0; j < neft; ++j) {
+                            std::string t = rd.get_str(), f = rd.get_str(), v = rd.get_str();
+                            emitted_field_types.try_emplace({std::move(t), std::move(f)}, std::move(v));
+                        }
+                        std::uint32_t nept = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nept; ++j) {
+                            std::string t = rd.get_str(), f = rd.get_str(), v = rd.get_str();
+                            emitted_prop_ret_types.try_emplace({std::move(t), std::move(f)}, std::move(v));
+                        }
                     }
                     for (std::size_t oi : par_indices) emitted_types.insert(ordered[oi]);
                 } else {
@@ -21024,6 +21530,22 @@ struct Codegen {
                     bool has_mid_def = false;
                     for (std::size_t mi = 0; mi < first_def; ++mi) if (fn->params[mi].default_val) { has_mid_def = true; break; }
                     if (has_mid_def) {
+                        bool ambig_tail = false;
+                        if (first_def < fn->params.size()) {
+                            std::vector<std::string> orig_pts, wrap_pts;
+                            for (std::size_t mi = 0; mi < fn->params.size(); ++mi) {
+                                std::string pt = param_type_cpp(fn->params[mi].type.get());
+                                orig_pts.push_back(pt);
+                                if (!(mi < first_def && fn->params[mi].default_val)) wrap_pts.push_back(pt);
+                            }
+                            if (wrap_pts.size() >= first_def) {
+                                bool prefix_match = true;
+                                for (std::size_t k = 0; k < first_def && k < wrap_pts.size(); ++k)
+                                    if (wrap_pts[k] != orig_pts[k]) { prefix_match = false; break; }
+                                if (prefix_match) ambig_tail = true;
+                            }
+                        }
+                        if (!ambig_tail) {
                         std::string msig, mcall, mkey = fn_cpp + "(";
                         bool fmp = true;
                         for (std::size_t mi = 0; mi < fn->params.size(); ++mi) {
@@ -21049,6 +21571,7 @@ struct Codegen {
                         if (emitted_method_sigs.insert("::" + mkey).second) {
                             out += "inline " + ret + " " + fn_cpp + "(" + msig + ") { " +
                                    std::string(ret == "void" ? "" : "return ") + fn_cpp + "(" + mcall + "); }\n";
+                        }
                         }
                     }
                 }
@@ -21253,7 +21776,7 @@ struct Codegen {
                         out += ret + " operator" + m->name + "(" + p0 + " " + n0 + ", " + p1 + " " + n1 + ") {\n";
                         ++indent_level;
                         current_param_names.clear();
-                        local_var_types.clear();
+                        local_var_types.clear(); inferred_var_types.clear();
                         current_param_names.insert(n0);
                         current_param_names.insert(n1);
                         if (m->params[0].type) local_var_types[m->params[0].name] = lower_type(m->params[0].type.get());
@@ -21290,7 +21813,7 @@ struct Codegen {
                     while (first_def > 0 && m->params[first_def - 1].default_val) --first_def;
                     bool ok_p = true;
                     current_param_names.clear();
-                    local_var_types.clear();
+                    local_var_types.clear(); inferred_var_types.clear();
                     for (std::size_t pi = 0; pi < m->params.size(); ++pi) {
                         auto [ok_pt, pt] = ext_type_clean(param_type_cpp(m->params[pi].type.get()));
                         if (!ok_pt || pt == "auto" || pt == "void") { ok_p = false; break; }
@@ -21347,7 +21870,7 @@ struct Codegen {
                     while (first_def > 0 && m->params[first_def - 1].default_val) --first_def;
                     bool ok_p = true;
                     current_param_names.clear();
-                    local_var_types.clear();
+                    local_var_types.clear(); inferred_var_types.clear();
                     for (std::size_t pi = 0; pi < m->params.size(); ++pi) {
                         auto [ok_pt, pt] = ext_type_clean(param_type_cpp(m->params[pi].type.get()));
                         if (!ok_pt || pt == "auto" || pt == "void") { ok_p = false; break; }
@@ -21419,7 +21942,7 @@ struct Codegen {
                                 int saved_ind = indent_level;
                                 indent_level = 0;
                                 current_param_names.clear();
-                                local_var_types.clear();
+                                local_var_types.clear(); inferred_var_types.clear();
                                 out += "namespace " + ns + " {\n" + cqual + decl_ty + " " + fn_n + " = " + lower_expr(b.init.get(), decl_ty == "swiftrt::Any" ? "" : decl_ty) + ";\n} // namespace " + ns + "\n\n";
                                 if (split_units) unit_bodies[file_idx_of(m)] += out;
                                 out.swap(saved_out);
@@ -21453,7 +21976,7 @@ struct Codegen {
                         in_ext_self = !m->is_static;
                         ext_self_type = tn;
                         current_param_names.clear();
-                        local_var_types.clear();
+                        local_var_types.clear(); inferred_var_types.clear();
                         emit_stmt_list(b.getter_body, true);
                         in_ext_self = prev_ext;
                         ext_self_type = std::move(prev_ext_ty);
@@ -21690,7 +22213,7 @@ struct Codegen {
                                 bool prev_ext = in_ext_self;
                                 in_ext_self = true;
                                 current_param_names.clear();
-                                local_var_types.clear();
+                                local_var_types.clear(); inferred_var_types.clear();
                                 out += tpl_hdr + " inline " + rty_g + " " + fn_n + "(const " + self_ty + "& _self) {\n";
                                 std::string prop_body_saved;
                                 prop_body_saved.swap(out);
@@ -21747,7 +22270,7 @@ struct Codegen {
                             bool prev_ext = in_ext_self;
                             in_ext_self = true;
                             current_param_names.clear();
-                            local_var_types.clear();
+                            local_var_types.clear(); inferred_var_types.clear();
                             const std::string self_qual = m->is_mutating ? "" : "const ";
                             std::string fn_tpl = tpl_hdr;
                             if (!m->generic_params.empty()) {
@@ -21998,6 +22521,7 @@ struct Codegen {
                 super_type_stack = db.super_type_stack;
                 current_generic_params.clear();
                 local_var_types = db.local_var_types;
+                inferred_var_types.clear();
                 current_param_names = db.current_param_names;
                 local_ref_vars = db.local_ref_vars;
                 if (db.shared_ptr_fields) shared_ptr_field_names = *db.shared_ptr_fields;
@@ -22080,6 +22604,10 @@ struct Codegen {
                         for (const auto& k : mem_oc_helpers) put_str(k);
                         put_u32(static_cast<std::uint32_t>(mem_omc_helpers.size()));
                         for (const auto& k : mem_omc_helpers) put_str(k);
+                        put_u32(static_cast<std::uint32_t>(emitted_field_types.size()));
+                        for (const auto& [k, v] : emitted_field_types) { put_str(k.first); put_str(k.second); put_str(v); }
+                        put_u32(static_cast<std::uint32_t>(emitted_prop_ret_types.size()));
+                        for (const auto& [k, v] : emitted_prop_ret_types) { put_str(k.first); put_str(k.second); put_str(v); }
                         std::size_t off = 0;
                         while (off < payload.size()) {
                             ssize_t n = ::write(pfds[w][1], payload.data() + off, payload.size() - off);
@@ -22172,6 +22700,16 @@ struct Codegen {
                         for (std::uint32_t j = 0; j < noc; ++j) mem_oc_helpers.insert(rd.get_str());
                         std::uint32_t nomc = rd.get_u32();
                         for (std::uint32_t j = 0; j < nomc; ++j) mem_omc_helpers.insert(rd.get_str());
+                        std::uint32_t neft = rd.get_u32();
+                        for (std::uint32_t j = 0; j < neft; ++j) {
+                            std::string t = rd.get_str(), f = rd.get_str(), v = rd.get_str();
+                            emitted_field_types.try_emplace({std::move(t), std::move(f)}, std::move(v));
+                        }
+                        std::uint32_t nept = rd.get_u32();
+                        for (std::uint32_t j = 0; j < nept; ++j) {
+                            std::string t = rd.get_str(), f = rd.get_str(), v = rd.get_str();
+                            emitted_prop_ret_types.try_emplace({std::move(t), std::move(f)}, std::move(v));
+                        }
                     }
                     std::size_t max_len = 0;
                     for (int w = 0; w < kW; ++w) if (w_items[w].size() > max_len) max_len = w_items[w].size();

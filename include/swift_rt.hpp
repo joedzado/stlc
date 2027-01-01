@@ -2382,11 +2382,16 @@ struct _FnBase {
         void (*del)(_Box*) noexcept = nullptr;
     };
     _Box* _box = nullptr;
+    alignas(8) unsigned char _sbo[32]{};
     _FnBase() noexcept = default;
     _FnBase(const _FnBase& o) noexcept : _box(o._box) {
         if (_box) __atomic_add_fetch(&_box->rc, 1, __ATOMIC_RELAXED);
+        else std::memcpy(_sbo, o._sbo, 32);
     }
-    _FnBase(_FnBase&& o) noexcept : _box(o._box) { o._box = nullptr; }
+    _FnBase(_FnBase&& o) noexcept : _box(o._box) {
+        if (_box) o._box = nullptr;
+        else std::memcpy(_sbo, o._sbo, 32);
+    }
     ~_FnBase() noexcept {
         if (_box && __atomic_sub_fetch(&_box->rc, 1, __ATOMIC_ACQ_REL) == 0) _box->del(_box);
     }
@@ -2395,6 +2400,7 @@ struct _FnBase {
             if (o._box) __atomic_add_fetch(&o._box->rc, 1, __ATOMIC_RELAXED);
             if (_box && __atomic_sub_fetch(&_box->rc, 1, __ATOMIC_ACQ_REL) == 0) _box->del(_box);
             _box = o._box;
+            if (!_box) std::memcpy(_sbo, o._sbo, 32);
         }
         return *this;
     }
@@ -2402,9 +2408,13 @@ struct _FnBase {
         if (this != &o) {
             if (_box && __atomic_sub_fetch(&_box->rc, 1, __ATOMIC_ACQ_REL) == 0) _box->del(_box);
             _box = o._box;
-            o._box = nullptr;
+            if (_box) o._box = nullptr;
+            else std::memcpy(_sbo, o._sbo, 32);
         }
         return *this;
+    }
+    void* _data_ptr() const noexcept {
+        return _box ? static_cast<void*>(_box) : static_cast<void*>(const_cast<unsigned char*>(_sbo));
     }
 };
 
@@ -2437,12 +2447,23 @@ struct Fn<Ret(Args...)> : _FnTag, _FnBase {
         o._inv = nullptr;
         return *this;
     }
+    template <typename DG>
+    static Ret _sbo_call(void* p, Args... a) {
+        if constexpr (__is_void(Ret)) (*static_cast<DG*>(p))(std::forward<Args>(a)...);
+        else return (*static_cast<DG*>(p))(std::forward<Args>(a)...);
+    }
     template <typename G>
     void _set(G&& g) {
         using DG = std::decay_t<G>;
-        using M = _FnModel<DG, Ret, Args...>;
-        _box = new M(std::forward<G>(g));
-        _inv = &M::_call;
+        if constexpr (sizeof(DG) <= 32 && alignof(DG) <= 8 && std::is_trivially_copyable_v<DG>) {
+            _box = nullptr;
+            std::memcpy(_sbo, &g, sizeof(DG));
+            _inv = &_sbo_call<DG>;
+        } else {
+            using M = _FnModel<DG, Ret, Args...>;
+            _box = new M(std::forward<G>(g));
+            _inv = &M::_call;
+        }
     }
     Fn(std::nullptr_t) noexcept {}
     Fn(std::nullopt_t) noexcept {}
@@ -2543,7 +2564,7 @@ struct Fn<Ret(Args...)> : _FnTag, _FnBase {
         }
     }
     Ret operator()(Args... a) const {
-        if (_inv) return _inv(_box, std::forward<Args>(a)...);
+        if (_inv) return _inv(_data_ptr(), std::forward<Args>(a)...);
         if constexpr (!__is_void(Ret)) return Ret{};
     }
     template <typename... UArgs>
@@ -2562,7 +2583,7 @@ struct Fn<Ret(Args...)> : _FnTag, _FnBase {
             else if constexpr (std::is_default_constructible_v<Target>) return Target{};
             else return *static_cast<Target*>(nullptr);
         };
-        if (_inv) return _inv(_box, conv.template operator()<Args>(std::forward<UArgs>(a))...);
+        if (_inv) return _inv(_data_ptr(), conv.template operator()<Args>(std::forward<UArgs>(a))...);
         if constexpr (!__is_void(Ret)) return Ret{};
     }
     explicit operator bool() const noexcept { return _inv != nullptr; }
@@ -2574,6 +2595,31 @@ struct Fn<Ret(Args...)> : _FnTag, _FnBase {
 };
 
 inline std::string make_string() { return ""; }
+#define _SWIFTRT_NESTED_SET(NAME, PM, FM) \
+template <typename _R, typename _V> inline void _set_##NAME(_R&& _r, _V&& _v) { \
+    if constexpr (requires { _r.PM().set_##FM(_v); }) { _r.PM().set_##FM(_v); } \
+    else if constexpr (requires { _r.PM.set_##FM(_v); }) { _r.PM.set_##FM(_v); } \
+    else if constexpr (requires { _r.PM->set_##FM(_v); }) { _r.PM->set_##FM(_v); } \
+    else if constexpr (requires { _r.set_##PM(_r.PM()); _r.PM().FM = _v; }) { auto _t = _r.PM(); _t.FM = _v; _r.set_##PM(_t); } \
+    else if constexpr (requires { _r.PM->FM = _v; }) { _r.PM->FM = _v; } \
+    else if constexpr (requires { _r.PM.FM = _v; }) { _r.PM.FM = _v; } \
+    else if constexpr (requires { _r.PM().FM = _v; }) { _r.PM().FM = _v; } \
+} \
+template <typename _R, typename _V> inline void _add_##NAME(_R&& _r, _V&& _v) { \
+    if constexpr (requires { _r.set_##PM(_r.PM()); _r.PM().FM += _v; }) { auto _t = _r.PM(); _t.FM += _v; _r.set_##PM(_t); } \
+    else if constexpr (requires { _r.PM.FM += _v; }) { _r.PM.FM += _v; } \
+    else if constexpr (requires { _r.PM().FM += _v; }) { _r.PM().FM += _v; } \
+} \
+template <typename _R, typename _V> inline void _sub_##NAME(_R&& _r, _V&& _v) { \
+    if constexpr (requires { _r.set_##PM(_r.PM()); _r.PM().FM -= _v; }) { auto _t = _r.PM(); _t.FM -= _v; _r.set_##PM(_t); } \
+    else if constexpr (requires { _r.PM.FM -= _v; }) { _r.PM.FM -= _v; } \
+    else if constexpr (requires { _r.PM().FM -= _v; }) { _r.PM().FM -= _v; } \
+}
+_SWIFTRT_NESTED_SET(origin_x, origin, x)
+_SWIFTRT_NESTED_SET(origin_y, origin, y)
+_SWIFTRT_NESTED_SET(size_width, size, width)
+_SWIFTRT_NESTED_SET(size_height, size, height)
+#undef _SWIFTRT_NESTED_SET
 inline std::string make_string(const std::string& s) { return s; }
 inline std::string make_string(const std::string&, const std::string& def, const std::string&) { return def; }
 template <typename... A>
